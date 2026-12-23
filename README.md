@@ -46,11 +46,14 @@ Click the tray icon for settings. Right-click it to pause, skip to the next wall
 
 ## Getting wallpapers
 
-- **Browse MotionBGs** opens [motionbgs.com](https://motionbgs.com) in a small window: thousands of anime, game, car and samurai loops. Use the site's own download button and the wallpaper lands in your library. RustPaper is not connected with the site and hosts none of its files.
-- **Download library** adds 71 wallpapers at once (1.8 GB): 30 anime, sword, game and car favorites, which your PC fetches directly from MotionBGs, and 41 looping 4K clips of space, night skies and sunsets from this repository. [Credits and licenses of those 41](library/CREDITS.md).
+The wallpapers come from [MotionBGs](https://motionbgs.com). Your PC downloads them directly from there; RustPaper is not connected with the site and hosts none of its files.
+
+- **Browse MotionBGs** opens the site in a small window: thousands of anime, game, car and samurai loops. Use the site's own download button and the wallpaper lands in your library.
+- **The first ten** arrive by themselves when you start RustPaper for the first time (270 MB).
+- **Download library** adds the rest of a list of 150 (3.8 GB), all 4K: anime girls, anime, games, cars and samurai.
 - **Import from other apps** finds installed Lively and Wallpaper Engine wallpapers. Files stay where they are.
 
-Also included: a different wallpaper per monitor or one across all of them, timed rotation, eight built-in shaders, sound for one video at a time, and start with Windows.
+Also included: a different wallpaper per monitor or one across all of them, timed rotation, sound for one video at a time, and start with Windows.
 
 ### Not supported yet
 
@@ -64,7 +67,7 @@ Also included: a different wallpaper per monitor or one across all of them, time
 ## Command line
 
 ```
-rustpaper set <wallpaper> [monitor]    file, folder, address or builtin:drive
+rustpaper set <wallpaper> [monitor]    file, folder, or address
 rustpaper pause | resume | next | reload | settings | quit
 rustpaper snapshot <shader> <out.png>
 ```
@@ -102,4 +105,4 @@ cargo test
 
 ## License
 
-MIT. See [LICENSE](LICENSE). The downloadable clips have their own licenses, listed in [library/CREDITS.md](library/CREDITS.md).
+MIT. See [LICENSE](LICENSE). That covers the program, not the wallpapers it downloads.

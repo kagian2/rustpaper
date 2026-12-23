@@ -120,6 +120,16 @@ pub fn run(config: Config) -> Result<()> {
     let timer = unsafe {
         CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)?
     };
+    let mut config = config;
+    if library::tidy(&mut config)
+        && let Err(e) = config.save()
+    {
+        log::error!("saving settings: {e:#}");
+    }
+    library::delete_old();
+    if !config.wallpaper.started {
+        library::starters();
+    }
     let mut e = Engine {
         screens: Vec::new(),
         browser: Browser::default(),
@@ -298,7 +308,9 @@ impl Engine {
                 frames: 0,
                 hidden: None,
             };
-            if let Err(e) = self.open(&desktop, &mut s) {
+            if s.source.is_empty() {
+                s.title = "No wallpaper".into();
+            } else if let Err(e) = self.open(&desktop, &mut s) {
                 log::error!("{}: {}: {e:#}", s.id, s.source);
                 s.close();
                 s.error = Some(format!("{e:#}"));
@@ -388,8 +400,7 @@ impl Engine {
     }
 
     fn library(&self) -> Vec<String> {
-        let builtin = source::BUILTIN.iter().map(|b| format!("builtin:{}", b.0));
-        builtin.chain(self.config.wallpaper.library.iter().cloned()).collect()
+        self.config.wallpaper.library.clone()
     }
 
     fn rotate(&mut self) {
@@ -487,6 +498,12 @@ impl Engine {
             Cmd::Downloaded(files) => {
                 let lib = &mut self.config.wallpaper.library;
                 lib.extend(files.into_iter().filter(|f| !lib.contains(f)).collect::<Vec<_>>());
+                if self.config.wallpaper.default.is_empty()
+                    && let Some(first) = self.config.wallpaper.library.first()
+                {
+                    self.config.wallpaper.default = first.clone();
+                    self.sync();
+                }
                 self.save();
             }
             Cmd::Change(section, key, value) => {
@@ -498,6 +515,10 @@ impl Engine {
                 if let Err(e) = platform::set_autostart(on) {
                     self.notice = format!("Could not change startup: {e:#}");
                 }
+            }
+            Cmd::Started => {
+                self.config.wallpaper.started = true;
+                self.save();
             }
             Cmd::Pause(on) => self.paused = on.unwrap_or(!self.paused),
             Cmd::Next => self.rotate(),
@@ -544,20 +565,14 @@ impl Engine {
                 let item = source::resolve(source);
                 let thumb = item.as_ref().ok().and_then(|i| thumbs::lookup(source, i, &mut thumbs));
                 let ours = library::entry(source.as_ref());
-                let builtin = source.starts_with("builtin:");
-                let own = match () {
-                    _ if builtin => "Built in",
-                    _ if shop::title(source.as_ref()).is_some() => "MotionBGs",
-                    _ => "Yours",
-                };
+                let own = if shop::title(source.as_ref()).is_some() { "MotionBGs" } else { "Yours" };
                 json!({
                     "source": source,
                     "group": ours.map_or(own, |e| &e.category),
-                    "about": ours.map(|e| e.about()),
+                    "about": ours.map(|_| "MotionBGs"),
                     "title": item.as_ref().map_or(source.as_str(), |i| i.title.as_str()),
                     "kind": item.as_ref().map_or("Missing", |i| i.media.kind()),
                     "thumb": thumb,
-                    "own": !builtin,
                 })
             })
             .collect();
@@ -568,6 +583,7 @@ impl Engine {
             .map(|s| {
                 let (status, active) = match (&s.error, s.decision) {
                     (Some(e), _) => (e.clone(), false),
+                    _ if s.source.is_empty() => ("The first one is on its way".into(), false),
                     (_, RenderDecision::Pause { reason }) => (format!("Paused, {}", reason.as_str()), false),
                     _ if s.wallpaper.as_ref().is_some_and(|w| w.is_static()) => ("Still image, no GPU use".into(), true),
                     _ if s.wallpaper.as_ref().is_some_and(|w| w.note().is_some()) => {

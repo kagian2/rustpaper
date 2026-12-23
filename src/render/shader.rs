@@ -306,13 +306,6 @@ mod tests {
     }
 
     #[test]
-    fn every_builtin_translates() {
-        for (name, _, code) in crate::source::BUILTIN {
-            translate(code).unwrap_or_else(|e| panic!("{name}: {e}"));
-        }
-    }
-
-    #[test]
     fn shadertoy_code_translates_and_errors_are_readable() {
         let toy = "void mainImage( out vec4 fragColor, in vec2 fragCoord ) {
             vec2 uv = fragCoord/iResolution.xy;

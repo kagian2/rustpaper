@@ -1,10 +1,9 @@
-//! The downloadable wallpaper library: a fixed list of freely licensed 4K
-//! loops from this project's GitHub releases, and a selection that each user's
-//! own copy fetches from MotionBGs. Nothing of the latter is hosted here.
+//! The wallpaper library: a fixed selection that each user's own copy fetches
+//! from MotionBGs. None of the files are part of RustPaper or hosted by it.
 
 use std::{
     fs::File,
-    io::Write,
+    io::{Read, Write},
     path::{Path, PathBuf},
     sync::{
         LazyLock, Mutex,
@@ -20,12 +19,11 @@ use windows_core::{HSTRING, PCWSTR, w};
 
 use crate::{
     cmd::{self, Cmd},
-    config::local_dir,
+    config::{Config, local_dir},
 };
 
 pub const GITHUB: PCWSTR = w!("github.com");
 const MOTIONBGS: PCWSTR = w!("motionbgs.com");
-const FOLDER: &str = "/kagian2/rustpaper/releases/download/library-1/";
 /// Files fetched at once.
 const WORKERS: usize = 3;
 
@@ -33,41 +31,26 @@ const WORKERS: usize = 3;
 pub struct Entry {
     pub file: String,
     pub title: String,
-    #[serde(default = "motionbgs")]
     pub category: String,
-    #[serde(default = "motionbgs")]
-    pub credit: String,
-    /// Empty when the source states none.
-    #[serde(default)]
-    pub license: String,
-    /// Where on MotionBGs; empty for our own release.
-    #[serde(default)]
+    /// Where on MotionBGs.
     url: String,
+    /// About; the site may replace a file with a better one.
     pub bytes: u64,
-    pub sha256: String,
-}
-
-fn motionbgs() -> String {
-    "MotionBGs".into()
 }
 
 impl Entry {
     fn path(&self) -> PathBuf {
         // Together with what the user saves from the site by hand.
-        if self.url.is_empty() { dir() } else { crate::shop::dir() }.join(&self.file)
-    }
-
-    pub fn about(&self) -> String {
-        if self.license.is_empty() { self.credit.clone() } else { format!("{}, {}", self.credit, self.license) }
+        crate::shop::dir().join(&self.file)
     }
 }
 
-static CATALOG: LazyLock<Vec<Entry>> = LazyLock::new(|| {
-    [include_str!("../library/motionbgs.json"), include_str!("../library/catalog.json")]
-        .iter()
-        .flat_map(|list| serde_json::from_str::<Vec<Entry>>(list).expect("built-in catalog"))
-        .collect()
-});
+/// The first few of the list come by themselves on the first start.
+const STARTERS: usize = 10;
+static CATALOG: LazyLock<Vec<Entry>> =
+    LazyLock::new(|| serde_json::from_str(include_str!("../library/motionbgs.json")).expect("built-in catalog"));
+/// How much of the list the current download covers.
+static GOAL: AtomicUsize = AtomicUsize::new(usize::MAX);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 static GOT: AtomicU64 = AtomicU64::new(0);
@@ -85,8 +68,35 @@ pub struct Progress {
     pub error: String,
 }
 
-pub fn dir() -> PathBuf {
+/// Versions up to 0.4 kept another set of clips here.
+fn old_dir() -> PathBuf {
     local_dir().join("library")
+}
+
+/// Drop wallpapers that earlier versions came with.
+pub fn tidy(config: &mut Config) -> bool {
+    let old = old_dir();
+    let gone = |s: &String| s.starts_with("builtin:") || Path::new(s).starts_with(&old);
+    let w = &mut config.wallpaper;
+    let before = (w.library.len(), w.monitors.len(), w.default.clone());
+    w.library.retain(|s| !gone(s));
+    w.monitors.retain(|_, s| !gone(s));
+    if w.default.is_empty() || gone(&w.default) {
+        w.default = w.library.first().cloned().unwrap_or_default();
+    }
+    before != (w.library.len(), w.monitors.len(), w.default.clone())
+}
+
+/// Delete the files behind them.
+pub fn delete_old() {
+    let old = old_dir();
+    for f in std::fs::read_dir(&old).into_iter().flatten().flatten() {
+        if f.path().extension().is_some_and(|e| e == "mp4" || e == "part") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    // Stays if the user keeps something else in it.
+    let _ = std::fs::remove_dir(&old);
 }
 
 /// The catalog entry behind a downloaded file.
@@ -96,19 +106,20 @@ pub fn entry(path: &Path) -> Option<&'static Entry> {
 }
 
 fn present(e: &Entry) -> bool {
-    std::fs::metadata(e.path()).is_ok_and(|m| m.len() == e.bytes)
+    std::fs::metadata(e.path()).is_ok_and(|m| m.len() > 0)
 }
 
 pub fn progress() -> Progress {
-    let done: Vec<&Entry> = CATALOG.iter().filter(|e| present(e)).collect();
     let running = RUNNING.load(SeqCst);
+    let list = if running { goal() } else { &CATALOG };
+    let done: Vec<&Entry> = list.iter().filter(|e| present(e)).collect();
     let on_disk: u64 = done.iter().map(|e| e.bytes).sum();
     Progress {
         running,
         have: done.len(),
-        count: CATALOG.len(),
+        count: list.len(),
         got: on_disk + if running { GOT.load(SeqCst) } else { 0 },
-        total: CATALOG.iter().map(|e| e.bytes).sum(),
+        total: list.iter().map(|e| e.bytes).sum(),
         error: ERROR.lock().unwrap().clone(),
     }
 }
@@ -117,18 +128,36 @@ pub fn stop() {
     STOP.store(true, SeqCst);
 }
 
+fn goal() -> &'static [Entry] {
+    &CATALOG[..GOAL.load(SeqCst).min(CATALOG.len())]
+}
+
 /// Fetch everything that is missing, in the background.
 pub fn download() {
+    begin(usize::MAX);
+}
+
+/// The wallpapers RustPaper starts out with.
+pub fn starters() {
+    begin(STARTERS);
+}
+
+fn begin(count: usize) {
     if RUNNING.swap(true, SeqCst) {
         return;
     }
+    GOAL.store(count, SeqCst);
     STOP.store(false, SeqCst);
     GOT.store(0, SeqCst);
     ERROR.lock().unwrap().clear();
     std::thread::spawn(|| {
-        if let Err(e) = fetch_all() {
-            log::error!("library: {e:#}");
-            *ERROR.lock().unwrap() = format!("{e:#}");
+        match fetch_all() {
+            // Without a connection, the next start tries again.
+            Ok(()) => cmd::send(Cmd::Started),
+            Err(e) => {
+                log::error!("library: {e:#}");
+                *ERROR.lock().unwrap() = format!("{e:#}");
+            }
         }
         RUNNING.store(false, SeqCst);
         cmd::send(Cmd::Report);
@@ -136,15 +165,14 @@ pub fn download() {
 }
 
 fn fetch_all() -> Result<()> {
-    for d in [dir(), crate::shop::dir()] {
-        std::fs::create_dir_all(d).context("creating the library folder")?;
-    }
-    let (have, missing): (Vec<&Entry>, Vec<&Entry>) = CATALOG.iter().partition(|e| present(e));
+    let dir = crate::shop::dir();
+    std::fs::create_dir_all(&dir).context("creating the library folder")?;
+    let (have, missing): (Vec<&Entry>, Vec<&Entry>) = goal().iter().partition(|e| present(e));
     // Already here, but perhaps taken off the list.
     add(&have);
     let need: u64 = missing.iter().map(|e| e.bytes).sum();
     let mut free = 0;
-    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir().as_os_str()), Some(&mut free), None, None) }?;
+    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir.as_os_str()), Some(&mut free), None, None) }?;
     ensure!(
         free > need + (1 << 30),
         "the library needs {:.1} GB of free space, and this drive has {:.1} GB",
@@ -181,11 +209,14 @@ fn add(entries: &[&Entry]) {
     }
 }
 
-/// One file, checked against the catalog before it gets its real name.
+fn is_mp4(path: &Path) -> bool {
+    let mut head = [0; 8];
+    File::open(path).and_then(|mut f| f.read_exact(&mut head)).is_ok() && &head[4..] == b"ftyp"
+}
+
+/// One file, checked before it gets its real name.
 fn fetch(e: &Entry) -> Result<()> {
     let part = e.path().with_extension("part");
-    let (host, from) =
-        if e.url.is_empty() { (GITHUB, format!("{FOLDER}{}", e.file)) } else { (MOTIONBGS, e.url.clone()) };
     let mut last = None;
     for wait in [0, 2, 6] {
         std::thread::sleep(Duration::from_secs(wait));
@@ -194,19 +225,19 @@ fn fetch(e: &Entry) -> Result<()> {
         }
         let mut got = 0;
         let result = File::create(&part).map_err(Into::into).and_then(|mut f| {
-            let hash = get(host, &from, |chunk| {
+            get(MOTIONBGS, &e.url, |chunk| {
                 ensure!(!STOP.load(SeqCst), "stopped");
                 got += chunk.len() as u64;
-                ensure!(got <= e.bytes, "larger than expected");
+                ensure!(got <= e.bytes * 4, "much larger than expected");
                 GOT.fetch_add(chunk.len() as u64, SeqCst);
                 Ok(f.write_all(chunk)?)
             })?;
-            ensure!(got == e.bytes && hash == e.sha256, "the download was damaged");
+            ensure!(is_mp4(&part), "that was not a video");
             Ok(())
         });
         // From here on the file counts as on disk, or not at all.
         let result = result.and_then(|()| Ok(std::fs::rename(&part, e.path())?));
-        GOT.fetch_sub(got.min(e.bytes), SeqCst);
+        GOT.fetch_sub(got, SeqCst);
         match result {
             Ok(()) => return Ok(()),
             Err(err) => last = Some(err),
@@ -260,6 +291,17 @@ pub fn get(host: PCWSTR, path: &str, mut each: impl FnMut(&[u8]) -> Result<()>) 
         if status != 200 {
             bail!("{site} answered with error {status}");
         }
+        let mut length = 0u32;
+        let known = WinHttpQueryHeaders(
+            request.0,
+            WINHTTP_QUERY_CONTENT_LENGTH | WINHTTP_QUERY_FLAG_NUMBER,
+            None,
+            Some(&mut length as *mut _ as _),
+            &mut size,
+            std::ptr::null_mut(),
+        )
+        .is_ok();
+        let mut total = 0;
         let mut hash = Sha256::new()?;
         let mut buffer = vec![0u8; 256 << 10];
         loop {
@@ -267,8 +309,10 @@ pub fn get(host: PCWSTR, path: &str, mut each: impl FnMut(&[u8]) -> Result<()>) 
             WinHttpReadData(request.0, buffer.as_mut_ptr() as _, buffer.len() as u32, &mut n)
                 .context("the connection dropped")?;
             if n == 0 {
+                ensure!(!known || total == length as u64, "the connection dropped");
                 return hash.finish();
             }
+            total += n as u64;
             let chunk = &buffer[..n as usize];
             hash.add(chunk)?;
             each(chunk)?;
@@ -319,24 +363,34 @@ mod tests {
     #[test]
     fn catalog_is_complete_and_safe() {
         let mut names = std::collections::HashSet::new();
-        assert!(!CATALOG.is_empty());
+        assert_eq!(CATALOG.len(), 150);
         for e in CATALOG.iter() {
             // These become file names and web addresses.
             assert!(e.file.ends_with(".mp4") && e.file.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c)), "{}", e.file);
             assert!(names.insert(&e.file), "twice: {}", e.file);
-            assert!(e.sha256.len() == 64 && e.bytes > 0, "{}", e.file);
-            assert!(![&e.title, &e.category, &e.credit].iter().any(|t| t.is_empty()), "{}", e.file);
+            assert!(e.url.starts_with("/dl/4k/") && e.bytes > 0, "{}", e.file);
+            assert!(!e.title.is_empty() && !e.category.is_empty(), "{}", e.file);
         }
     }
 
     #[test]
     fn only_its_own_folder_counts() {
-        for e in [&CATALOG[0], CATALOG.last().unwrap()] {
-            assert!(entry(&e.path()).is_some());
-            assert!(entry(&Path::new(r"C:\elsewhere").join(&e.file)).is_none());
-            // Ours always names a license; theirs is fetched from their site only.
-            assert_eq!(e.url.is_empty(), !e.license.is_empty());
-            assert!(e.url.is_empty() || e.url.starts_with("/dl/"));
-        }
+        let e = &CATALOG[0];
+        assert!(entry(&e.path()).is_some());
+        assert!(entry(&Path::new(r"C:\elsewhere").join(&e.file)).is_none());
+    }
+
+    #[test]
+    fn old_wallpapers_leave_and_own_ones_stay() {
+        let mut c = Config::default();
+        let old = old_dir().join("orion.mp4").to_string_lossy().into_owned();
+        c.wallpaper.library = vec![old.clone(), r"C:\mine.mp4".into()];
+        c.wallpaper.default = "builtin:drive".into();
+        c.wallpaper.monitors.insert("a".into(), old);
+        c.wallpaper.monitors.insert("b".into(), r"C:\b.png".into());
+        assert!(tidy(&mut c));
+        assert_eq!(c.wallpaper.library, [r"C:\mine.mp4"]);
+        assert_eq!((c.source_for("a"), c.source_for("b")), (r"C:\mine.mp4", r"C:\b.png"));
+        assert!(!tidy(&mut c));
     }
 }

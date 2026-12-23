@@ -29,7 +29,8 @@ pub struct Config {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Wallpaper {
-    /// Used on every monitor without an entry in `monitors`.
+    /// Used on every monitor without an entry in `monitors`. Empty until the
+    /// first wallpaper is there.
     pub default: String,
     /// Stretch one wallpaper across all monitors.
     pub span: bool,
@@ -40,6 +41,8 @@ pub struct Wallpaper {
     pub rotate_minutes: u32,
     /// Files, folders and addresses the user added.
     pub library: Vec<String>,
+    /// The first wallpapers have been fetched.
+    pub started: bool,
     pub monitors: BTreeMap<String, String>,
 }
 
@@ -61,7 +64,8 @@ pub struct Performance {
 impl Default for Wallpaper {
     fn default() -> Self {
         Self {
-            default: "builtin:drive".into(),
+            default: String::new(),
+            started: false,
             span: false,
             fit: Fit::Cover,
             volume: 0,
@@ -163,7 +167,7 @@ mod tests {
         c.wallpaper.monitors.insert(r"\\.\DISPLAY2".into(), r"C:\a b\c.mp4".into());
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(back.source_for(r"\\.\DISPLAY2"), r"C:\a b\c.mp4");
-        assert_eq!(back.source_for(r"\\.\DISPLAY1"), "builtin:drive");
+        assert_eq!(back.source_for(r"\\.\DISPLAY1"), "");
     }
 
     #[test]
@@ -171,6 +175,6 @@ mod tests {
         let old = "[wallpaper]\nbackend = \"gradient\"\n[performance]\nmax_fps = 60\nbattery_fps = 24\n";
         let c: Config = toml::from_str(old).unwrap();
         assert_eq!(c.performance.max_fps, 60);
-        assert_eq!(c.wallpaper.default, "builtin:drive");
+        assert_eq!(c.wallpaper.default, "");
     }
 }

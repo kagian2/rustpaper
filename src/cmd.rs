@@ -27,6 +27,8 @@ pub enum Cmd {
     Reload,
     /// Windows moved around; check visibility now instead of at the next tick.
     Look,
+    /// The first wallpapers are here.
+    Started,
     Locked(bool),
     DisplayOff(bool),
     /// The settings window wants fresh numbers.
@@ -62,8 +64,7 @@ RustPaper: live wallpapers that stay off your GPU
   rustpaper snapshot <shader> <out.png> render one frame to a file
 
 <wallpaper> is an image, GIF, video, .html or .glsl file, a web address, a
-Lively or Wallpaper Engine project folder, or builtin:drive, katana, aurora,
-oxide, contours, dunes, drift, spectrum.";
+Lively or Wallpaper Engine project folder.";
 
 /// Parse command-line words meant for a running copy. `settings` is not here
 /// because the UI thread handles it.

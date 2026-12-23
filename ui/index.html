@@ -130,7 +130,7 @@ select { height: 32px; padding: 0 8px; border-radius: 8px; border: 1px solid var
     <button class="btn">Add</button>
   </form>
   <section id="shop">
-    <div><h2>Anime, games and cars</h2><p>Thousands of free wallpapers on MotionBGs, added here when you download them</p></div>
+    <div><h2>Anime, games and cars</h2><p>Thousands more on MotionBGs, added here when you download them</p></div>
     <button class="btn main" data-tag="">Browse MotionBGs</button>
     <div id="tags">
       <button class="btn" data-tag="anime">Anime</button><button class="btn" data-tag="girl">Anime girls</button><button class="btn" data-tag="games">Games</button><button class="btn" data-tag="car">Cars</button><button class="btn" data-tag="samurai">Samurai</button><button class="btn" data-tag="cyberpunk">Cyberpunk</button>
@@ -245,12 +245,10 @@ function drawLibrary() {
     pick.title = i.about ? `${i.title}\n${i.about}` : i.source;
     pick.onclick = () => send({ do: 'set', source: i.source, monitor: selected === 'all' ? undefined : selected });
     box.append(pick);
-    if (i.own) {
-      const drop = el('button', 'drop', 'Remove');
-      drop.ariaLabel = `Remove ${i.title} from the library`;
-      drop.onclick = () => send({ do: 'remove', source: i.source });
-      box.append(drop);
-    }
+    const drop = el('button', 'drop', 'Remove');
+    drop.ariaLabel = `Remove ${i.title} from the library`;
+    drop.onclick = () => send({ do: 'remove', source: i.source });
+    box.append(drop);
     return box;
   }));
 }
@@ -259,9 +257,9 @@ const size = b => b < 1e9 ? `${Math.round(b / 1e6)} MB` : `${(b / 1e9).toFixed(1
 function drawFetch({ running, have, count, got, total, error }) {
   const left = count - have;
   $('#fetch').hidden = !left && !running;
-  $('#fetch-title').textContent = running ? 'Downloading the library' : have ? `${left} more 4K wallpapers` : `${count} free 4K wallpapers`;
+  $('#fetch-title').textContent = running ? (count > 10 ? 'Downloading the library' : 'Getting your first wallpapers') : have ? `${left} more 4K wallpapers` : `${count} free 4K wallpapers`;
   $('#fetch-text').textContent = running ? `${have} of ${count} ready, ${size(got)} of ${size(total)}`
-    : error || '30 anime, game and car favorites from MotionBGs, plus space and sunsets';
+    : error || 'Anime girls, anime, games, cars and samurai, straight from MotionBGs';
   $('#fetch-text').classList.toggle('bad', !running && !!error);
   $('#fetch-go').textContent = running ? 'Stop' : `Download library (${size(total - got)})`;
   $('#fetch-go').onclick = () => send({ do: 'download', on: !running });

@@ -1,4 +1,4 @@
-//! Turning what the user picked (a file, folder, address or built-in name)
+//! Turning what the user picked (a file, folder or address)
 //! into something a wallpaper engine can play, including Lively and Wallpaper
 //! Engine projects.
 
@@ -6,17 +6,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
-
-pub const BUILTIN: &[(&str, &str, &str)] = &[
-    ("drive", "Night drive", include_str!("shaders/drive.glsl")),
-    ("katana", "Katana", include_str!("shaders/katana.glsl")),
-    ("aurora", "Aurora", include_str!("shaders/aurora.glsl")),
-    ("oxide", "Oxide", include_str!("shaders/oxide.glsl")),
-    ("contours", "Contours", include_str!("shaders/contours.glsl")),
-    ("dunes", "Dunes", include_str!("shaders/dunes.glsl")),
-    ("drift", "Star drift", include_str!("shaders/drift.glsl")),
-    ("spectrum", "Spectrum", include_str!("shaders/spectrum.glsl")),
-];
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Media {
@@ -56,11 +45,6 @@ impl Media {
 }
 
 pub fn resolve(source: &str) -> Result<Item> {
-    if let Some(name) = source.strip_prefix("builtin:") {
-        let (_, title, code) =
-            BUILTIN.iter().find(|b| b.0 == name).with_context(|| format!("no built-in called {name}"))?;
-        return Ok(Item { title: title.to_string(), media: Media::Shader(code.to_string()), preview: None });
-    }
     if source.starts_with("https://") || source.starts_with("http://") {
         let title = source.split('/').nth(2).unwrap_or(source).to_string();
         return Ok(Item { title, media: Media::Url(source.into()), preview: None });
@@ -291,7 +275,6 @@ mod tests {
         let d = project("scene", &[("project.json", r#"{"type":"scene","file":"scene.json"}"#)]);
         assert!(resolve(d.to_str().unwrap()).unwrap_err().to_string().contains("scene"));
         std::fs::remove_dir_all(d).unwrap();
-        assert!(resolve("builtin:nope").is_err());
         assert!(resolve(r"C:\nope\nope.mp4").is_err());
     }
 }
