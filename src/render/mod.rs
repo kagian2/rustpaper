@@ -1,6 +1,7 @@
 //! Wallpaper engines. Each one draws into its own desktop window.
 
 pub mod image;
+pub mod mpv;
 pub mod shader;
 pub mod video;
 pub mod web;
@@ -37,6 +38,10 @@ pub trait Wallpaper {
     fn wants_audio(&self) -> bool {
         false
     }
+    /// Something the user should know while it lasts.
+    fn note(&self) -> Option<&'static str> {
+        None
+    }
     /// Share of GPU time in use (0..=1) and current render scale.
     fn load(&self) -> Option<(f64, f64)> {
         None
@@ -55,7 +60,7 @@ pub fn open(
         Media::Shader(code) => Box::new(shader::Shader::new(gpu, hwnd, size, code)?),
         Media::Image(p) => Box::new(image::Still::new(gpu, hwnd, size, p, config.wallpaper.fit)?),
         Media::Gif(p) => Box::new(image::Gif::new(gpu, hwnd, size, p, config.wallpaper.fit)?),
-        Media::Video(p) => Box::new(video::Video::new(gpu, hwnd, size, p, config.wallpaper.fit)?),
+        Media::Video(p) => Box::new(mpv::Clip::new(gpu, hwnd, size, p, config.wallpaper.fit)?),
         Media::Page { .. } | Media::Url(_) => Box::new(web.open(hwnd, size, media)?),
     };
     w.configure(config);

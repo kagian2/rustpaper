@@ -37,7 +37,7 @@ Click the tray icon for settings. Right-click it to pause, skip to the next wall
 
 | | |
 | --- | --- |
-| Video | MP4, MOV, MKV, WebM, WMV, AVI, in any format Windows can decode |
+| Video | MP4, MOV, MKV, WebM, WMV, AVI. If Windows cannot decode one (HEVC without its add-on, for example), [mpv](https://mpv.io) plays it |
 | Images | PNG, JPEG, WebP, BMP, animated GIF |
 | Web | HTML files and web addresses |
 | Shaders | Shadertoy-style GLSL (`.glsl`, `.frag`), single pass, no textures |
@@ -47,7 +47,7 @@ Click the tray icon for settings. Right-click it to pause, skip to the next wall
 ## Getting wallpapers
 
 - **Browse MotionBGs** opens [motionbgs.com](https://motionbgs.com) in a small window: thousands of anime, game, car and samurai loops. Use the site's own download button and the wallpaper lands in your library. RustPaper is not connected with the site and hosts none of its files.
-- **Download library** fetches 41 looping 4K clips of space, night skies and sunsets (1 GB) from this repository. [Credits and licenses](library/CREDITS.md).
+- **Download library** adds 71 wallpapers at once (1.8 GB): 30 anime, sword, game and car favorites, which your PC fetches directly from MotionBGs, and 41 looping 4K clips of space, night skies and sunsets from this repository. [Credits and licenses of those 41](library/CREDITS.md).
 - **Import from other apps** finds installed Lively and Wallpaper Engine wallpapers. Files stay where they are.
 
 Also included: a different wallpaper per monitor or one across all of them, timed rotation, eight built-in shaders, sound for one video at a time, and start with Windows.
@@ -86,6 +86,8 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 
 - Settings: `%APPDATA%\RustPaper\config.toml`. Run `rustpaper reload` after editing by hand.
 - Downloaded wallpapers, log, previews and browser data: `%LOCALAPPDATA%\RustPaper`
+
+The first time a video needs mpv, RustPaper downloads version 0.42.0 (66 MB) from [mpv's own releases](https://github.com/mpv-player/mpv/releases), checks it and keeps it in that second folder.
 
 To remove RustPaper, turn off **Start with Windows**, quit it, and delete the program and those two folders.
 

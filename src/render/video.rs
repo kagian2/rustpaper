@@ -130,6 +130,10 @@ impl Decoder {
             if self.engine.GetReadyState() < MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA.0 as u16 {
                 return Ok(self.frame.get() > 0);
             }
+            // Without a decoder for the picture, Windows plays just the sound.
+            if !self.engine.HasVideo().as_bool() {
+                bail!("Windows found no picture it can decode");
+            }
             if self.seek.get() > 0.0 {
                 let _ = self.engine.SetCurrentTime(self.seek.take());
                 return Ok(false);

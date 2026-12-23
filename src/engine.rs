@@ -553,7 +553,7 @@ impl Engine {
                 json!({
                     "source": source,
                     "group": ours.map_or(own, |e| &e.category),
-                    "about": ours.map(|e| format!("{}, {}", e.credit, e.license)),
+                    "about": ours.map(|e| e.about()),
                     "title": item.as_ref().map_or(source.as_str(), |i| i.title.as_str()),
                     "kind": item.as_ref().map_or("Missing", |i| i.media.kind()),
                     "thumb": thumb,
@@ -570,6 +570,9 @@ impl Engine {
                     (Some(e), _) => (e.clone(), false),
                     (_, RenderDecision::Pause { reason }) => (format!("Paused, {}", reason.as_str()), false),
                     _ if s.wallpaper.as_ref().is_some_and(|w| w.is_static()) => ("Still image, no GPU use".into(), true),
+                    _ if s.wallpaper.as_ref().is_some_and(|w| w.note().is_some()) => {
+                        (s.wallpaper.as_ref().and_then(|w| w.note()).unwrap_or_default().into(), true)
+                    }
                     (_, RenderDecision::Render { fps }) => (format!("Up to {fps} fps"), true),
                 };
                 let load = s.wallpaper.as_ref().and_then(|w| w.load());

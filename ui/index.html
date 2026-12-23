@@ -261,7 +261,7 @@ function drawFetch({ running, have, count, got, total, error }) {
   $('#fetch').hidden = !left && !running;
   $('#fetch-title').textContent = running ? 'Downloading the library' : have ? `${left} more 4K wallpapers` : `${count} free 4K wallpapers`;
   $('#fetch-text').textContent = running ? `${have} of ${count} ready, ${size(got)} of ${size(total)}`
-    : error || 'Space, nebulae, night skies and sunsets, all looping and silent';
+    : error || '30 anime, game and car favorites from MotionBGs, plus space and sunsets';
   $('#fetch-text').classList.toggle('bad', !running && !!error);
   $('#fetch-go').textContent = running ? 'Stop' : `Download library (${size(total - got)})`;
   $('#fetch-go').onclick = () => send({ do: 'download', on: !running });

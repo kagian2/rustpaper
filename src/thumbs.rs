@@ -20,7 +20,7 @@ use crate::{
     cmd::{self, Cmd},
     config::local_dir,
     gpu::Gpu,
-    render::{Frame, shader::Program},
+    render::{Frame, mpv, shader::Program},
     source::{Item, Media},
 };
 
@@ -86,7 +86,7 @@ fn make(item: &Item, gpu: &mut Option<Gpu>) -> Result<DynamicImage> {
             Ok(snapshot(gpu.as_ref().unwrap(), code, W, H)?.into())
         }
         Media::Image(p) | Media::Gif(p) => open(p),
-        Media::Video(p) => shell_thumbnail(p),
+        Media::Video(p) => shell_thumbnail(p).or_else(|_| mpv::still(p)),
         Media::Page { .. } | Media::Url(_) => bail!("web pages have none"),
     }
 }
