@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https://thumbs.rustpaper; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>RustPaper</title>
+<style>
+:root {
+  color-scheme: dark;
+  --deep: #0f0f10; --page: #141415; --card: #19191b; --raised: #232325;
+  --line: rgb(237 237 237 / .08); --text: #ededed; --soft: #a1a1a6; --mute: #8b8b91;
+  --accent: #dd7a50; --bad: #ec6a6e;
+  --ease: cubic-bezier(.22, 1, .36, 1);
+}
+* { box-sizing: border-box; margin: 0; scrollbar-width: thin; scrollbar-color: #3a3a3e transparent; }
+html, body { height: 100%; }
+body {
+  display: grid; grid-template: auto 1fr / 1fr 296px;
+  background: var(--page); color: var(--text);
+  font: 400 14px/20px "Segoe UI Variable Text", "Segoe UI", sans-serif;
+  user-select: none; overflow: hidden;
+}
+h2 { font-size: 14px; line-height: 20px; font-weight: 600; }
+button, input, select { font: inherit; color: inherit; }
+button { cursor: pointer; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.num { font-variant-numeric: tabular-nums; }
+
+/* The wall: your monitors to scale, wearing what they wear now. */
+#wall {
+  grid-column: 1 / -1; background: var(--deep); border-bottom: 1px solid var(--line);
+  padding: 24px; display: flex; justify-content: center;
+}
+#screens { position: relative; }
+.screen { position: absolute; padding: 0; border: 0; background: none; text-align: left; }
+.screen .glass {
+  display: block; width: 100%; background: var(--raised) center / cover no-repeat;
+  border-radius: 6px; box-shadow: inset 0 0 0 1px var(--line);
+}
+.screen[aria-pressed=true] .glass { outline: 2px solid var(--accent); outline-offset: 2px; }
+.screen .name, .screen .state { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.screen .name { margin-top: 12px; font-weight: 600; }
+.screen .state { font-size: 12px; line-height: 16px; color: var(--soft); }
+.screen.failed .state { color: var(--bad); }
+
+#library { overflow-y: auto; padding: 20px 24px 24px; }
+.bar { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
+.bar h2 { margin-right: auto; }
+.btn {
+  height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--raised); transition: background-color 140ms var(--ease);
+}
+.btn:hover { background: #2c2c2f; }
+.btn.main { background: var(--text); color: #171717; border-color: transparent; }
+.btn.main:hover { background: #fff; }
+#address { display: none; gap: 8px; margin-bottom: 16px; }
+#address.open { display: flex; }
+#address input {
+  flex: 1; height: 32px; padding: 0 12px; border-radius: 8px;
+  border: 1px solid var(--line); background: var(--deep); user-select: text;
+}
+#notice { color: var(--soft); margin-bottom: 16px; }
+#notice:empty { display: none; }
+#grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 20px 16px; }
+.item { position: relative; }
+.item .pick { display: block; width: 100%; padding: 0; border: 0; background: none; text-align: left; border-radius: 8px; }
+.item .pic {
+  display: grid; place-items: center; aspect-ratio: 16 / 9; border-radius: 8px;
+  background: var(--card) center / cover no-repeat; box-shadow: inset 0 0 0 1px var(--line);
+  color: var(--mute); font-size: 12px; transition: opacity 140ms var(--ease);
+}
+.item .pick:hover .pic { opacity: .82; }
+.item.on .pic { outline: 2px solid var(--accent); outline-offset: 2px; }
+.item .title { display: block; margin-top: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.item .kind { display: block; font-size: 12px; line-height: 16px; color: var(--mute); }
+.item .drop {
+  position: absolute; top: 8px; right: 8px; height: 24px; padding: 0 8px; border-radius: 4px; border: 0;
+  font-size: 12px; background: rgb(15 15 16 / .88); opacity: 0; transition: opacity 140ms var(--ease);
+}
+.item:hover .drop, .drop:focus-visible { opacity: 1; }
+
+#options { overflow-y: auto; border-left: 1px solid var(--line); padding: 20px 20px 24px; }
+#options h2 { margin: 28px 0 8px; }
+#options h2:first-child { margin-top: 0; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px; }
+.row output { color: var(--soft); }
+.slide { display: block; padding: 8px 0; }
+.slide span { display: flex; justify-content: space-between; }
+.slide input { width: 100%; margin: 8px 0 0; accent-color: var(--accent); }
+.hint { font-size: 12px; line-height: 16px; color: var(--mute); padding-bottom: 8px; }
+.row input[type=checkbox] {
+  appearance: none; flex: none; width: 36px; height: 20px; border-radius: 10px; background: #3a3a3e;
+  position: relative; cursor: pointer; transition: background-color 140ms var(--ease);
+}
+.row input[type=checkbox]::before {
+  content: ""; position: absolute; inset: 4px auto auto 4px; width: 12px; height: 12px; border-radius: 6px;
+  background: var(--text); transition: transform 140ms var(--ease);
+}
+.row input[type=checkbox]:checked { background: var(--accent); }
+.row input[type=checkbox]:checked::before { transform: translateX(16px); background: #171210; }
+select { height: 32px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--raised); }
+#version { margin-top: 28px; }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<section id="wall" aria-label="Monitors"><div id="screens"></div></section>
+
+<main id="library">
+  <div class="bar">
+    <h2 id="heading">Library</h2>
+    <button class="btn" data-do="import" title="Looks in your Lively and Wallpaper Engine folders">Import library</button>
+    <button class="btn" id="open-address">Add web page</button>
+    <button class="btn main" data-do="browse">Add file</button>
+  </div>
+  <form id="address">
+    <input type="url" required placeholder="https://" aria-label="Web address" pattern="https?://.+">
+    <button class="btn">Add</button>
+  </form>
+  <p id="notice" role="status"></p>
+  <div id="grid"></div>
+</main>
+
+<aside id="options" aria-label="Settings">
+  <h2>Performance</h2>
+  <label class="slide"><span>Frame rate limit <output class="num"></output></span>
+    <input type="range" min="10" max="144" step="1" data-key="performance.max_fps" data-unit=" fps"></label>
+  <label class="slide"><span>GPU limit for shaders <output class="num"></output></span>
+    <input type="range" min="0" max="50" step="1" data-key="performance.gpu_budget" data-unit="%" data-zero="Off"></label>
+  <p class="hint">Heavy shaders drop resolution to stay under this</p>
+  <label class="slide"><span>Highest shader resolution <output class="num"></output></span>
+    <input type="range" min="25" max="100" step="5" data-key="performance.render_scale" data-unit="%"></label>
+
+  <h2>Pause when</h2>
+  <label class="row">Windows cover the desktop <input type="checkbox" data-key="performance.pause_when_occluded"></label>
+  <label class="row">A game or video is fullscreen <input type="checkbox" data-key="performance.pause_on_fullscreen"></label>
+  <label class="row">Running on battery <input type="checkbox" data-key="performance.pause_on_battery"></label>
+  <label class="slide"><span>Frame rate on battery <output class="num"></output></span>
+    <input type="range" min="5" max="60" step="1" data-key="performance.battery_fps" data-unit=" fps"></label>
+
+  <h2>Wallpaper</h2>
+  <label class="row">Fit
+    <select data-key="wallpaper.fit"><option value="cover">Fill</option><option value="contain">Show all</option><option value="stretch">Stretch</option></select></label>
+  <label class="row">Change every
+    <select data-key="wallpaper.rotate_minutes" data-number><option value="0">Never</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">Hour</option><option value="1440">Day</option></select></label>
+  <label class="row">One across all monitors <input type="checkbox" data-key="wallpaper.span"></label>
+  <label class="slide"><span>Sound <output class="num"></output></span>
+    <input type="range" min="0" max="100" step="5" data-key="wallpaper.volume" data-unit="%" data-zero="Muted"></label>
+
+  <h2>General</h2>
+  <label class="row">Start with Windows <input type="checkbox" id="autostart"></label>
+  <div class="row"><span>Wallpapers</span><button class="btn" data-do="pause" id="pause">Pause</button></div>
+  <p class="hint num" id="version"></p>
+</aside>
+
+<script>
+const $ = s => document.querySelector(s);
+const send = m => chrome.webview.postMessage(JSON.stringify(m));
+const el = (tag, cls, text) => {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text !== undefined) e.textContent = text;
+  return e;
+};
+const picture = file => file ? `url("https://thumbs.rustpaper/${file}")` : '';
+const label = id => id === 'all' ? 'All monitors' : 'Display ' + id.replace(/\D+/g, '');
+let state, selected, drawn = '';
+
+function drawScreens() {
+  const all = state.screens;
+  if (!all.length) return;
+  if (!all.some(s => s.id === selected)) selected = all[0].id;
+  const left = Math.min(...all.map(s => s.x)), top = Math.min(...all.map(s => s.y));
+  const wide = Math.max(...all.map(s => s.x + s.w)) - left, tall = Math.max(...all.map(s => s.y + s.h)) - top;
+  const gap = 24, k = Math.min((innerWidth - 48 - gap * all.length) / wide, 176 / tall);
+  const box = $('#screens');
+  const focused = document.activeElement?.dataset?.screen;
+  box.style.width = wide * k + gap * (all.length - 1) + 'px';
+  box.style.height = tall * k + 48 + 'px';
+  box.replaceChildren(...all.map(s => {
+    const b = el('button', 'screen' + (s.failed ? ' failed' : ''));
+    const before = all.filter(o => o.x + o.w <= s.x).length;
+    b.style.left = (s.x - left) * k + before * gap + 'px';
+    b.style.top = (s.y - top) * k + 'px';
+    b.style.width = s.w * k + 'px';
+    b.dataset.screen = s.id;
+    b.ariaPressed = s.id === selected;
+    const glass = el('span', 'glass');
+    glass.style.height = s.h * k + 'px';
+    glass.style.backgroundImage = picture(state.library.find(i => i.source === s.source)?.thumb);
+    let status = s.status;
+    if (s.active && s.gpu != null) status += `, GPU ${(s.gpu * 100).toFixed(1)}%`;
+    if (s.active && s.scale < .995) status += `, ${Math.round(s.scale * 100)}% resolution`;
+    const line = el('span', 'state num', status);
+    line.title = status;
+    b.append(glass, el('span', 'name', `${label(s.id)}: ${s.title}`), line);
+    b.onclick = () => { selected = s.id; drawScreens(); drawLibrary(); };
+    return b;
+  }));
+  if (focused) box.querySelector(`[data-screen="${CSS.escape(focused)}"]`)?.focus();
+}
+
+function drawLibrary() {
+  const now = state.screens.find(s => s.id === selected)?.source;
+  $('#heading').textContent = state.screens.length > 1 ? `Library for ${label(selected)}` : 'Library';
+  const key = JSON.stringify([state.library, now, selected]);
+  if (key === drawn) return;
+  drawn = key;
+  $('#grid').replaceChildren(...state.library.map(i => {
+    const box = el('div', 'item' + (i.source === now ? ' on' : ''));
+    const pick = el('button', 'pick');
+    const pic = el('span', 'pic', i.thumb ? '' : 'No preview');
+    pic.style.backgroundImage = picture(i.thumb);
+    pick.append(pic, el('span', 'title', i.title), el('span', 'kind', i.kind));
+    pick.title = i.source;
+    pick.onclick = () => send({ do: 'set', source: i.source, monitor: selected === 'all' ? undefined : selected });
+    box.append(pick);
+    if (i.own) {
+      const drop = el('button', 'drop', 'Remove');
+      drop.ariaLabel = `Remove ${i.title} from the library`;
+      drop.onclick = () => send({ do: 'remove', source: i.source });
+      box.append(drop);
+    }
+    return box;
+  }));
+}
+
+function showValue(input) {
+  const out = input.closest('.slide')?.querySelector('output');
+  if (out) out.textContent = input.value === '0' && input.dataset.zero || input.value + input.dataset.unit;
+}
+
+for (const input of document.querySelectorAll('[data-key]')) {
+  const [section, key] = input.dataset.key.split('.');
+  input.oninput = () => showValue(input);
+  input.onchange = () => send({
+    do: 'change', section, key,
+    value: input.type === 'checkbox' ? input.checked
+      : input.type === 'range' || 'number' in input.dataset ? Number(input.value) : input.value,
+  });
+}
+
+chrome.webview.addEventListener('message', ({ data }) => {
+  state = data;
+  drawScreens();
+  drawLibrary();
+  for (const input of document.querySelectorAll('[data-key]')) {
+    if (input.matches(':active')) continue; // Being dragged right now.
+    const [section, key] = input.dataset.key.split('.');
+    const value = data.config[section][key];
+    if (input.type === 'checkbox') input.checked = value;
+    else {
+      if (input.tagName === 'SELECT' && ![...input.options].some(o => o.value === String(value)))
+        input.add(new Option(`${value} minutes`, value));
+      input.value = value;
+    }
+    showValue(input);
+  }
+  $('#autostart').checked = data.autostart;
+  $('#pause').textContent = data.paused ? 'Resume' : 'Pause';
+  $('#notice').textContent = data.notice;
+  $('#version').textContent = 'RustPaper ' + data.version;
+});
+$('#autostart').onchange = e => send({ do: 'autostart', on: e.target.checked });
+for (const b of document.querySelectorAll('[data-do]')) b.onclick = () => send({ do: b.dataset.do });
+$('#open-address').onclick = () => { $('#address').classList.toggle('open'); $('#address input').focus(); };
+$('#address').onsubmit = e => {
+  e.preventDefault();
+  send({ do: 'add', source: $('#address input').value });
+  $('#address').classList.remove('open');
+  e.target.reset();
+};
+addEventListener('resize', () => state && drawScreens());
+send({ do: 'ready' });
+</script>
+</body>
+</html>

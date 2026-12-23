@@ -1,36 +1,123 @@
-//! RustPaper — a fast, GPU-friendly live wallpaper engine for Windows.
-//!
-//! See the README for the project's goals and roadmap. This is the v0.1
-//! foundation: it attaches a render window to the desktop, runs a governed
-//! render loop that gets out of the way of games and saves power, and exposes
-//! controls from the system tray.
+//! RustPaper: live wallpapers for Windows that stay off your GPU.
 
-// Don't pop a console window in release builds.
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
+mod cmd;
 mod config;
-mod control;
 mod engine;
+mod geom;
 mod governor;
+mod gpu;
+mod logger;
 mod platform;
 mod render;
-mod tray;
+mod source;
+mod thumbs;
+mod ui;
 
-use anyhow::Result;
+use anyhow::{Context, Result, bail};
+use windows::Win32::{
+    Foundation::*,
+    System::{Com::*, Console::*, DataExchange::COPYDATASTRUCT, Threading::*},
+    UI::{HiDpi::*, WindowsAndMessaging::*},
+};
+use windows_core::{HSTRING, w};
 
-fn main() -> Result<()> {
-    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
-
-    let config = config::Config::load_or_create()?;
-    log::info!("RustPaper {} starting", env!("CARGO_PKG_VERSION"));
-
-    let tray_hwnd = tray::install()?;
-
-    let result = engine::run(config);
-
-    tray::remove(tray_hwnd);
-    if let Err(e) = &result {
-        log::error!("exited with error: {e:#}");
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        if !args.is_empty() {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
     }
-    result
+    logger::start();
+    if let Err(e) = start(&args) {
+        log::error!("{e:#}");
+        if args.is_empty() {
+            let text = HSTRING::from(format!("RustPaper could not start.\n\n{e:#}"));
+            unsafe { MessageBoxW(None, &text, w!("RustPaper"), MB_ICONERROR) };
+        } else {
+            eprintln!("rustpaper: {e:#}");
+        }
+        std::process::exit(1);
+    }
+}
+
+fn start(args: &[String]) -> Result<()> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words[..] {
+        ["help" | "--help" | "-h" | "/?"] => {
+            println!("{}", cmd::HELP);
+            return Ok(());
+        }
+        ["--version" | "-V"] => {
+            println!("rustpaper {}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        ["snapshot", source, out] => return snapshot(source, out),
+        _ => {}
+    }
+    // Resolve paths here: the running copy has a different current folder.
+    let mut words: Vec<String> = args.to_vec();
+    if words.first().is_some_and(|w| w == "set")
+        && let Some(s) = words.get_mut(1)
+        && std::path::Path::new(s).exists()
+    {
+        *s = std::path::absolute(&s)?.to_string_lossy().into_owned();
+    }
+    let borrowed: Vec<&str> = words.iter().map(String::as_str).collect();
+    let command = cmd::parse(&borrowed);
+    let settings = borrowed == ["settings"];
+    if !words.is_empty() && command.is_none() && !settings {
+        bail!("unknown command\n\n{}", cmd::HELP);
+    }
+
+    unsafe {
+        let _mutex = CreateMutexW(None, false, w!("RustPaper.SingleInstance"))?;
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            return forward(&if words.is_empty() { vec!["settings".into()] } else { words });
+        }
+        if command == Some(cmd::Cmd::Quit) {
+            return Ok(());
+        }
+        log::info!("RustPaper {}", env!("CARGO_PKG_VERSION"));
+        let first_run = !config::Config::path().exists();
+        let config = config::Config::load_or_reset();
+        ui::start(first_run || settings);
+        if let Some(c) = command {
+            cmd::send(c);
+        }
+        let result = engine::run(config);
+        ui::remove_tray();
+        result
+    }
+}
+
+/// Pass the command to the copy that is already running.
+fn forward(words: &[String]) -> Result<()> {
+    unsafe {
+        let hwnd = FindWindowW(ui::CONTROL_CLASS, None).context("RustPaper is still starting, try again")?;
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let _ = AllowSetForegroundWindow(pid);
+        let text = words.join("\n");
+        let data = COPYDATASTRUCT { dwData: 0, cbData: text.len() as u32, lpData: text.as_ptr() as _ };
+        let ok = SendMessageW(hwnd, WM_COPYDATA, None, Some(LPARAM(&data as *const _ as isize)));
+        if ok.0 != 1 {
+            bail!("the running copy did not accept that");
+        }
+        Ok(())
+    }
+}
+
+fn snapshot(source: &str, out: &str) -> Result<()> {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+    let source::Media::Shader(code) = source::resolve(source)?.media else {
+        bail!("snapshot only works with shaders");
+    };
+    thumbs::snapshot(&gpu::Gpu::new()?, &code, 1920, 1080)?.save(out)?;
+    println!("wrote {out}");
+    Ok(())
 }

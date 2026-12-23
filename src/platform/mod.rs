@@ -1,119 +1,199 @@
-//! Windows platform layer: everything that talks to Win32 lives here so the
-//! rest of the crate stays testable.
+//! Everything that asks Windows a question.
 
 pub mod desktop;
 
-use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITORINFO, MONITOR_DEFAULTTOPRIMARY, MonitorFromWindow,
+use windows::Win32::{
+    Foundation::*,
+    Graphics::{Dwm::*, Gdi::*},
+    System::{Power::*, Registry::*},
+    UI::{Shell::*, WindowsAndMessaging::*},
 };
-use windows::Win32::System::Power::GetSystemPowerStatus;
-use windows::Win32::System::Power::SYSTEM_POWER_STATUS;
-use windows::Win32::UI::Shell::{
-    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowRect, IsWindowVisible,
-};
+use windows_core::{BOOL, PCWSTR, w};
 
-use crate::governor::{PowerSource, SystemState};
+use crate::{geom::Rect, governor::PowerSource};
 
-/// Sample the live machine state for the governor. `wallpaper` is the HWND of
-/// our wallpaper window (so we never count it against itself).
-pub fn sample_state(wallpaper: HWND) -> SystemState {
-    SystemState {
-        fullscreen_app_active: fullscreen_app_active(),
-        wallpaper_occluded: wallpaper_occluded(wallpaper),
-        session_idle: false, // TODO(v0.2): WTS session + monitor-power notifications.
-        power: power_source(),
+pub fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain([0]).collect()
+}
+
+impl From<RECT> for Rect {
+    fn from(r: RECT) -> Self {
+        Rect::new(r.left, r.top, r.right, r.bottom)
     }
 }
 
-/// Uses the shell's own notion of whether a fullscreen/presentation app owns the
-/// screen. This is what the taskbar uses to hide itself, so it matches reality
-/// for games, fullscreen video and slideshows.
-fn fullscreen_app_active() -> bool {
-    unsafe {
-        match SHQueryUserNotificationState() {
-            Ok(state) => {
-                state == QUNS_BUSY
-                    || state == QUNS_RUNNING_D3D_FULL_SCREEN
-                    || state == QUNS_PRESENTATION_MODE
+#[derive(Debug, Clone, PartialEq)]
+pub struct Monitor {
+    /// GDI device name, like `\\.\DISPLAY1`.
+    pub id: String,
+    pub rect: Rect,
+    pub primary: bool,
+}
+
+pub fn monitors() -> Vec<Monitor> {
+    unsafe extern "system" fn each(m: HMONITOR, _: HDC, _: *mut RECT, out: LPARAM) -> BOOL {
+        unsafe {
+            let out = &mut *(out.0 as *mut Vec<Monitor>);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(m, &mut info.monitorInfo).as_bool() {
+                let n = info.szDevice.iter().position(|&c| c == 0).unwrap_or(32);
+                out.push(Monitor {
+                    id: String::from_utf16_lossy(&info.szDevice[..n]),
+                    rect: info.monitorInfo.rcMonitor.into(),
+                    primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
+                });
             }
-            Err(_) => false,
         }
+        true.into()
     }
+    let mut out = Vec::<Monitor>::new();
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(each), LPARAM(&mut out as *mut _ as isize));
+    }
+    out.sort_by(|a, b| a.id.cmp(&b.id));
+    out
 }
 
-fn power_source() -> PowerSource {
-    unsafe {
-        let mut status = SYSTEM_POWER_STATUS::default();
-        if GetSystemPowerStatus(&mut status).is_ok() {
-            match status.ACLineStatus {
-                0 => PowerSource::Battery,
-                1 => PowerSource::Ac,
-                _ => PowerSource::Unknown,
-            }
-        } else {
-            PowerSource::Unknown
-        }
-    }
-}
-
-/// True when the primary monitor (where the wallpaper lives) is fully covered by
-/// an opaque foreground window, so none of the wallpaper is visible and there is
-/// nothing to gain from rendering.
-fn wallpaper_occluded(wallpaper: HWND) -> bool {
-    unsafe {
-        let fg = GetForegroundWindow();
-        if fg.is_invalid() || fg == wallpaper {
-            return false;
-        }
-        if !IsWindowVisible(fg).as_bool() {
-            return false;
-        }
-
-        // Ignore the shell itself (desktop, taskbar); it doesn't hide wallpaper.
-        let class = class_name(fg);
-        if matches!(
-            class.as_str(),
-            "Progman" | "WorkerW" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd"
-        ) {
-            return false;
-        }
-
-        let mut win = RECT::default();
-        if GetWindowRect(fg, &mut win).is_err() {
-            return false;
-        }
-        let Some(mon) = primary_monitor_rect(wallpaper) else {
-            return false;
-        };
-
-        // The foreground window must cover the whole monitor rect.
-        win.left <= mon.left
-            && win.top <= mon.top
-            && win.right >= mon.right
-            && win.bottom >= mon.bottom
-    }
-}
-
-fn primary_monitor_rect(hwnd: HWND) -> Option<RECT> {
-    unsafe {
-        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        if GetMonitorInfoW(mon, &mut info).as_bool() {
-            Some(info.rcMonitor)
-        } else {
-            None
-        }
+pub fn power_source() -> PowerSource {
+    let mut s = SYSTEM_POWER_STATUS::default();
+    match unsafe { GetSystemPowerStatus(&mut s) } {
+        Ok(()) if s.ACLineStatus == 0 => PowerSource::Battery,
+        Ok(()) if s.ACLineStatus == 1 => PowerSource::Ac,
+        _ => PowerSource::Unknown,
     }
 }
 
 fn class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    String::from_utf16_lossy(&buf[..n as usize])
+}
+
+/// Rectangles of every window that hides what is behind it.
+pub fn opaque_windows() -> Vec<Rect> {
+    unsafe extern "system" fn each(hwnd: HWND, out: LPARAM) -> BOOL {
+        if let Some(r) = opaque_rect(hwnd) {
+            unsafe { (*(out.0 as *mut Vec<Rect>)).push(r) };
+        }
+        true.into()
+    }
+    let mut out = Vec::<Rect>::new();
     unsafe {
-        let mut buf = [0u16; 256];
-        let len = GetClassNameW(hwnd, &mut buf);
-        String::from_utf16_lossy(&buf[..len as usize])
+        let _ = EnumWindows(Some(each), LPARAM(&mut out as *mut _ as isize));
+    }
+    out
+}
+
+fn opaque_rect(hwnd: HWND) -> Option<Rect> {
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+            return None;
+        }
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        // Click-through windows are overlays (FPS counters, screen dimmers).
+        if ex.contains(WS_EX_TRANSPARENT) {
+            return None;
+        }
+        // Composited tool windows are overlays too; their contents may be clear.
+        if ex.contains(WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOOLWINDOW) {
+            return None;
+        }
+        if ex.contains(WS_EX_LAYERED) {
+            let (mut alpha, mut flags) = (0u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS(0));
+            GetLayeredWindowAttributes(hwnd, None, Some(&mut alpha), Some(&mut flags)).ok()?;
+            if flags.contains(LWA_COLORKEY) || (flags.contains(LWA_ALPHA) && alpha < 255) {
+                return None;
+            }
+        }
+        // Windows on other virtual desktops and suspended store apps are cloaked.
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+        if cloaked != 0 || matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW") {
+            return None;
+        }
+        let mut r = RECT::default();
+        DwmGetWindowAttribute(hwnd, DWMWA_EXTENDED_FRAME_BOUNDS, &mut r as *mut _ as _, 16)
+            .or_else(|_| GetWindowRect(hwnd, &mut r))
+            .ok()?;
+        let r = Rect::from(r);
+        (r.area() > 0).then_some(r)
+    }
+}
+
+/// A game, video or presentation has taken over a screen.
+pub fn fullscreen_app(monitors: &[Rect]) -> bool {
+    unsafe {
+        if matches!(
+            SHQueryUserNotificationState(),
+            Ok(QUNS_RUNNING_D3D_FULL_SCREEN | QUNS_PRESENTATION_MODE)
+        ) {
+            return true;
+        }
+        // Borderless games. A maximized window is not one: it only hides its
+        // own monitor, which the occlusion check already handles.
+        let fg = GetForegroundWindow();
+        !fg.is_invalid()
+            && !IsZoomed(fg).as_bool()
+            && opaque_rect(fg).is_some_and(|r| monitors.iter().any(|m| r.contains(*m)))
+    }
+}
+
+/// Cursor position, when it is over the desktop rather than some window.
+pub fn cursor_on_desktop() -> Option<(i32, i32)> {
+    unsafe {
+        let mut p = POINT::default();
+        GetCursorPos(&mut p).ok()?;
+        let root = GetAncestor(WindowFromPoint(p), GA_ROOT);
+        matches!(class_name(root).as_str(), "Progman" | "WorkerW").then_some((p.x, p.y))
+    }
+}
+
+const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+const RUN_NAME: PCWSTR = w!("RustPaper");
+
+pub fn autostart() -> bool {
+    unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, RRF_RT_REG_SZ, None, None, None).is_ok()
+    }
+}
+
+pub fn set_autostart(on: bool) -> anyhow::Result<()> {
+    unsafe {
+        if on {
+            let exe = wide(&format!("\"{}\"", std::env::current_exe()?.display()));
+            RegSetKeyValueW(
+                HKEY_CURRENT_USER,
+                RUN_KEY,
+                RUN_NAME,
+                REG_SZ.0,
+                Some(exe.as_ptr() as _),
+                (exe.len() * 2) as u32,
+            )
+            .ok()?;
+        } else if autostart() {
+            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME).ok()?;
+        }
+    }
+    Ok(())
+}
+
+pub fn steam_path() -> Option<std::path::PathBuf> {
+    unsafe {
+        let mut buf = [0u16; 512];
+        let mut size = size_of_val(&buf) as u32;
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            w!(r"Software\Valve\Steam"),
+            w!("SteamPath"),
+            RRF_RT_REG_SZ,
+            None,
+            Some(buf.as_mut_ptr() as _),
+            Some(&mut size),
+        )
+        .ok()
+        .ok()?;
+        let n = buf.iter().position(|&c| c == 0)?;
+        Some(String::from_utf16_lossy(&buf[..n]).into())
     }
 }

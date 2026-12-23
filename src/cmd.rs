@@ -1,0 +1,95 @@
+//! Messages to the engine thread, from the tray, settings window, command line
+//! and Windows itself.
+
+use std::{
+    collections::VecDeque,
+    sync::{Mutex, OnceLock},
+};
+
+use windows::Win32::{Foundation::HANDLE, System::Threading::*};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Cmd {
+    /// `None` means every monitor.
+    Set { source: String, monitor: Option<String> },
+    Add(String),
+    Remove(String),
+    Import,
+    /// Settings changed in the window: section, key, value.
+    Change(String, String, serde_json::Value),
+    Autostart(bool),
+    Pause(Option<bool>),
+    Next,
+    Reload,
+    /// Windows moved around; check visibility now instead of at the next tick.
+    Look,
+    Locked(bool),
+    DisplayOff(bool),
+    /// The settings window wants fresh numbers.
+    Report,
+    Quit,
+}
+
+static QUEUE: Mutex<VecDeque<Cmd>> = Mutex::new(VecDeque::new());
+static WAKE: OnceLock<usize> = OnceLock::new();
+
+/// Signalled whenever a command is waiting.
+pub fn wake_event() -> HANDLE {
+    HANDLE(*WAKE.get_or_init(|| unsafe { CreateEventW(None, false, false, None).expect("event").0 as usize }) as _)
+}
+
+pub fn send(cmd: Cmd) {
+    QUEUE.lock().unwrap().push_back(cmd);
+    unsafe {
+        let _ = SetEvent(wake_event());
+    }
+}
+
+pub fn next() -> Option<Cmd> {
+    QUEUE.lock().unwrap().pop_front()
+}
+
+pub const HELP: &str = "\
+RustPaper: live wallpapers that stay off your GPU
+
+  rustpaper                             start, or open settings if running
+  rustpaper set <wallpaper> [monitor]   monitor is a number, 1 for DISPLAY1
+  rustpaper pause | resume | next | reload | settings | quit
+  rustpaper snapshot <shader> <out.png> render one frame to a file
+
+<wallpaper> is an image, GIF, video, .html or .glsl file, a web address, a
+Lively or Wallpaper Engine project folder, or builtin:aurora, oxide, contours,
+dunes, drift, spectrum.";
+
+/// Parse command-line words meant for a running copy. `settings` is not here
+/// because the UI thread handles it.
+pub fn parse(words: &[&str]) -> Option<Cmd> {
+    Some(match words {
+        ["set", source] => Cmd::Set { source: source.to_string(), monitor: None },
+        ["set", source, n] => {
+            let n: u32 = n.parse().ok()?;
+            Cmd::Set { source: source.to_string(), monitor: Some(format!(r"\\.\DISPLAY{n}")) }
+        }
+        ["pause"] => Cmd::Pause(Some(true)),
+        ["resume"] => Cmd::Pause(Some(false)),
+        ["next"] => Cmd::Next,
+        ["reload"] => Cmd::Reload,
+        ["quit"] => Cmd::Quit,
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_commands() {
+        let set = |m: Option<&str>| Cmd::Set { source: "a b.mp4".into(), monitor: m.map(Into::into) };
+        assert_eq!(parse(&["set", "a b.mp4"]), Some(set(None)));
+        assert_eq!(parse(&["set", "a b.mp4", "2"]), Some(set(Some(r"\\.\DISPLAY2"))));
+        assert_eq!(parse(&["set", "a b.mp4", "two"]), None);
+        assert_eq!(parse(&["resume"]), Some(Cmd::Pause(Some(false))));
+        assert_eq!(parse(&["frobnicate"]), None);
+    }
+}

@@ -1,86 +1,118 @@
-//! Attaching a window to the Windows desktop, behind the icons.
+//! Putting windows behind the desktop icons.
 //!
-//! Windows paints the desktop wallpaper on a window of class `WorkerW` (or
-//! sometimes directly on `Progman`). The trick, used by Lively and Wallpaper
-//! Engine alike, is to ask `Progman` to spawn a `WorkerW` by sending it the
-//! undocumented message `0x052C`, then reparent our own render window onto that
-//! `WorkerW`. Our window then sits above the solid wallpaper but below the
-//! desktop icons.
-
-use std::sync::atomic::{AtomicIsize, Ordering};
+//! Message `0x052C` makes Explorer split the desktop into layers. What it
+//! produces depends on the Windows version:
+//!
+//! * **Raised desktop** (Windows 11 24H2 and later): `Progman` itself holds the
+//!   icon view and, below it, a child `WorkerW` with the static wallpaper. Ours
+//!   goes in `Progman`, directly under the icon view.
+//! * **Classic**: a separate top-level `WorkerW` sits behind the icons, and ours
+//!   goes inside it.
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, FindWindowExW, FindWindowW, SMTO_NORMAL, SendMessageTimeoutW,
+use windows::Win32::{
+    Foundation::*, System::LibraryLoader::GetModuleHandleW, UI::WindowsAndMessaging::*,
 };
-use windows::core::{BOOL, w};
+use windows_core::{BOOL, w};
 
-/// The undocumented Progman message that forces a WorkerW to be created.
-const WM_SPAWN_WORKERW: u32 = 0x052C;
+use crate::geom::Rect;
 
-/// Find (creating if needed) the WorkerW window that the wallpaper is drawn on,
-/// and return its handle so a render window can be parented to it.
-pub fn find_worker_w() -> Result<HWND> {
-    unsafe {
-        let progman = FindWindowW(w!("Progman"), None).context("desktop Progman not found")?;
-
-        // Ask Progman to create the WorkerW behind the icons. We ignore the
-        // result; on some builds the message is a no-op and Progman is used
-        // directly as the parent (handled by the fallback below).
-        let _ = SendMessageTimeoutW(
-            progman,
-            WM_SPAWN_WORKERW,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_NORMAL,
-            1000,
-            None,
-        );
-
-        // Walk top-level windows looking for the WorkerW that is the sibling of
-        // the one hosting SHELLDLL_DefView (the desktop icon view).
-        FOUND_WORKERW.store(0, Ordering::SeqCst);
-        let _ = EnumWindows(Some(enum_proc), LPARAM(0));
-        let found = FOUND_WORKERW.load(Ordering::SeqCst);
-        if found != 0 {
-            return Ok(HWND(found as *mut _));
-        }
-
-        // Fallback: no detached WorkerW on this configuration, parent to Progman
-        // directly. This is the pre-WorkerW behaviour and still works.
-        log::warn!("no WorkerW found, falling back to Progman as wallpaper host");
-        Ok(progman)
-    }
+#[derive(Debug, Clone, Copy)]
+pub struct Desktop {
+    host: HWND,
+    /// The icon view to stay below, when it shares our host.
+    icons: Option<HWND>,
 }
 
-static FOUND_WORKERW: AtomicIsize = AtomicIsize::new(0);
+impl Desktop {
+    pub fn find() -> Result<Self> {
+        unsafe {
+            let progman = FindWindowW(w!("Progman"), None).context("Explorer is not running")?;
+            SendMessageTimeoutW(progman, 0x052C, WPARAM(0xD), LPARAM(1), SMTO_NORMAL, 1000, None);
 
-unsafe extern "system" fn enum_proc(top: HWND, _: LPARAM) -> BOOL {
-    unsafe {
-        // Does this top-level window host the desktop icon view?
-        let defview = FindWindowExW(Some(top), None, w!("SHELLDLL_DefView"), None);
-        if defview.map(|h| !h.is_invalid()).unwrap_or(false) {
-            // The wallpaper WorkerW is the next sibling of class WorkerW.
-            if let Ok(worker) = FindWindowExW(None, Some(top), w!("WorkerW"), None) {
-                if !worker.is_invalid() {
-                    FOUND_WORKERW.store(worker.0 as isize, Ordering::SeqCst);
-                    return BOOL(0); // stop enumerating
-                }
+            let raised = GetWindowLongPtrW(progman, GWL_EXSTYLE) as u32
+                & WS_EX_NOREDIRECTIONBITMAP.0
+                != 0;
+            if raised {
+                let icons = FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), None)
+                    .context("no icon view on the desktop")?;
+                return Ok(Self { host: progman, icons: Some(icons) });
+            }
+
+            let mut host = HWND::default();
+            let _ = EnumWindows(Some(find_classic), LPARAM(&mut host as *mut _ as isize));
+            if host.is_invalid() {
+                bail!("Explorer did not create a wallpaper layer");
+            }
+            Ok(Self { host, icons: None })
+        }
+    }
+
+    pub fn alive(&self) -> bool {
+        unsafe { IsWindow(Some(self.host)).as_bool() }
+    }
+
+    /// Create a window covering `area` (screen coordinates), below the icons
+    /// and above any wallpaper window made earlier.
+    pub fn create_window(&self, area: Rect) -> Result<HWND> {
+        unsafe {
+            let instance = GetModuleHandleW(None)?.into();
+            let class = w!("RustPaperWallpaper");
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(wallpaper_proc),
+                hInstance: instance,
+                lpszClassName: class,
+                ..Default::default()
+            });
+            let mut origin = RECT::default();
+            GetWindowRect(self.host, &mut origin)?;
+            // The raised desktop only composites layered children.
+            let ex = WS_EX_NOACTIVATE | if self.icons.is_some() { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
+            let hwnd = CreateWindowExW(
+                ex,
+                class,
+                w!("RustPaper wallpaper"),
+                WS_CHILD | WS_DISABLED | WS_CLIPCHILDREN,
+                area.l - origin.left,
+                area.t - origin.top,
+                area.w(),
+                area.h(),
+                Some(self.host),
+                None,
+                Some(instance),
+                None,
+            )
+            .context("creating the wallpaper window")?;
+            if self.icons.is_some() {
+                SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
+            }
+            SetWindowPos(hwnd, Some(self.icons.unwrap_or(HWND_TOP)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
+            Ok(hwnd)
+        }
+    }
+
+    /// Repaint the ordinary Windows wallpaper after our windows are gone.
+    pub fn restore(&self) {
+        if self.icons.is_none() {
+            unsafe {
+                let _ = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, None, SPIF_UPDATEINIFILE);
             }
         }
-        BOOL(1) // keep going
     }
 }
 
-/// Parent `child` onto `host` so it renders as part of the desktop.
-pub fn attach_to_desktop(child: HWND, host: HWND) -> Result<()> {
+unsafe extern "system" fn wallpaper_proc(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    unsafe { DefWindowProcW(h, msg, w, l) }
+}
+
+unsafe extern "system" fn find_classic(top: HWND, out: LPARAM) -> BOOL {
     unsafe {
-        use windows::Win32::UI::WindowsAndMessaging::SetParent;
-        SetParent(child, Some(host)).context("SetParent onto desktop host failed")?;
+        if FindWindowExW(Some(top), None, w!("SHELLDLL_DefView"), None).is_ok()
+            && let Ok(worker) = FindWindowExW(None, Some(top), w!("WorkerW"), None)
+        {
+            *(out.0 as *mut HWND) = worker;
+            return false.into();
+        }
+        true.into()
     }
-    if host.is_invalid() {
-        bail!("desktop host handle is invalid");
-    }
-    Ok(())
 }

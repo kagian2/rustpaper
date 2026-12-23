@@ -1,39 +1,73 @@
 [package]
 name = "rustpaper"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "A fast, GPU-friendly live wallpaper and Windows customization engine."
+description = "A live wallpaper engine for Windows that stays off your GPU."
 license = "MIT"
 repository = "https://github.com/kagian2/rustpaper"
 authors = ["kagian2"]
 
 [dependencies]
 anyhow = "1.0.105"
-dirs = "7.0.0"
-env_logger = "0.11.13"
-log = "0.4.35"
+image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+log = { version = "0.4.35", features = ["std"] }
+naga = { version = "31.0.1", features = ["glsl-in", "hlsl-out"] }
 serde = { version = "1.0.230", features = ["derive"] }
+serde_json = "1.0.157"
 toml = "1.2.3"
+webview2-com = "0.39"
+windows-core = "0.62"
 
 [dependencies.windows]
-version = "0.101.0"
+version = "0.62"
 features = [
     "Win32_Foundation",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_Graphics_Direct3D_Fxc",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Media_MediaFoundation",
+    "Win32_Security",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_RemoteDesktop",
+    "Win32_System_SystemServices",
     "Win32_System_Threading",
-    "Win32_UI_Shell",
-    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
     "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
+    "Win32_UI_WindowsAndMessaging",
 ]
+
+[build-dependencies]
+winresource = "0.1.34"
+
+# Shader translation and image decoding are painfully slow unoptimized.
+[profile.dev.package."*"]
+opt-level = 2
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 panic = "abort"
+strip = true
 
-[[bin]]
-name = "rustpaper"
-path = "src/main.rs"
+# Optimized but quick to rebuild: cargo build --profile quick
+[profile.quick]
+inherits = "release"
+lto = false
+codegen-units = 16
+incremental = true
+strip = false

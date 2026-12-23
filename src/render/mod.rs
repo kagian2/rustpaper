@@ -1,37 +1,88 @@
-//! Wallpaper backends.
-//!
-//! A backend knows how to draw one frame onto the wallpaper window. v0.1 ships a
-//! GDI [`gradient`] backend to prove the full pipeline (desktop attach → render
-//! loop → governor). The GPU-heavy backends that make RustPaper a real Wallpaper
-//! Engine / Lively replacement — video, web (HTML/JS), and GLSL/WGSL shaders —
-//! implement this same trait and drop in behind it.
+//! Wallpaper engines. Each one draws into its own desktop window.
 
-pub mod gradient;
+pub mod image;
+pub mod shader;
+pub mod video;
+pub mod web;
 
 use anyhow::Result;
-use windows::Win32::Graphics::Gdi::HDC;
+use windows::Win32::Foundation::HWND;
 
-/// One pluggable wallpaper source.
-pub trait WallpaperBackend {
-    /// Human-readable name, shown in the tray tooltip.
-    fn name(&self) -> &str;
+use crate::{
+    audio::Bands,
+    config::{Config, Fit},
+    gpu::Gpu,
+    source::Media,
+};
 
-    /// Draw a single frame. `t` is seconds since the backend started, so
-    /// animated backends can advance without tracking their own clock.
-    ///
-    /// `hdc` is the device context of the wallpaper window; `width`/`height` are
-    /// its pixel size. Backends that render on the GPU will later ignore `hdc`
-    /// and present to their own swapchain bound to the same HWND.
-    fn render(&mut self, hdc: HDC, width: i32, height: i32, t: f64) -> Result<()>;
+pub struct Frame<'a> {
+    /// Seconds of visible playback; stands still while paused.
+    pub time: f64,
+    pub fps: u32,
+    /// Cursor over the desktop, in pixels from the wallpaper's top left.
+    pub cursor: Option<(i32, i32)>,
+    pub audio: &'a Bands,
 }
 
-/// Build the backend named in config. Unknown names fall back to the gradient.
-pub fn build(name: &str) -> Box<dyn WallpaperBackend> {
-    match name {
-        "gradient" => Box::new(gradient::GradientBackend::new()),
-        other => {
-            log::warn!("backend '{other}' not implemented yet; using gradient");
-            Box::new(gradient::GradientBackend::new())
-        }
+pub trait Wallpaper {
+    fn frame(&mut self, gpu: &Gpu, frame: &Frame) -> Result<()>;
+    fn set_paused(&mut self, _paused: bool, _hidden: bool) {}
+    fn configure(&mut self, _config: &Config) {}
+    /// One frame is all there will ever be.
+    fn is_static(&self) -> bool {
+        false
+    }
+    fn wants_audio(&self) -> bool {
+        false
+    }
+    /// Share of GPU time in use (0..=1) and current render scale.
+    fn load(&self) -> Option<(f64, f64)> {
+        None
+    }
+}
+
+pub fn open(
+    gpu: &Gpu,
+    web: &mut web::Browser,
+    hwnd: HWND,
+    size: (u32, u32),
+    media: &Media,
+    config: &Config,
+) -> Result<Box<dyn Wallpaper>> {
+    let mut w: Box<dyn Wallpaper> = match media {
+        Media::Shader(code) => Box::new(shader::Shader::new(gpu, hwnd, size, code)?),
+        Media::Image(p) => Box::new(image::Still::new(gpu, hwnd, size, p, config.wallpaper.fit)?),
+        Media::Gif(p) => Box::new(image::Gif::new(gpu, hwnd, size, p, config.wallpaper.fit)?),
+        Media::Video(p) => Box::new(video::Video::new(gpu, hwnd, size, p, config.wallpaper.fit)?),
+        Media::Page { .. } | Media::Url(_) => Box::new(web.open(hwnd, size, media)?),
+    };
+    w.configure(config);
+    Ok(w)
+}
+
+/// Where a picture lands: `scale` and `offset` map screen 0..1 to picture 0..1.
+/// Values outside 0..1 are the black bars of [`Fit::Contain`].
+pub fn place(src: (u32, u32), dst: (u32, u32), fit: Fit) -> ([f32; 2], [f32; 2]) {
+    let ratio = (dst.0 as f32 / dst.1 as f32) / (src.0 as f32 / src.1 as f32);
+    let scale = match fit {
+        Fit::Stretch => [1.0, 1.0],
+        Fit::Cover => [ratio.min(1.0), (1.0 / ratio).min(1.0)],
+        Fit::Contain => [ratio.max(1.0), (1.0 / ratio).max(1.0)],
+    };
+    (scale, [(1.0 - scale[0]) / 2.0, (1.0 - scale[1]) / 2.0])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cover_crops_and_contain_letterboxes() {
+        // A square picture on a 2:1 screen.
+        let (scale, offset) = place((100, 100), (200, 100), Fit::Cover);
+        assert_eq!((scale, offset), ([1.0, 0.5], [0.0, 0.25]));
+        let (scale, offset) = place((100, 100), (200, 100), Fit::Contain);
+        assert_eq!((scale, offset), ([2.0, 1.0], [-0.5, 0.0]));
+        assert_eq!(place((1, 9), (16, 9), Fit::Stretch).0, [1.0, 1.0]);
     }
 }

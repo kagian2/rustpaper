@@ -1,14 +1,6 @@
-//! The performance governor.
-//!
-//! This is the heart of RustPaper and the reason it exists. Wallpaper Engine
-//! and Lively both have a tendency to keep rendering at full tilt even when
-//! nothing of the wallpaper is visible, which is how a 3080 Ti ends up pinned.
-//!
-//! The governor's job is to look at the current machine state once per tick and
-//! decide what the render loop should do: run at some FPS, or stop entirely. The
-//! decision logic here is deliberately pure (it takes a [`SystemState`] and
-//! returns a [`RenderDecision`]) so it can be unit tested without touching
-//! Win32. The platform layer is responsible for filling in a `SystemState`.
+//! The performance governor: decides, per monitor, whether a wallpaper may
+//! render and how fast. Pure logic, so it can be tested without Win32; the
+//! platform layer fills in [`SystemState`].
 
 /// How the machine is powered right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -23,8 +15,7 @@ pub enum PowerSource {
 pub struct SystemState {
     /// A real fullscreen app (game, video, presentation) owns the screen.
     pub fullscreen_app_active: bool,
-    /// The wallpaper's monitor is fully covered by an opaque foreground window
-    /// (e.g. a maximized browser). Nothing of the wallpaper is visible.
+    /// Opaque windows together cover this monitor, so nothing would be seen.
     pub wallpaper_occluded: bool,
     /// The user's session is locked or the monitor is asleep.
     pub session_idle: bool,
@@ -49,8 +40,8 @@ pub struct GovernorPolicy {
 impl Default for GovernorPolicy {
     fn default() -> Self {
         Self {
-            max_fps: 60,
-            battery_fps: 24,
+            max_fps: 30,
+            battery_fps: 15,
             pause_on_fullscreen: true,
             pause_when_occluded: true,
             pause_on_battery: false,
@@ -80,7 +71,7 @@ impl PauseReason {
     pub fn as_str(self) -> &'static str {
         match self {
             PauseReason::FullscreenApp => "fullscreen app active",
-            PauseReason::Occluded => "wallpaper hidden",
+            PauseReason::Occluded => "covered by windows",
             PauseReason::SessionIdle => "session locked / display off",
             PauseReason::Battery => "on battery",
             PauseReason::UserRequested => "paused by user",
@@ -134,7 +125,7 @@ mod tests {
     #[test]
     fn renders_at_max_fps_when_visible_on_ac() {
         let d = decide(active(), GovernorPolicy::default(), false);
-        assert_eq!(d, RenderDecision::Render { fps: 60 });
+        assert_eq!(d, RenderDecision::Render { fps: 30 });
     }
 
     #[test]
@@ -163,7 +154,7 @@ mod tests {
         s.power = PowerSource::Battery;
         assert_eq!(
             decide(s, GovernorPolicy::default(), false),
-            RenderDecision::Render { fps: 24 }
+            RenderDecision::Render { fps: 15 }
         );
     }
 

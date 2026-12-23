@@ -1,104 +1,97 @@
 # RustPaper
 
-A fast, GPU-friendly live wallpaper and Windows customization engine, written in Rust.
+Live wallpapers for Windows that stay off your GPU. One 4 MB program, written in Rust.
 
-RustPaper aims to be an open replacement for **Lively Wallpaper** and **Wallpaper Engine** — and eventually a broader Windows customization suite (taskbar, shell, theming) — with one priority above all others: **performance**. A live wallpaper should cost almost nothing when you can't even see it.
+![The settings window](docs/settings.png)
 
-> **Why this exists:** on a machine as capable as a 3080 Ti, existing wallpaper apps can still pin the GPU, because they keep rendering at full frame rate even when a game, a fullscreen video, or a maximized window is covering the desktop. RustPaper's design starts from a performance governor that refuses to waste the GPU.
+## Why it is light
 
----
+- **Covered means stopped.** Each monitor is checked on its own. When windows hide the desktop, that wallpaper stops drawing completely, even if it takes several windows side by side to cover it.
+- **Shaders get a budget.** RustPaper times every shader on the GPU. If one would use more than 10% (you choose the number), it lowers its own resolution, then its frame rate.
+- **Video stays on the GPU.** Frames are decoded by the video engine and go straight to the screen.
+- **Games come first.** It asks Windows for the lowest GPU priority and pauses for fullscreen apps, a locked PC or a sleeping display.
+- **Still images are drawn once.** After that they cost nothing.
 
-## Status: v0.1 — foundation
+Measured on an RTX 3080 Ti with a 1080p and a 1440p monitor:
 
-This is an early but **real, working** foundation, not a mockup. What runs today:
+| | GPU (3D) | CPU (one core) |
+| --- | --- | --- |
+| Any wallpaper, covered by windows | 0% | 0.1% |
+| Still image on both monitors | 0% | 0.1% |
+| 4K 60 fps video plus a second video | 13%, and 37 to 58% of the video decoder | 21 to 23% |
+| A shader built to overload the GPU, limit at 10% | 9 to 11% | 1 to 5% |
 
-- **Desktop attach** — renders a window behind the desktop icons using the `WorkerW` technique (the same approach Lively and Wallpaper Engine use), with a Progman fallback.
-- **Performance governor** — the core of the project. Each tick it samples the machine and decides whether to render and at what FPS:
-  - **Pauses** completely when a fullscreen app (game / video / presentation) owns the screen.
-  - **Pauses** when the wallpaper's monitor is fully covered by an opaque window — nothing visible, nothing rendered.
-  - **Throttles** FPS on battery (configurable), or pauses entirely if you prefer.
-  - Honors a hard **user FPS cap**.
-  - Logic is pure and unit-tested (`cargo test`).
-- **Pluggable backends** — wallpapers implement a `WallpaperBackend` trait. v0.1 ships a cheap animated GDI gradient so you can *watch the governor work in Task Manager*; GPU backends plug in behind the same trait.
-- **System tray** — pause/resume, open the config file, reload config, quit.
-- **TOML config** at `%APPDATA%\RustPaper\config.toml`, created on first run.
+Web wallpapers run in Edge WebView2 and cost what the page costs: two that were tested used 6% and 19% GPU, and several hundred MB of memory.
 
-## Build & run
+## Install
 
-Requires a recent stable Rust toolchain on Windows.
+Download the zip from [Releases](https://github.com/kagian2/rustpaper/releases), unpack it anywhere and run `rustpaper.exe`. It needs 64-bit Windows 10 or 11.
 
-```sh
-cargo run            # debug, with a console + logs
+The program is not code signed, so SmartScreen may warn you the first time, and the first start can take several seconds while your antivirus looks at it.
+
+Click the tray icon for settings. Right-click it to pause, skip to the next wallpaper or quit.
+
+## What it plays
+
+| | |
+| --- | --- |
+| Video | MP4, MOV, MKV, WebM, WMV, AVI, in any format Windows can decode |
+| Images | PNG, JPEG, WebP, BMP, animated GIF |
+| Web | HTML files and web addresses |
+| Shaders | Shadertoy-style GLSL (`.glsl`, `.frag`), single pass, no textures |
+| Lively | Web, video, GIF and picture wallpapers, with their default properties and audio data |
+| Wallpaper Engine | Video and web projects |
+
+**Import library** finds installed Lively and Wallpaper Engine wallpapers. Files stay where they are.
+
+Also included: a different wallpaper per monitor or one across all of them, timed rotation, six built-in shaders, sound for one video at a time, and start with Windows.
+
+### Not supported yet
+
+- Wallpaper Engine **scene** and application wallpapers. Scenes use a private format and are a large part of its Workshop.
+- Changing a wallpaper's own properties. Lively and Wallpaper Engine defaults are used.
+- Clicks and keyboard in web wallpapers. Mouse movement works.
+- Lively's system information and now-playing data.
+- Browsing the Steam Workshop, a wallpaper editor, playlists, and rules per app.
+- Taskbar, window and Start menu customization.
+
+## Command line
+
+```
+rustpaper set <wallpaper> [monitor]    file, folder, address or builtin:aurora
+rustpaper pause | resume | next | reload | settings | quit
+rustpaper snapshot <shader> <out.png>
+```
+
+These control the copy that is already running, so they work from scripts and Task Scheduler.
+
+## Writing a shader
+
+```glsl
+void mainImage(out vec4 fragColor, in vec2 fragCoord) {
+    vec2 uv = fragCoord / iResolution.xy;
+    fragColor = vec4(uv, 0.5 + 0.5 * sin(iTime), 1.0) * (0.5 + audio(0.1));
+}
+```
+
+`iResolution`, `iTime`, `iTimeDelta`, `iFrame` and `iMouse.xy` work as on Shadertoy. `audio(pitch)` is the loudness of what is playing, with pitch from 0 (bass) to 1 (treble).
+
+## Files
+
+- Settings: `%APPDATA%\RustPaper\config.toml`. Run `rustpaper reload` after editing by hand.
+- Log, previews and browser data: `%LOCALAPPDATA%\RustPaper`
+
+To remove RustPaper, turn off **Start with Windows**, quit it, and delete the program and those two folders.
+
+## Building
+
+```
 cargo build --release
-cargo test           # governor logic tests
+cargo test
 ```
 
-The release build is windowed (no console). Right-click the tray icon for controls.
-
-## Configuration
-
-`%APPDATA%\RustPaper\config.toml` (edit via the tray → *Open config file*, then *Reload config*):
-
-```toml
-[wallpaper]
-backend = "gradient"   # gradient | (video, web, shader — coming)
-# source = "C:/path/to/wallpaper"
-
-[performance]
-max_fps = 60
-battery_fps = 24
-pause_on_fullscreen = true
-pause_when_occluded = true
-pause_on_battery = false
-```
-
-## Architecture
-
-```
-src/
-  governor.rs      pure render-or-pause decision logic (+ tests)
-  config.rs        TOML config, maps to a GovernorPolicy
-  control.rs       shared pause/quit/reload flags
-  engine.rs        wallpaper window + governed render loop
-  tray.rs          hidden control window, tray icon + menu
-  platform/
-    mod.rs         Win32 state sampling (fullscreen, occlusion, power)
-    desktop.rs     WorkerW discovery + reparenting
-  render/
-    mod.rs         WallpaperBackend trait + backend factory
-    gradient.rs    v0.1 GDI animated gradient backend
-```
-
-The governor is deliberately decoupled from Win32 so the hard part — *deciding not to burn the GPU* — can be tested and reasoned about on its own.
-
-## Roadmap
-
-Toward Lively / Wallpaper Engine parity, then beyond. Ordered roughly by priority.
-
-**Wallpaper backends**
-- [ ] GPU backend via `wgpu` (replace GDI; WGSL/GLSL shader wallpapers)
-- [ ] Video wallpapers with hardware-accelerated decode (Media Foundation / DXVA)
-- [ ] Web/HTML+JS wallpapers (WebView2), with the same governor gating
-- [ ] Application/emulator-style wallpapers
-- [ ] Audio-reactive wallpapers (WASAPI loopback capture)
-
-**Parity & platform**
-- [ ] Multi-monitor, per-monitor wallpapers, spanning
-- [ ] Playlists / rotation, per-app profiles and rules
-- [ ] A proper settings GUI (library, previews, live controls)
-- [ ] Import Wallpaper Engine / Lively projects where feasible
-- [ ] Autostart, single-instance, update checks
-
-**Performance (ongoing — the whole point)**
-- [ ] Session lock / display-off detection (WTS + power notifications)
-- [ ] Per-window occlusion via DWM cloaking & real occlusion queries
-- [ ] Idle detection, FPS matching to monitor refresh, VRR awareness
-
-**Windows customization (the "true customization experience")**
-- [ ] Taskbar styling (transparency, segments, position)
-- [ ] Start/shell tweaks, accent and theming
-- [ ] Widgets / overlays layered with the wallpaper
+`src/engine.rs` is the render loop, `src/governor.rs` decides who may draw, `src/render/` has one file per kind of wallpaper, and `src/platform/desktop.rs` gets windows behind the icons.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
