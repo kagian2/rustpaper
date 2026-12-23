@@ -311,7 +311,7 @@ fn open_settings() -> Result<()> {
             view.cast::<ICoreWebView2_3>()?.SetVirtualHostNameToFolderMapping(
                 w!("thumbs.rustpaper"),
                 &HSTRING::from(thumbs::dir().as_os_str()),
-                COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS,
+                COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
             )?;
             web::on_message(&view, |m| {
                 if let Err(e) = from_page(&m) {
@@ -347,8 +347,35 @@ fn from_page(message: &str) -> Result<()> {
         "import" => Cmd::Import,
         "download" => Cmd::Download(m["on"] == true),
         "change" => Cmd::Change(text("section")?, text("key")?, m["value"].clone()),
+        "adjust" => Cmd::Adjust {
+            source: text("source")?,
+            adjust: serde_json::from_value(m["adjust"].clone()).context("bad adjustment")?,
+            save: m["save"] == true,
+        },
+        "favorite" => Cmd::Favorite(text("source")?, m["on"] == true),
+        "reset" => Cmd::Reset,
+        "folder" => {
+            std::fs::create_dir_all(shop::dir())?;
+            unsafe {
+                ShellExecuteW(None, w!("open"), &HSTRING::from(shop::dir().as_os_str()), None, None, SW_SHOWNORMAL);
+            }
+            return Ok(());
+        }
+        "caption" => {
+            // The title bar joins whatever the page looks like at the top.
+            let color = text("color")?;
+            let rgb = u32::from_str_radix(color.strip_prefix('#').unwrap_or_default(), 16)?;
+            let bgr = (rgb & 0xff) << 16 | rgb & 0xff00 | rgb >> 16 & 0xff;
+            SETTINGS.with_borrow(|s| {
+                if let Some(s) = s {
+                    let _ = unsafe { DwmSetWindowAttribute(s.hwnd, DWMWA_CAPTION_COLOR, &bgr as *const _ as _, 4) };
+                }
+            });
+            return Ok(());
+        }
         "autostart" => Cmd::Autostart(m["on"] == true),
         "pause" => Cmd::Pause(None),
+        "next" => Cmd::Next,
         "shop" => {
             // Opened from the message loop; a browser cannot start inside another's event.
             *SHOP_TAG.lock().unwrap() = text("tag")?;

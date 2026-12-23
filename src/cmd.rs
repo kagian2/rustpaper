@@ -8,6 +8,8 @@ use std::{
 
 use windows::Win32::{Foundation::HANDLE, System::Threading::*};
 
+use crate::config::Adjust;
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum Cmd {
     /// `None` means every monitor.
@@ -27,6 +29,11 @@ pub enum Cmd {
     Reload,
     /// Windows moved around; check visibility now instead of at the next tick.
     Look,
+    /// Change how one wallpaper looks; `None` puts it back.
+    Adjust { source: String, adjust: Option<Adjust>, save: bool },
+    Favorite(String, bool),
+    /// All settings back to how they came. Wallpapers stay.
+    Reset,
     /// The first wallpapers are here.
     Started,
     Locked(bool),

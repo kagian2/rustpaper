@@ -44,6 +44,14 @@
   };
   window.chrome.webview.addEventListener('message', ({ data }) => {
     if (data.fps) fps = data.fps;
+    if (data.style && document.documentElement) {
+      const s = document.documentElement.style;
+      if (data.style[0] || s.filter) s.filter = data.style[0];
+      if (data.style[1] || s.transform) {
+        s.transform = data.style[1];
+        s.overflow = data.style[1] && 'hidden';
+      }
+    }
     if ('paused' in data) setPaused(data.paused);
     if (data.audio) {
       // 64 bands become the 128 values both apps document.
@@ -52,6 +60,7 @@
       for (const f of listeners) f([...a, ...a]);
     }
   });
+  document.addEventListener('DOMContentLoaded', () => window.chrome.webview.postMessage('loaded'));
   window.addEventListener('load', () => {
     if (typeof livelyAudioListener === 'function') window.chrome.webview.postMessage('audio');
     const p = window.__rustpaperProps;

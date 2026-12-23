@@ -23,9 +23,9 @@ use windows::Win32::{
 };
 use windows_core::{BSTR, Interface, implement};
 
-use super::{Frame, Wallpaper, place};
+use super::{Frame, Wallpaper, place_adjusted};
 use crate::{
-    config::{Config, Fit},
+    config::{Adjust, Config, Fit},
     gpu::{Gpu, Surface},
 };
 
@@ -168,6 +168,7 @@ pub struct Video {
     playing: bool,
     volume: u32,
     position: f64,
+    adjust: Adjust,
 }
 
 impl Video {
@@ -183,6 +184,7 @@ impl Video {
             playing: true,
             volume: 0,
             position: 0.0,
+            adjust: Adjust::default(),
         };
         v.wake()?;
         Ok(v)
@@ -200,12 +202,18 @@ impl Video {
     fn wish(&self) {
         if let Some(d) = &self.decoder {
             d.wish(self.id, Some((self.playing, self.volume)));
+            let rate = self.adjust.speed as f64 / 100.0;
+            unsafe {
+                // The default counts when the file is still opening.
+                let _ = d.engine.SetDefaultPlaybackRate(rate);
+                let _ = d.engine.SetPlaybackRate(rate);
+            }
         }
     }
 }
 
 impl Wallpaper for Video {
-    fn frame(&mut self, _: &Gpu, _: &Frame) -> Result<()> {
+    fn frame(&mut self, gpu: &Gpu, _: &Frame) -> Result<()> {
         if self.decoder.is_none() {
             self.wake()?;
         }
@@ -220,7 +228,7 @@ impl Wallpaper for Video {
                 return Ok(());
             }
             let (dw, dh) = self.surface.size;
-            let (scale, offset) = place((w, h), (dw, dh), self.fit);
+            let (scale, offset) = place_adjusted((w, h), (dw, dh), self.fit, &self.adjust);
             // Cropping happens on the source side, black bars on the target side.
             let clip = |s: f32, o: f32| (o.max(0.0), (o + s).min(1.0));
             let (l, r) = clip(scale[0], offset[0]);
@@ -237,12 +245,20 @@ impl Wallpaper for Video {
             d.engine.TransferVideoFrame(&self.surface.texture()?, Some(&src), &dst, Some(&black))?;
             self.shown = d.frame.get();
         }
-        self.surface.present()
+        self.surface.present(gpu)
     }
 
     fn set_paused(&mut self, paused: bool, _: bool) {
         self.playing = !paused;
         self.wish();
+    }
+
+    fn adjust(&mut self, gpu: &Gpu, a: &Adjust) -> Result<()> {
+        self.surface.tune(gpu, a)?;
+        self.adjust = a.clone();
+        self.shown = 0;
+        self.wish();
+        Ok(())
     }
 
     fn configure(&mut self, config: &Config) {

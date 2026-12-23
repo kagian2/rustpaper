@@ -31,7 +31,7 @@ use windows_core::w;
 use super::{Frame, Wallpaper, video::Video};
 use crate::{
     cmd::{self, Cmd},
-    config::{Config, Fit, local_dir},
+    config::{Adjust, Config, Fit, local_dir},
     gpu::Gpu,
     library,
 };
@@ -171,6 +171,65 @@ impl Mpv {
     }
 }
 
+impl Mpv {
+    fn adjust(&self, a: &Adjust) {
+        self.set("speed", a.speed as f64 / 100.0);
+        self.set("video-zoom", (a.zoom as f64 / 100.0).log2());
+        self.set("video-align-x", a.x as f64 / 100.0);
+        self.set("video-align-y", a.y as f64 / 100.0);
+        match recolor(a) {
+            Ok(file) => self.set("glsl-shaders", file),
+            Err(e) => log::warn!("could not change the colors: {e:#}"),
+        }
+    }
+}
+
+/// The same changes `gpu.rs` makes, as a shader file mpv can load. mpv keeps
+/// what it read by name, so every combination gets its own.
+fn recolor(a: &Adjust) -> Result<String> {
+    if !a.recolors() {
+        return Ok(String::new());
+    }
+    let part = |v: i32| v as f32 / 100.0;
+    let radius = part(a.blur) * part(a.blur) * 0.09;
+    let mut code = String::new();
+    if a.blur > 0 {
+        // Blurred across, then down, on a smaller copy.
+        let shrink = (radius * 1440.0 / 6.0).clamp(1.0, 16.0);
+        for (from, to, axis) in [("HOOKED", "ACROSS", "vec2(1.0, 0.0)"), ("ACROSS", "BLURRED", "vec2(0.0, 1.0)")] {
+            code += &format!(
+                "//!HOOK OUTPUT\n//!BIND HOOKED\n{}//!SAVE {to}\n//!WIDTH HOOKED.w {shrink:.3} /\n//!HEIGHT HOOKED.h {shrink:.3} /\n//!DESC blur\n\
+                vec4 hook() {{\n    vec4 c = vec4(0.0);\n    float total = 0.0;\n    for (int i = -12; i <= 12; i++) {{\n        \
+                float t = float(i) / 12.0, w = exp(-2.0 * t * t);\n        \
+                c += w * {from}_tex({from}_pos + t * {axis} * {radius:.5} * HOOKED_size.y / HOOKED_size);\n        total += w;\n    }}\n    \
+                return c / total;\n}}\n\n",
+                if from == "HOOKED" { "" } else { "//!BIND ACROSS\n" }
+            );
+        }
+    }
+    let from = if a.blur > 0 { "BLURRED" } else { "HOOKED" };
+    code += "//!HOOK OUTPUT\n//!BIND HOOKED\n";
+    if a.blur > 0 {
+        code += "//!BIND BLURRED\n";
+    }
+    code += &format!(
+        "//!DESC colors\nvec4 hook() {{\n    vec3 c = {from}_tex({from}_pos).rgb * {:.3};\n    c = (c - 0.5) * {:.3} + 0.5;\n    \
+        c = mix(vec3(dot(c, vec3(0.2126, 0.7152, 0.0722))), c, {:.3});\n    c *= vec3({:.3}, 1.0, {:.3});\n    \
+        return vec4(clamp(c, 0.0, 1.0), 1.0);\n}}\n",
+        1.0 + part(a.brightness),
+        1.0 + part(a.contrast),
+        1.0 + part(a.color),
+        1.0 + 0.22 * part(a.warmth),
+        1.0 - 0.22 * part(a.warmth),
+    );
+    let dir = std::env::temp_dir().join("RustPaper");
+    std::fs::create_dir_all(&dir)?;
+    let name = format!("{}_{}_{}_{}_{}.glsl", a.brightness, a.contrast, a.color, a.warmth, a.blur);
+    let file = dir.join(name);
+    std::fs::write(&file, code)?;
+    Ok(file.to_string_lossy().into_owned())
+}
+
 impl Drop for Mpv {
     fn drop(&mut self) {
         let _ = self.child.kill();
@@ -217,13 +276,14 @@ pub struct Clip {
     fit: Fit,
     paused: bool,
     volume: u32,
+    adjust: Adjust,
 }
 
 impl Clip {
     pub fn new(gpu: &Gpu, hwnd: HWND, size: (u32, u32), path: &Path, fit: Fit) -> Result<Self> {
         let forced = std::env::var_os("RUSTPAPER_MPV").is_some();
         let player = if forced { fetch() } else { Player::Windows(Video::new(gpu, hwnd, size, path, fit)?) };
-        Ok(Self { player, hwnd, path: path.into(), fit, paused: false, volume: 0 })
+        Ok(Self { player, hwnd, path: path.into(), fit, paused: false, volume: 0, adjust: Adjust::default() })
     }
 }
 
@@ -251,6 +311,9 @@ impl Wallpaper for Clip {
             Player::Fetching(rx) => match rx.try_recv() {
                 Ok(exe) => {
                     let m = Mpv::start(&exe?, self.hwnd, &self.path, self.fit, self.paused, self.volume)?;
+                    if self.adjust != Adjust::default() {
+                        m.adjust(&self.adjust);
+                    }
                     self.player = Player::Mpv(m);
                 }
                 Err(TryRecvError::Empty) => {}
@@ -276,6 +339,16 @@ impl Wallpaper for Clip {
             Player::Mpv(m) => m.set("pause", paused),
             Player::Fetching(_) => {}
         }
+    }
+
+    fn adjust(&mut self, gpu: &Gpu, a: &Adjust) -> Result<()> {
+        self.adjust = a.clone();
+        match &mut self.player {
+            Player::Windows(v) => v.adjust(gpu, a)?,
+            Player::Mpv(m) => m.adjust(a),
+            Player::Fetching(_) => {}
+        }
+        Ok(())
     }
 
     fn configure(&mut self, config: &Config) {

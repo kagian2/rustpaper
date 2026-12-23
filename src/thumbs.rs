@@ -24,8 +24,16 @@ use crate::{
     source::{Item, Media},
 };
 
-const W: u32 = 480;
-const H: u32 = 270;
+const SMALL: (u32, u32) = (480, 270);
+/// Behind the glass theme.
+const BIG: (u32, u32) = (1280, 720);
+
+pub struct Missing {
+    path: PathBuf,
+    item: Item,
+    size: (u32, u32),
+}
+
 static BUSY: AtomicBool = AtomicBool::new(false);
 
 pub fn dir() -> PathBuf {
@@ -33,25 +41,25 @@ pub fn dir() -> PathBuf {
 }
 
 /// File name of a finished thumbnail. Otherwise queues it in `missing`.
-pub fn lookup(source: &str, item: &Item, missing: &mut Vec<(PathBuf, Item)>) -> Option<String> {
+pub fn lookup(source: &str, item: &Item, big: bool, missing: &mut Vec<Missing>) -> Option<String> {
     let mut h = DefaultHasher::new();
     source.hash(&mut h);
     if let Media::Shader(code) = &item.media {
         code.hash(&mut h);
     }
-    let name = format!("{:016x}.jpg", h.finish());
+    let name = format!("{:016x}{}.jpg", h.finish(), if big { "-big" } else { "" });
     let path = dir().join(&name);
     match std::fs::metadata(&path) {
         // An empty file marks something that has no preview.
         Ok(m) => (m.len() > 0).then_some(name),
         Err(_) => {
-            missing.push((path, item.clone()));
+            missing.push(Missing { path, item: item.clone(), size: if big { BIG } else { SMALL } });
             None
         }
     }
 }
 
-pub fn generate(missing: Vec<(PathBuf, Item)>) {
+pub fn generate(missing: Vec<Missing>) {
     if missing.is_empty() || BUSY.swap(true, SeqCst) {
         return;
     }
@@ -61,9 +69,9 @@ pub fn generate(missing: Vec<(PathBuf, Item)>) {
         }
         let _ = std::fs::create_dir_all(dir());
         let mut gpu = None;
-        for (path, item) in missing {
-            let made = make(&item, &mut gpu)
-                .and_then(|i| Ok(i.resize_to_fill(W, H, FilterType::Triangle).into_rgb8().save(&path)?));
+        for Missing { path, item, size } in missing {
+            let made = make(&item, &mut gpu, size)
+                .and_then(|i| Ok(i.resize_to_fill(size.0, size.1, FilterType::Triangle).into_rgb8().save(&path)?));
             if let Err(e) = made {
                 log::info!("no preview for {}: {e:#}", item.title);
                 let _ = std::fs::write(&path, "");
@@ -74,7 +82,7 @@ pub fn generate(missing: Vec<(PathBuf, Item)>) {
     });
 }
 
-fn make(item: &Item, gpu: &mut Option<Gpu>) -> Result<DynamicImage> {
+fn make(item: &Item, gpu: &mut Option<Gpu>, (w, h): (u32, u32)) -> Result<DynamicImage> {
     if let Some(p) = &item.preview {
         return open(p);
     }
@@ -83,10 +91,10 @@ fn make(item: &Item, gpu: &mut Option<Gpu>) -> Result<DynamicImage> {
             if gpu.is_none() {
                 *gpu = Some(Gpu::new()?);
             }
-            Ok(snapshot(gpu.as_ref().unwrap(), code, W, H)?.into())
+            Ok(snapshot(gpu.as_ref().unwrap(), code, w, h)?.into())
         }
         Media::Image(p) | Media::Gif(p) => open(p),
-        Media::Video(p) => shell_thumbnail(p).or_else(|_| mpv::still(p)),
+        Media::Video(p) => shell_thumbnail(p, (w, h)).or_else(|_| mpv::still(p)),
         Media::Page { .. } | Media::Url(_) => bail!("web pages have none"),
     }
 }
@@ -108,10 +116,10 @@ pub fn snapshot(gpu: &Gpu, code: &str, w: u32, h: u32) -> Result<RgbaImage> {
 }
 
 /// The same video preview Explorer shows.
-fn shell_thumbnail(path: &Path) -> Result<DynamicImage> {
+fn shell_thumbnail(path: &Path, (w, h): (u32, u32)) -> Result<DynamicImage> {
     unsafe {
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
-        let size = SIZE { cx: W as i32, cy: H as i32 };
+        let size = SIZE { cx: w as i32, cy: h as i32 };
         let bitmap = item.GetImage(size, SIIGBF_BIGGERSIZEOK | SIIGBF_THUMBNAILONLY)?;
         let mut info = BITMAP::default();
         GetObjectW(bitmap.into(), size_of::<BITMAP>() as i32, Some(&mut info as *mut _ as _));

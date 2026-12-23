@@ -24,6 +24,85 @@ pub enum Fit {
 pub struct Config {
     pub wallpaper: Wallpaper,
     pub performance: Performance,
+    pub look: Look,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Theme {
+    #[default]
+    Graphite,
+    Glass,
+}
+
+/// How the settings window looks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Look {
+    pub theme: Theme,
+    /// `#rrggbb`, or `auto` to take it from the wallpaper.
+    pub accent: String,
+    /// Glass only, 0 to 100: blur, darkness, and how far the edges bend light.
+    pub frost: u32,
+    pub tint: u32,
+    pub bend: u32,
+    /// Width of a wallpaper in the library, in pixels.
+    pub tile: u32,
+    pub names: bool,
+}
+
+impl Default for Look {
+    fn default() -> Self {
+        let accent = "#dd7a50".into();
+        Self { theme: Theme::Graphite, accent, frost: 35, tint: 45, bend: 60, tile: 168, names: true }
+    }
+}
+
+/// Changes to one wallpaper. 0 is unchanged, except where noted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Adjust {
+    /// -100 to 100.
+    pub brightness: i32,
+    pub contrast: i32,
+    pub color: i32,
+    pub warmth: i32,
+    /// 0 to 100.
+    pub blur: i32,
+    /// Percent; 100 is unchanged.
+    pub speed: i32,
+    pub zoom: i32,
+    /// -100 to 100: which part to show when some of it is cut off.
+    pub x: i32,
+    pub y: i32,
+}
+
+impl Default for Adjust {
+    fn default() -> Self {
+        Self { brightness: 0, contrast: 0, color: 0, warmth: 0, blur: 0, speed: 100, zoom: 100, x: 0, y: 0 }
+    }
+}
+
+impl Adjust {
+    pub fn clamped(self) -> Self {
+        let both = |v: i32| v.clamp(-100, 100);
+        Self {
+            brightness: both(self.brightness),
+            contrast: both(self.contrast),
+            color: both(self.color),
+            warmth: both(self.warmth),
+            blur: self.blur.clamp(0, 100),
+            speed: self.speed.clamp(25, 200),
+            zoom: self.zoom.clamp(100, 300),
+            x: both(self.x),
+            y: both(self.y),
+        }
+    }
+
+    /// Whether the picture needs an extra pass on the GPU.
+    pub fn recolors(&self) -> bool {
+        (self.brightness, self.contrast, self.color, self.warmth, self.blur) != (0, 0, 0, 0, 0)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -39,11 +118,16 @@ pub struct Wallpaper {
     pub volume: u32,
     /// Move to the next library item this often. 0 is off.
     pub rotate_minutes: u32,
+    /// In random order, and only the favorites if there are any.
+    pub shuffle: bool,
+    pub rotate_favorites: bool,
     /// Files, folders and addresses the user added.
     pub library: Vec<String>,
+    pub favorites: Vec<String>,
     /// The first wallpapers have been fetched.
     pub started: bool,
     pub monitors: BTreeMap<String, String>,
+    pub adjust: BTreeMap<String, Adjust>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -70,6 +154,10 @@ impl Default for Wallpaper {
             fit: Fit::Cover,
             volume: 0,
             rotate_minutes: 0,
+            shuffle: false,
+            rotate_favorites: false,
+            favorites: Vec::new(),
+            adjust: BTreeMap::new(),
             library: Vec::new(),
             monitors: BTreeMap::new(),
         }
@@ -168,6 +256,19 @@ mod tests {
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(back.source_for(r"\\.\DISPLAY2"), r"C:\a b\c.mp4");
         assert_eq!(back.source_for(r"\\.\DISPLAY1"), "");
+    }
+
+    #[test]
+    fn adjustments_survive_and_stay_in_range() {
+        let mut c = Config::default();
+        let a = Adjust { blur: 900, zoom: 1, speed: 50, ..Default::default() }.clamped();
+        assert_eq!((a.blur, a.zoom, a.speed), (100, 100, 50));
+        c.wallpaper.adjust.insert(r"C:\a b.mp4".into(), a.clone());
+        c.look.theme = Theme::Glass;
+        let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
+        assert_eq!(back.wallpaper.adjust[r"C:\a b.mp4"], a);
+        assert_eq!(back.look.theme, Theme::Glass);
+        assert!(!Adjust::default().recolors());
     }
 
     #[test]

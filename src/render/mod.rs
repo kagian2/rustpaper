@@ -11,7 +11,7 @@ use windows::Win32::Foundation::HWND;
 
 use crate::{
     audio::Bands,
-    config::{Config, Fit},
+    config::{Adjust, Config, Fit},
     gpu::Gpu,
     source::Media,
 };
@@ -29,6 +29,10 @@ pub trait Wallpaper {
     fn frame(&mut self, gpu: &Gpu, frame: &Frame) -> Result<()>;
     fn set_paused(&mut self, _paused: bool, _hidden: bool) {}
     fn configure(&mut self, _config: &Config) {}
+    /// The user's changes to this wallpaper; also before the first frame.
+    fn adjust(&mut self, _gpu: &Gpu, _adjust: &Adjust) -> Result<()> {
+        Ok(())
+    }
     /// Hidden for a while: let go of what can be had back quickly.
     fn rest(&mut self) {}
     /// One frame is all there will ever be.
@@ -79,6 +83,13 @@ pub fn place(src: (u32, u32), dst: (u32, u32), fit: Fit) -> ([f32; 2], [f32; 2])
     (scale, [(1.0 - scale[0]) / 2.0, (1.0 - scale[1]) / 2.0])
 }
 
+/// [`place`], zoomed in and moved to the part the user wants to see.
+pub fn place_adjusted(src: (u32, u32), dst: (u32, u32), fit: Fit, a: &Adjust) -> ([f32; 2], [f32; 2]) {
+    let scale = place(src, dst, fit).0.map(|s| s * 100.0 / a.zoom as f32);
+    let at = |s: f32, move_to: i32| (1.0 - s) * (0.5 + move_to as f32 / 200.0);
+    (scale, [at(scale[0], a.x), at(scale[1], a.y)])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -91,5 +102,8 @@ mod tests {
         let (scale, offset) = place((100, 100), (200, 100), Fit::Contain);
         assert_eq!((scale, offset), ([2.0, 1.0], [-0.5, 0.0]));
         assert_eq!(place((1, 9), (16, 9), Fit::Stretch).0, [1.0, 1.0]);
+        let a = Adjust { zoom: 200, x: 100, y: -100, ..Default::default() };
+        assert_eq!(place_adjusted((16, 9), (16, 9), Fit::Cover, &a), ([0.5, 0.5], [0.5, 0.0]));
+        assert_eq!(place_adjusted((4, 3), (8, 3), Fit::Cover, &Adjust::default()), place((4, 3), (8, 3), Fit::Cover));
     }
 }

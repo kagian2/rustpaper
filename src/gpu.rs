@@ -13,6 +13,8 @@ use windows::Win32::{
 };
 use windows_core::{Interface, PCSTR, s};
 
+use crate::config::Adjust;
+
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_B8G8R8A8_UNORM;
 
 pub struct Gpu {
@@ -23,6 +25,33 @@ pub struct Gpu {
     factory: IDXGIFactory2,
     fullscreen_vs: ID3D11VertexShader,
 }
+
+/// Color changes and blur, applied to a finished picture.
+const TUNE: &str = "
+cbuffer Tune : register(b0) { float brightness, contrast, color, warmth; float2 radius; float lod, pad; float2 pixel, pad2; };
+Texture2D tex : register(t0);
+SamplerState smp : register(s0);
+float4 main(float4 pos : SV_Position) : SV_Target {
+    float2 uv = pos.xy * pixel;
+    float3 c = 0;
+    if (lod < 0) c = tex.SampleLevel(smp, uv, 0).rgb;
+    else {
+        // Points on a spiral, each reading an already smaller copy.
+        float total = 0;
+        for (int i = 0; i < 24; i++) {
+            float r = sqrt((i + 0.5) / 24.0), a = i * 2.399963;
+            float w = exp(-2.0 * r * r);
+            c += w * tex.SampleLevel(smp, uv + float2(cos(a), sin(a)) * r * radius, lod).rgb;
+            total += w;
+        }
+        c /= total;
+    }
+    c *= 1 + brightness;
+    c = (c - 0.5) * (1 + contrast) + 0.5;
+    c = lerp(dot(c, float3(0.2126, 0.7152, 0.0722)), c, 1 + color);
+    c *= float3(1 + 0.22 * warmth, 1, 1 - 0.22 * warmth);
+    return float4(saturate(c), 1);
+}";
 
 const VS: &str = "float4 main(uint i : SV_VertexID) : SV_Position {
     return float4(i == 1 ? 3 : -1, i == 2 ? -3 : 1, 0, 1); }";
@@ -95,6 +124,21 @@ impl Gpu {
         let mut b = None;
         unsafe { self.device.CreateBuffer(&desc, None, Some(&mut b))? };
         Ok(b.unwrap())
+    }
+
+    /// Smooth, without repeating at the edges.
+    pub fn sampler(&self) -> Result<ID3D11SamplerState> {
+        let desc = D3D11_SAMPLER_DESC {
+            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
+            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
+            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
+            MaxLOD: f32::MAX,
+            ..Default::default()
+        };
+        let mut sampler = None;
+        unsafe { self.device.CreateSamplerState(&desc, Some(&mut sampler))? };
+        Ok(sampler.unwrap())
     }
 
     pub fn texture(&self, w: u32, h: u32) -> Result<(ID3D11Texture2D, ID3D11ShaderResourceView)> {
@@ -225,6 +269,64 @@ pub struct Surface {
     swap: IDXGISwapChain1,
     target: Option<ID3D11RenderTargetView>,
     pub size: (u32, u32),
+    tune: Option<Tune>,
+}
+
+/// The picture is drawn here first when it needs changes.
+struct Tune {
+    texture: ID3D11Texture2D,
+    target: ID3D11RenderTargetView,
+    view: ID3D11ShaderResourceView,
+    ps: ID3D11PixelShader,
+    buffer: ID3D11Buffer,
+    sampler: ID3D11SamplerState,
+    adjust: Adjust,
+}
+
+impl Tune {
+    fn new(gpu: &Gpu, (w, h): (u32, u32), adjust: &Adjust) -> Result<Self> {
+        let mut desc = tex_desc(w, h, FORMAT, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
+        desc.MipLevels = 0;
+        desc.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS.0 as u32;
+        let (mut tex, mut target, mut view) = (None, None, None);
+        unsafe {
+            gpu.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            let texture = tex.unwrap();
+            gpu.device.CreateRenderTargetView(&texture, None, Some(&mut target))?;
+            gpu.device.CreateShaderResourceView(&texture, None, Some(&mut view))?;
+            Ok(Self {
+                texture,
+                target: target.unwrap(),
+                view: view.unwrap(),
+                ps: gpu.pixel_shader(TUNE, "main")?,
+                buffer: gpu.constants(48)?,
+                sampler: gpu.sampler()?,
+                adjust: adjust.clone(),
+            })
+        }
+    }
+
+    fn apply(&self, gpu: &Gpu, target: &ID3D11RenderTargetView, size: (u32, u32)) {
+        let a = &self.adjust;
+        let part = |v: i32| v as f32 / 100.0;
+        // The same share of the screen at every resolution.
+        let radius = part(a.blur) * part(a.blur) * size.1 as f32 * 0.09;
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let lod = if a.blur > 0 { (radius / 3.0).max(1.0).log2() } else { -1.0 };
+        let data: [f32; 12] = [
+            part(a.brightness), part(a.contrast), part(a.color), part(a.warmth),
+            radius / w, radius / h, lod, 0.0,
+            1.0 / w, 1.0 / h, 0.0, 0.0,
+        ];
+        unsafe {
+            if a.blur > 0 {
+                gpu.ctx.OMSetRenderTargets(None, None);
+                gpu.ctx.GenerateMips(&self.view);
+            }
+            gpu.draw(target, size, &self.ps, (&self.buffer, &data), Some((&self.view, &self.sampler)));
+            gpu.ctx.PSSetShaderResources(0, Some(&[None]));
+        }
+    }
 }
 
 impl Surface {
@@ -243,22 +345,38 @@ impl Surface {
         };
         let swap = unsafe { gpu.factory.CreateSwapChainForHwnd(&gpu.device, hwnd, &desc, None, None) }
             .context("creating the swap chain")?;
-        let mut s = Self { swap, target: None, size };
+        let mut s = Self { swap, target: None, size, tune: None };
         s.bind(gpu)?;
         Ok(s)
     }
 
     fn bind(&mut self, gpu: &Gpu) -> Result<()> {
-        unsafe { gpu.device.CreateRenderTargetView(&self.texture()?, None, Some(&mut self.target))? };
+        unsafe { gpu.device.CreateRenderTargetView(&self.swap.GetBuffer::<ID3D11Texture2D>(0)?, None, Some(&mut self.target))? };
+        Ok(())
+    }
+
+    /// Change colors or blur from the next frame on. Costs nothing when unused.
+    pub fn tune(&mut self, gpu: &Gpu, adjust: &Adjust) -> Result<()> {
+        match &mut self.tune {
+            _ if !adjust.recolors() => self.tune = None,
+            Some(t) => t.adjust = adjust.clone(),
+            None => self.tune = Some(Tune::new(gpu, self.size, adjust)?),
+        }
         Ok(())
     }
 
     pub fn texture(&self) -> Result<ID3D11Texture2D> {
-        Ok(unsafe { self.swap.GetBuffer(0)? })
+        match &self.tune {
+            Some(t) => Ok(t.texture.clone()),
+            None => Ok(unsafe { self.swap.GetBuffer(0)? }),
+        }
     }
 
     pub fn target(&self) -> Result<&ID3D11RenderTargetView> {
-        self.target.as_ref().context("surface has no target")
+        match &self.tune {
+            Some(t) => Ok(&t.target),
+            None => self.target.as_ref().context("surface has no target"),
+        }
     }
 
     pub fn resize(&mut self, gpu: &Gpu, size: (u32, u32)) -> Result<()> {
@@ -272,10 +390,16 @@ impl Surface {
             self.swap.ResizeBuffers(0, size.0, size.1, DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
         }
         self.size = size;
+        if let Some(t) = &self.tune {
+            self.tune = Some(Tune::new(gpu, size, &t.adjust)?);
+        }
         self.bind(gpu)
     }
 
-    pub fn present(&self) -> Result<()> {
+    pub fn present(&self, gpu: &Gpu) -> Result<()> {
+        if let (Some(t), Some(target)) = (&self.tune, &self.target) {
+            t.apply(gpu, target, self.size);
+        }
         unsafe { self.swap.Present(0, DXGI_PRESENT(0)).ok() }.context("presenting a frame")
     }
 }

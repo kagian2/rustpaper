@@ -14,7 +14,7 @@ use windows::Win32::{
 use crate::{
     audio,
     cmd::{self, Cmd},
-    config::Config,
+    config::{Adjust, Config, Theme},
     geom::{Rect, visible_fraction},
     governor::{self, PauseReason, RenderDecision, SystemState},
     gpu::Gpu,
@@ -49,6 +49,8 @@ struct Screen {
     /// Visible playback time, and when it was last advanced.
     clock: f64,
     ticked: Instant,
+    /// How fast that clock runs.
+    speed: f64,
     frames: u32,
     /// Since when nobody can see it.
     hidden: Option<Instant>,
@@ -305,6 +307,7 @@ impl Engine {
                 due: now,
                 clock: 0.0,
                 ticked: now,
+                speed: 1.0,
                 frames: 0,
                 hidden: None,
             };
@@ -333,12 +336,26 @@ impl Engine {
         let size = (s.area.w() as u32, s.area.h() as u32);
         s.wallpaper =
             Some(render::open(&self.gpu, &mut self.browser, s.hwnd, size, &item.media, &self.config)?);
+        self.adjust(s)?;
         // Draw before showing, so there is no flash of an empty window.
         draw(&self.gpu, s, 30, self.epoch, None)?;
         unsafe {
             let _ = ShowWindow(s.hwnd, SW_SHOWNA);
         }
         Ok(())
+    }
+
+    /// Show the user's changes to this screen's wallpaper.
+    fn adjust(&self, s: &mut Screen) -> Result<()> {
+        let a = self.config.wallpaper.adjust.get(&s.source).cloned().unwrap_or_default().clamped();
+        s.speed = a.speed as f64 / 100.0;
+        // Also redraws a wallpaper that is paused or a still picture.
+        s.drawn = false;
+        s.due = Instant::now();
+        match &mut s.wallpaper {
+            Some(w) => w.adjust(&self.gpu, &a),
+            None => Ok(()),
+        }
     }
 
     /// Hand settings to open wallpapers. Only one may make sound, and shaders
@@ -405,9 +422,16 @@ impl Engine {
 
     fn rotate(&mut self) {
         self.rotated = Instant::now();
-        let library = self.library();
+        let w = &self.config.wallpaper;
+        let mut library = self.library();
+        if w.rotate_favorites && library.iter().any(|l| w.favorites.contains(l)) {
+            library.retain(|l| w.favorites.contains(l));
+        }
+        let shuffle = w.shuffle;
         for s in &self.screens {
-            let at = library.iter().position(|l| *l == s.source).map_or(0, |i| i + 1);
+            let here = library.iter().position(|l| *l == s.source);
+            let jump = if shuffle && library.len() > 1 { random() % (library.len() - 1) } else { 0 };
+            let at = here.map_or(0, |i| i + 1) + jump;
             let next = (0..library.len())
                 .map(|k| &library[(at + k) % library.len()])
                 .find(|l| source::resolve(l).is_ok());
@@ -431,7 +455,7 @@ impl Engine {
     }
 
     fn handle(&mut self, c: Cmd) {
-        if !matches!(c, Cmd::Report | Cmd::Downloaded(_)) {
+        if !matches!(c, Cmd::Report | Cmd::Downloaded(_) | Cmd::Adjust { save: false, .. }) {
             log::debug!("{c:?}");
             self.notice.clear();
         }
@@ -474,6 +498,8 @@ impl Engine {
                     let _ = std::fs::remove_file(&source);
                 }
                 self.config.wallpaper.library.retain(|s| *s != source);
+                self.config.wallpaper.favorites.retain(|s| *s != source);
+                self.config.wallpaper.adjust.remove(&source);
                 self.save();
             }
             Cmd::Import => {
@@ -515,6 +541,41 @@ impl Engine {
                 if let Err(e) = platform::set_autostart(on) {
                     self.notice = format!("Could not change startup: {e:#}");
                 }
+            }
+            Cmd::Adjust { source, adjust, save } => {
+                let all = &mut self.config.wallpaper.adjust;
+                match adjust.map(Adjust::clamped).filter(|a| *a != Adjust::default()) {
+                    Some(a) => drop(all.insert(source.clone(), a)),
+                    None => drop(all.remove(&source)),
+                }
+                let mut screens = std::mem::take(&mut self.screens);
+                for s in screens.iter_mut().filter(|s| s.source == source) {
+                    if let Err(e) = self.adjust(s) {
+                        log::error!("{}: {e:#}", s.id);
+                        self.notice = format!("{e:#}");
+                    }
+                }
+                self.screens = screens;
+                if save {
+                    self.save();
+                }
+            }
+            Cmd::Favorite(source, on) => {
+                let all = &mut self.config.wallpaper.favorites;
+                all.retain(|s| *s != source);
+                if on {
+                    all.push(source);
+                }
+                self.save();
+            }
+            Cmd::Reset => {
+                let old = std::mem::take(&mut self.config).wallpaper;
+                let w = &mut self.config.wallpaper;
+                (w.default, w.monitors, w.library) = (old.default, old.monitors, old.library);
+                (w.favorites, w.started) = (old.favorites, old.started);
+                self.save();
+                self.screens.clear();
+                self.sync();
             }
             Cmd::Started => {
                 self.config.wallpaper.started = true;
@@ -563,7 +624,7 @@ impl Engine {
             .iter()
             .map(|source| {
                 let item = source::resolve(source);
-                let thumb = item.as_ref().ok().and_then(|i| thumbs::lookup(source, i, &mut thumbs));
+                let thumb = item.as_ref().ok().and_then(|i| thumbs::lookup(source, i, false, &mut thumbs));
                 let ours = library::entry(source.as_ref());
                 let own = if shop::title(source.as_ref()).is_some() { "MotionBGs" } else { "Yours" };
                 json!({
@@ -576,7 +637,11 @@ impl Engine {
                 })
             })
             .collect();
-        thumbs::generate(thumbs);
+        let mut picture = |s: &Screen, big| {
+            let item = source::resolve(&s.source).ok()?;
+            thumbs::lookup(&s.source, &item, big, &mut thumbs)
+        };
+        let glass = self.config.look.theme == Theme::Glass;
         let screens: Vec<_> = self
             .screens
             .iter()
@@ -593,6 +658,8 @@ impl Engine {
                 };
                 let load = s.wallpaper.as_ref().and_then(|w| w.load());
                 json!({
+                    "thumb": picture(s, false),
+                    "backdrop": glass.then(|| picture(s, true)).flatten(),
                     "id": s.id, "title": s.title, "source": s.source,
                     "x": s.area.l, "y": s.area.t, "w": s.area.w(), "h": s.area.h(),
                     "status": status, "active": active, "failed": s.error.is_some(),
@@ -600,6 +667,7 @@ impl Engine {
                 })
             })
             .collect();
+        thumbs::generate(thumbs);
         ui::show_state(
             json!({
                 "screens": screens,
@@ -616,12 +684,18 @@ impl Engine {
     }
 }
 
+/// Good enough to pick a wallpaper; seeded by the system each time.
+fn random() -> usize {
+    use std::hash::{BuildHasher, Hasher, RandomState};
+    RandomState::new().build_hasher().finish() as usize
+}
+
 /// Draw one frame and schedule the next on a shared beat, so several monitors
 /// wake the CPU once instead of once each.
 fn draw(gpu: &Gpu, s: &mut Screen, fps: u32, epoch: Instant, cursor: Option<(i32, i32)>) -> Result<()> {
     let now = Instant::now();
     if s.drawn {
-        s.clock += now.duration_since(s.ticked).as_secs_f64().min(0.25);
+        s.clock += now.duration_since(s.ticked).as_secs_f64().min(0.25) * s.speed;
     }
     s.ticked = now;
     let cursor = cursor

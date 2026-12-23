@@ -2,7 +2,7 @@
 
 Live wallpapers for Windows that stay off your GPU. One 4 MB program, written in Rust.
 
-![The settings window](docs/settings.png)
+![The settings window in the liquid glass theme](docs/settings.png)
 
 ## Why it is light
 
@@ -53,15 +53,25 @@ The wallpapers come from [MotionBGs](https://motionbgs.com). Your PC downloads t
 - **Download library** adds the rest of a list of 150 (3.8 GB), all 4K: anime girls, anime, games, cars and samurai.
 - **Import from other apps** finds installed Lively and Wallpaper Engine wallpapers. Files stay where they are.
 
-Also included: a different wallpaper per monitor or one across all of them, timed rotation, sound for one video at a time, and start with Windows.
+## Making it yours
+
+- **Every wallpaper has its own look.** Brightness, contrast, color, warmth, blur, speed, zoom and position, changed live and remembered per wallpaper. Unused, they cost nothing; with a strong blur, a 4K clip on two monitors went from 9% to 14% GPU.
+- **Two themes for the settings window.** Graphite is plain and dark. Liquid glass puts your wallpaper behind panels that bend and blur it, with sliders for frost, shade and edge refraction.
+- **Accent color** of your choice, or taken from the wallpaper.
+- **Favorites, search and picture size** in the library.
+- **Automatic change** every few minutes to once a day, in order or at random, from everything or just your favorites.
+
+![The graphite theme](docs/graphite.png)
+
+Also included: a different wallpaper per monitor or one across all of them, sound for one video at a time, and start with Windows.
 
 ### Not supported yet
 
 - Wallpaper Engine **scene** and application wallpapers. Scenes use a private format and are a large part of its Workshop.
-- Changing a wallpaper's own properties. Lively and Wallpaper Engine defaults are used.
+- Changing the properties a Lively or Wallpaper Engine wallpaper defines itself. Lively and Wallpaper Engine defaults are used.
 - Clicks and keyboard in web wallpapers. Mouse movement works.
 - Lively's system information and now-playing data.
-- Browsing the Steam Workshop, a wallpaper editor, playlists, and rules per app.
+- Browsing the Steam Workshop, a wallpaper editor, named playlists, and rules per app.
 - Taskbar, window and Start menu customization.
 
 ## Command line

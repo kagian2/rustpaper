@@ -13,7 +13,7 @@ use windows::Win32::{Foundation::HWND, Graphics::Direct3D11::*};
 
 use super::{Frame, Wallpaper};
 use crate::{
-    config::Config,
+    config::{Adjust, Config},
     gpu::{Gpu, Surface, Timer},
 };
 
@@ -157,7 +157,7 @@ impl Wallpaper for Shader {
         let step = ((f.time - self.last_time) as f32, self.count);
         let (program, target) = (&self.program, self.surface.target()?);
         let took = self.timer.measure(gpu, || program.draw(gpu, target, size, step, mouse, f));
-        self.surface.present()?;
+        self.surface.present(gpu)?;
         if let Some(seconds) = took {
             self.governor.record(seconds * f.fps as f64);
         }
@@ -169,6 +169,10 @@ impl Wallpaper for Shader {
     fn configure(&mut self, config: &Config) {
         let p = &config.performance;
         self.governor.limit(p.render_scale as f64 / 100.0, p.gpu_budget as f64 / 100.0);
+    }
+
+    fn adjust(&mut self, gpu: &Gpu, a: &Adjust) -> Result<()> {
+        self.surface.tune(gpu, a)
     }
 
     fn wants_audio(&self) -> bool {

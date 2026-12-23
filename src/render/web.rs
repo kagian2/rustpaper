@@ -9,7 +9,7 @@ use windows_core::{HSTRING, Interface, PWSTR, w};
 
 use super::{Frame, Wallpaper};
 use crate::{
-    config::{Config, local_dir},
+    config::{Adjust, Config, local_dir},
     gpu::Gpu,
     source::{Media, Props, lively_values},
 };
@@ -122,8 +122,10 @@ impl Browser {
             controller,
             wants_audio: Rc::default(),
             crashed: Rc::default(),
+            loaded: Rc::default(),
             sent_fps: 0,
             cursor: None,
+            style: Default::default(),
         };
         let view = &web.view;
         unsafe {
@@ -144,9 +146,12 @@ impl Browser {
             view.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(script), &added)?;
 
             let wants = web.wants_audio.clone();
+            let loaded = web.loaded.clone();
             on_message(view, move |m| {
                 if m == "audio" {
                     wants.set(true);
+                } else if m == "loaded" {
+                    loaded.set(true);
                 }
             })?;
             let crashed = web.crashed.clone();
@@ -193,8 +198,12 @@ pub struct Web {
     view: ICoreWebView2,
     wants_audio: Rc<Cell<bool>>,
     crashed: Rc<Cell<bool>>,
+    /// A page has just arrived and knows nothing yet.
+    loaded: Rc<Cell<bool>>,
     sent_fps: u32,
     cursor: Option<(i32, i32)>,
+    /// CSS filter and transform.
+    style: [String; 2],
 }
 
 impl Web {
@@ -211,8 +220,8 @@ impl Wallpaper for Web {
             return Err(anyhow!("the page crashed"));
         }
         // Repeated now and then because a page that is still loading misses it.
-        if self.sent_fps == 0 {
-            self.send(serde_json::json!({ "fps": f.fps, "paused": false }));
+        if self.sent_fps == 0 || self.loaded.take() {
+            self.send(serde_json::json!({ "fps": f.fps, "paused": false, "style": self.style }));
             self.sent_fps = f.fps * 2;
         }
         self.sent_fps -= 1;
@@ -255,6 +264,24 @@ impl Wallpaper for Web {
                 }
             }
         }
+    }
+
+    fn adjust(&mut self, _: &Gpu, a: &Adjust) -> Result<()> {
+        let part = |v: i32| 1.0 + v as f32 / 100.0;
+        self.style = [String::new(), String::new()];
+        if a.recolors() {
+            self.style[0] = format!(
+                "brightness({}) contrast({}) saturate({}) sepia({}) blur({}vh)",
+                part(a.brightness), part(a.contrast), part(a.color),
+                a.warmth.max(0) as f32 / 300.0, (a.blur * a.blur) as f32 / 2500.0
+            );
+        }
+        if a.zoom > 100 {
+            let shift = |v: i32| -v as f32 / 200.0 * (a.zoom - 100) as f32;
+            self.style[1] = format!("translate({}%, {}%) scale({})", shift(a.x), shift(a.y), a.zoom as f32 / 100.0);
+        }
+        self.sent_fps = 0;
+        Ok(())
     }
 
     fn configure(&mut self, config: &Config) {

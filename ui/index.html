@@ -2,20 +2,21 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https://thumbs.rustpaper; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src https://thumbs.rustpaper data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
 <title>RustPaper</title>
 <style>
 :root {
   color-scheme: dark;
-  --deep: #0f0f10; --page: #141415; --card: #19191b; --raised: #232325;
-  --line: rgb(237 237 237 / .08); --text: #ededed; --soft: #a1a1a6; --mute: #8b8b91;
-  --accent: #dd7a50; --bad: #ec6a6e;
+  --deep: #0f0f10; --page: #141415; --card: #19191b; --raised: #232325; --hover: #2c2c2f;
+  --line: rgb(237 237 237 / .08); --text: #ededed; --soft: #a1a1a6; --mute: #8b8b91; --track: #3a3a3e;
+  --accent: #dd7a50; --bad: #ec6a6e; --control: 8px; --tile: 168px;
   --ease: cubic-bezier(.22, 1, .36, 1);
 }
-* { box-sizing: border-box; margin: 0; scrollbar-width: thin; scrollbar-color: #3a3a3e transparent; }
+* { box-sizing: border-box; margin: 0; scrollbar-width: thin; scrollbar-color: var(--track) transparent; }
+[hidden] { display: none !important; }
 html, body { height: 100%; }
 body {
-  display: grid; grid-template: auto 1fr / 1fr 296px;
+  display: grid; grid-template: auto minmax(0, 1fr) / minmax(0, 1fr) 296px;
   background: var(--page); color: var(--text);
   font: 400 14px/20px "Segoe UI Variable Text", "Segoe UI", sans-serif;
   user-select: none; overflow: hidden;
@@ -23,84 +24,103 @@ body {
 h2 { font-size: 14px; line-height: 20px; font-weight: 600; }
 button, input, select { font: inherit; color: inherit; }
 button { cursor: pointer; }
+svg { display: block; width: 16px; height: 16px; fill: none; stroke: currentColor; stroke-width: 1.5; stroke-linecap: round; stroke-linejoin: round; }
 :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .num { font-variant-numeric: tabular-nums; }
+#backdrop, #lenses { position: fixed; pointer-events: none; }
 
 /* The wall: your monitors to scale, wearing what they wear now. */
-#wall {
-  grid-column: 1 / -1; background: var(--deep); border-bottom: 1px solid var(--line);
-  padding: 24px; display: flex; justify-content: center;
-}
+#wall { grid-column: 1 / -1; background: var(--deep); border-bottom: 1px solid var(--line); padding: 24px; display: flex; justify-content: center; }
 #screens { position: relative; }
 .screen { position: absolute; padding: 0; border: 0; background: none; text-align: left; }
 .screen .glass {
-  display: block; width: 100%; background: var(--raised) center / cover no-repeat;
-  border-radius: 6px; box-shadow: inset 0 0 0 1px var(--line);
+  display: block; width: 100%; overflow: hidden; background: var(--raised);
+  border-radius: 6px; box-shadow: 0 0 0 1px var(--line);
 }
+.screen .glass i { display: block; width: 100%; height: 100%; background: center / cover no-repeat; }
 .screen[aria-pressed=true] .glass { outline: 2px solid var(--accent); outline-offset: 2px; }
 .screen .name, .screen .state { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .screen .name { margin-top: 12px; font-weight: 600; }
 .screen .state { font-size: 12px; line-height: 16px; color: var(--soft); }
 .screen.failed .state { color: var(--bad); }
 
-#library { overflow-y: auto; padding: 20px 24px 24px; }
-.bar { display: flex; align-items: center; gap: 8px; margin-bottom: 16px; flex-wrap: wrap; }
-.bar h2 { margin-right: auto; }
-.btn {
-  height: 32px; padding: 0 12px; border-radius: 8px; border: 1px solid var(--line);
+main { display: flex; flex-direction: column; min-height: 0; }
+.bar { display: flex; align-items: center; gap: 8px; padding: 16px 24px; flex-wrap: wrap; }
+.page { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 24px 24px; }
+.btn, select, input[type=search], input[type=url] {
+  height: 32px; padding: 0 12px; border-radius: var(--control); border: 1px solid var(--line);
   background: var(--raised); transition: background-color 140ms var(--ease);
 }
-.btn:hover { background: #2c2c2f; }
+.btn:hover { background: var(--hover); }
 .btn.main { background: var(--text); color: #171717; border-color: transparent; }
 .btn.main:hover { background: #fff; }
+select { padding: 0 8px; }
+option { background: #232325; }
+input[type=search], input[type=url] { user-select: text; background: var(--deep); min-width: 0; }
+input::placeholder { color: var(--mute); }
+#find { width: 168px; }
+.tabs { display: flex; padding: 2px; margin-right: auto; border-radius: calc(var(--control) + 2px); background: var(--deep); box-shadow: inset 0 0 0 1px var(--line); }
+.tabs button { height: 28px; padding: 0 16px; border: 0; border-radius: var(--control); background: none; color: var(--soft); transition: background-color 140ms var(--ease), color 140ms var(--ease); }
+.tabs button:hover { color: var(--text); }
+.tabs button[aria-selected=true] { background: var(--raised); color: var(--text); box-shadow: inset 0 1px 0 rgb(255 255 255 / .1); }
+
 #address { display: none; gap: 8px; margin-bottom: 16px; }
 #address.open { display: flex; }
-#address input {
-  flex: 1; height: 32px; padding: 0 12px; border-radius: 8px;
-  border: 1px solid var(--line); background: var(--deep); user-select: text;
-}
-#fetch, #shop {
-  display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 12px 16px;
-  padding: 16px 20px; margin-bottom: 16px; border-radius: 12px; background: var(--card); box-shadow: inset 0 0 0 1px var(--line);
-}
-#fetch[hidden], progress[hidden] { display: none; }
+#address input { flex: 1; }
+.card { border-radius: 12px; background: var(--card); box-shadow: inset 0 0 0 1px var(--line); }
+#fetch, #shop { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 12px 16px; padding: 16px 20px; margin-bottom: 16px; }
 #fetch p, #shop p { color: var(--soft); }
 #tags { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; }
 #fetch p.bad { color: var(--bad); }
-progress { grid-column: 1 / -1; width: 100%; height: 4px; appearance: none; border: 0; border-radius: 2px; overflow: hidden; background: var(--raised); }
-progress::-webkit-progress-bar { background: var(--raised); }
+progress { grid-column: 1 / -1; width: 100%; height: 4px; appearance: none; border: 0; border-radius: 2px; overflow: hidden; }
+progress::-webkit-progress-bar { background: var(--track); }
 progress::-webkit-progress-value { background: var(--accent); }
-#notice { color: var(--soft); margin-bottom: 16px; }
+#notice { color: var(--soft); padding: 0 24px 12px; }
 #notice:empty { display: none; }
-#grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 20px 16px; }
-.item { position: relative; }
+#adding { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 20px; }
+#grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(var(--tile), 1fr)); gap: 20px 16px; }
+.plain #grid { gap: 12px; }
+.plain .item .title, .plain .item .kind { display: none; }
+.empty { grid-column: 1 / -1; padding: 32px 0; color: var(--soft); text-align: center; }
+.item { position: relative; min-width: 0; }
 .item .pick { display: block; width: 100%; padding: 0; border: 0; background: none; text-align: left; border-radius: 8px; }
 .item .pic {
   display: grid; place-items: center; aspect-ratio: 16 / 9; border-radius: 8px;
   background: var(--card) center / cover no-repeat; box-shadow: inset 0 0 0 1px var(--line);
   color: var(--mute); font-size: 12px; transition: opacity 140ms var(--ease);
 }
-.item .pick:hover .pic { opacity: .82; }
+.item .pick:hover .pic { opacity: .86; }
 .item.on .pic { outline: 2px solid var(--accent); outline-offset: 2px; }
 .item .title { display: block; margin-top: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .item .kind { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; line-height: 16px; color: var(--mute); }
-.item .drop {
-  position: absolute; top: 8px; right: 8px; height: 24px; padding: 0 8px; border-radius: 4px; border: 0;
-  font-size: 12px; background: rgb(15 15 16 / .88); opacity: 0; transition: opacity 140ms var(--ease);
-}
-.item:hover .drop, .drop:focus-visible { opacity: 1; }
+.over { position: absolute; top: 8px; display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px; background: rgb(15 15 16 / .8); opacity: 0; transition: opacity 140ms var(--ease); }
+.over.drop { right: 8px; }
+.over.like { left: 8px; }
+.over.like[aria-pressed=true] { opacity: 1; color: var(--accent); }
+.over.like[aria-pressed=true] svg { fill: currentColor; }
+.item:hover .over, .over:focus-visible { opacity: 1; }
 
-#options { overflow-y: auto; border-left: 1px solid var(--line); padding: 20px 20px 24px; }
-#options h2 { margin: 28px 0 8px; }
-#options h2:first-child { margin-top: 0; }
-.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 36px; }
-.row output { color: var(--soft); }
+/* What the chosen monitor shows, and how. */
+#tune { overflow-y: auto; border-left: 1px solid var(--line); padding: 20px 20px 24px; min-height: 0; }
+#tune .hint { margin-top: 4px; }
+#tune .btn { margin-top: 16px; width: 100%; }
+#sliders { margin-top: 12px; }
+
+.row { display: flex; align-items: center; justify-content: space-between; gap: 12px; min-height: 40px; }
 .slide { display: block; padding: 8px 0; }
 .slide span { display: flex; justify-content: space-between; }
-.slide input { width: 100%; margin: 8px 0 0; accent-color: var(--accent); }
-.hint { font-size: 12px; line-height: 16px; color: var(--mute); padding-bottom: 8px; }
+.slide output { color: var(--soft); }
+.slide input {
+  --at: 50%; appearance: none; display: block; width: 100%; height: 20px; margin: 4px 0 0; background: none; cursor: pointer;
+}
+.slide input::-webkit-slider-runnable-track { height: 4px; border-radius: 2px; background: linear-gradient(90deg, var(--accent) var(--at), var(--track) 0); }
+.slide.both input::-webkit-slider-runnable-track {
+  background: linear-gradient(90deg, var(--track) min(50%, var(--at)), var(--accent) 0 max(50%, var(--at)), var(--track) 0);
+}
+.slide input::-webkit-slider-thumb { appearance: none; width: 16px; height: 16px; margin-top: -6px; border-radius: 8px; background: var(--text); box-shadow: 0 1px 3px rgb(0 0 0 / .4); }
+.hint { font-size: 12px; line-height: 16px; color: var(--mute); }
 .row input[type=checkbox] {
-  appearance: none; flex: none; width: 36px; height: 20px; border-radius: 10px; background: #3a3a3e;
+  appearance: none; flex: none; width: 36px; height: 20px; border-radius: 10px; background: var(--track);
   position: relative; cursor: pointer; transition: background-color 140ms var(--ease);
 }
 .row input[type=checkbox]::before {
@@ -109,76 +129,168 @@ progress::-webkit-progress-value { background: var(--accent); }
 }
 .row input[type=checkbox]:checked { background: var(--accent); }
 .row input[type=checkbox]:checked::before { transform: translateX(16px); background: #171210; }
-select { height: 32px; padding: 0 8px; border-radius: 8px; border: 1px solid var(--line); background: var(--raised); }
-#version { margin-top: 28px; }
+
+.columns { columns: 2 320px; column-gap: 16px; }
+#settings .card { break-inside: avoid; padding: 16px 20px; margin-bottom: 16px; }
+#settings h2 { margin-bottom: 8px; }
+#settings .card .btn { flex: none; }
+#themes { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 4px 0 12px; }
+#themes button { padding: 0; border: 0; background: none; text-align: left; border-radius: 10px; }
+#themes i { display: block; position: relative; height: 72px; margin-bottom: 8px; border-radius: 10px; overflow: hidden; background: #141415; box-shadow: inset 0 0 0 1px var(--line); }
+#themes i::before, #themes i::after { content: ""; position: absolute; border-radius: 6px; top: 12px; bottom: 12px; }
+#themes i::before { left: 12px; right: 40%; background: #232325; }
+#themes i::after { right: 12px; left: 66%; background: #19191b; box-shadow: inset 0 0 0 1px var(--line); }
+#themes [data-theme=glass] i { background: linear-gradient(150deg, #e9a271, #8d4f58 45%, #1f2f45 80%); }
+#themes [data-theme=glass] i::before, #themes [data-theme=glass] i::after { border-radius: 10px; background: rgb(24 22 26 / .34); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .2), inset 1px 1px 0 rgb(255 255 255 / .5); }
+#themes [aria-pressed=true] i { outline: 2px solid var(--accent); outline-offset: 2px; }
+#accents { display: flex; gap: 8px; }
+#accents button, #accents label { position: relative; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 12px; background: var(--c); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .16); cursor: pointer; }
+#accents [aria-pressed=true] { outline: 2px solid var(--text); outline-offset: 2px; }
+#accents input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
+#accents label svg { position: absolute; inset: 4px; }
+
+/* Liquid glass: the wallpaper fills the window and the panels bend it. */
+.liquid {
+  --deep: rgb(0 0 0 / .24); --card: rgb(255 255 255 / .06); --raised: rgb(255 255 255 / .12); --hover: rgb(255 255 255 / .2);
+  --line: rgb(255 255 255 / .12); --text: #fff; --soft: rgb(255 255 255 / .8); --mute: rgb(255 255 255 / .74); --track: rgb(255 255 255 / .22);
+  --control: 16px; gap: 12px; padding: 12px;
+}
+.liquid #backdrop { inset: -24px; background: #1b1b1e center / cover no-repeat; z-index: -1; }
+.liquid .pane, .liquid #wall {
+  position: relative; border: 0; border-radius: 24px; background: rgb(16 16 19 / var(--shade));
+  box-shadow: 0 8px 32px rgb(0 0 0 / .22), inset 0 0 20px rgb(255 255 255 / .05);
+}
+/* The lit rim, brightest where light enters and leaves. */
+.liquid .rim {
+  position: absolute; inset: 0; z-index: 1; border-radius: inherit; padding: 1px; pointer-events: none;
+  background: linear-gradient(135deg, rgb(255 255 255 / .7), rgb(255 255 255 / .14) 22%, rgb(255 255 255 / .06) 60%, rgb(255 255 255 / .4));
+  mask: linear-gradient(#000 0 0) content-box exclude, linear-gradient(#000 0 0);
+}
+body:not(.liquid) .rim, body:not(.liquid) .only-glass { display: none; }
+.liquid #tune { padding: 0; overflow: hidden; }
+.liquid #tune .inner { height: 100%; overflow-y: auto; padding: 20px 20px 24px; }
+.liquid .card { border-radius: 16px; }
+.liquid .btn, .liquid .tabs button[aria-selected=true] { box-shadow: inset 0 1px 0 rgb(255 255 255 / .16); }
+.liquid .btn { border-color: transparent; }
+.liquid .btn.main { background: rgb(255 255 255 / .92); }
+.liquid .tabs { border-radius: 18px; }
+.liquid .screen .glass { border-radius: 10px; }
+.liquid .item .pic, .liquid .item .pick { border-radius: 12px; }
+.liquid .over { border-radius: 14px; background: rgb(16 16 19 / .62); }
+@media (prefers-reduced-transparency: reduce) { .liquid .pane, .liquid #wall { background: rgb(20 20 22 / .94); } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
 </style>
 </head>
 <body>
-<section id="wall" aria-label="Monitors"><div id="screens"></div></section>
+<div id="backdrop"></div>
+<svg id="lenses" width="0" height="0" aria-hidden="true"></svg>
+<section id="wall" class="pane" aria-label="Monitors"><b class="rim"></b><div id="screens"></div></section>
 
-<main id="library">
+<main class="pane"><b class="rim"></b>
   <div class="bar">
-    <h2 id="heading">Library</h2>
-    <select id="group" aria-label="Show"></select>
-    <button class="btn" data-do="import" title="Looks in your Lively and Wallpaper Engine folders">Import from other apps</button>
-    <button class="btn" id="open-address">Add web page</button>
-    <button class="btn" data-do="browse">Add file</button>
-  </div>
-  <form id="address">
-    <input type="url" required placeholder="https://" aria-label="Web address" pattern="https?://.+">
-    <button class="btn">Add</button>
-  </form>
-  <section id="shop">
-    <div><h2>Anime, games and cars</h2><p>Thousands more on MotionBGs, added here when you download them</p></div>
-    <button class="btn main" data-tag="">Browse MotionBGs</button>
-    <div id="tags">
-      <button class="btn" data-tag="anime">Anime</button><button class="btn" data-tag="girl">Anime girls</button><button class="btn" data-tag="games">Games</button><button class="btn" data-tag="car">Cars</button><button class="btn" data-tag="samurai">Samurai</button><button class="btn" data-tag="cyberpunk">Cyberpunk</button>
+    <div class="tabs" role="tablist">
+      <button role="tab" id="tab-library" aria-controls="library" aria-selected="true">Library</button>
+      <button role="tab" id="tab-settings" aria-controls="settings" aria-selected="false">Settings</button>
     </div>
-  </section>
-  <section id="fetch" hidden>
-    <div><h2 id="fetch-title"></h2><p id="fetch-text" class="num"></p></div>
-    <button class="btn" id="fetch-go"></button>
-    <progress max="1" hidden aria-label="Library download"></progress>
-  </section>
+    <input type="search" id="find" placeholder="Search" aria-label="Search the library">
+    <select id="group" aria-label="Show"></select>
+  </div>
   <p id="notice" role="status"></p>
-  <div id="grid"></div>
+
+  <div class="page" id="library" role="tabpanel" aria-labelledby="tab-library">
+    <section id="fetch" class="card" hidden>
+      <div><h2 id="fetch-title"></h2><p id="fetch-text" class="num"></p></div>
+      <button class="btn" id="fetch-go"></button>
+      <progress max="1" hidden aria-label="Library download"></progress>
+    </section>
+    <div id="adding">
+      <button class="btn main" data-tag="">Browse MotionBGs</button>
+      <button class="btn" data-do="browse">Add file</button>
+      <button class="btn" id="open-address">Add web page</button>
+      <button class="btn" data-do="import" title="Looks in your Lively and Wallpaper Engine folders">Import from other apps</button>
+    </div>
+    <form id="address">
+      <input type="url" required placeholder="https://" aria-label="Web address" pattern="https?://.+">
+      <button class="btn">Add</button>
+    </form>
+    <div id="grid"></div>
+  </div>
+
+  <div class="page" id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden><div class="columns">
+    <section class="card">
+      <h2>Appearance</h2>
+      <div id="themes">
+        <button data-theme="graphite"><i></i>Graphite</button>
+        <button data-theme="glass"><i></i>Liquid glass</button>
+      </div>
+      <div class="row">Accent <div id="accents"></div></div>
+      <label class="row">Take the accent from the wallpaper <input type="checkbox" id="auto"></label>
+      <div class="only-glass">
+        <label class="slide"><span>Frost <output class="num"></output></span><input type="range" min="0" max="100" data-key="look.frost" data-unit="%"></label>
+        <label class="slide"><span>Shade <output class="num"></output></span><input type="range" min="20" max="90" data-key="look.tint" data-unit="%"></label>
+        <p class="hint">Bright wallpapers are shaded further, so text stays readable</p>
+        <label class="slide"><span>Edge refraction <output class="num"></output></span><input type="range" min="0" max="100" data-key="look.bend" data-unit="%" data-zero="Off"></label>
+      </div>
+      <label class="slide"><span>Library picture size <output class="num"></output></span><input type="range" min="120" max="320" step="8" data-key="look.tile" data-unit=" px"></label>
+      <label class="row">Show names in the library <input type="checkbox" data-key="look.names"></label>
+    </section>
+    <section class="card">
+      <h2>Playback</h2>
+      <label class="slide"><span>Frame rate limit <output class="num"></output></span><input type="range" min="10" max="144" data-key="performance.max_fps" data-unit=" fps"></label>
+      <label class="slide"><span>Sound <output class="num"></output></span><input type="range" min="0" max="100" step="5" data-key="wallpaper.volume" data-unit="%" data-zero="Muted"></label>
+      <label class="row">Fit <select data-key="wallpaper.fit"><option value="cover">Fill the screen</option><option value="contain">Show all of it</option><option value="stretch">Stretch</option></select></label>
+      <label class="row">One wallpaper across all monitors <input type="checkbox" data-key="wallpaper.span"></label>
+    </section>
+    <section class="card">
+      <h2>Change automatically</h2>
+      <label class="row">Next wallpaper every <select data-key="wallpaper.rotate_minutes" data-number><option value="0">Never</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">Hour</option><option value="1440">Day</option></select></label>
+      <label class="row">Random order <input type="checkbox" data-key="wallpaper.shuffle"></label>
+      <label class="row">Favorites only <input type="checkbox" data-key="wallpaper.rotate_favorites"></label>
+      <div class="row">Change now <button class="btn" data-do="next">Next wallpaper</button></div>
+    </section>
+    <section class="card">
+      <h2>Pause when</h2>
+      <label class="row">Windows cover the desktop <input type="checkbox" data-key="performance.pause_when_occluded"></label>
+      <label class="row">A game or video is fullscreen <input type="checkbox" data-key="performance.pause_on_fullscreen"></label>
+      <label class="row">Running on battery <input type="checkbox" data-key="performance.pause_on_battery"></label>
+      <label class="slide"><span>Frame rate on battery <output class="num"></output></span><input type="range" min="5" max="60" data-key="performance.battery_fps" data-unit=" fps"></label>
+    </section>
+    <section class="card">
+      <h2>Shader wallpapers</h2>
+      <label class="slide"><span>GPU limit <output class="num"></output></span><input type="range" min="0" max="50" data-key="performance.gpu_budget" data-unit="%" data-zero="Off"></label>
+      <label class="slide"><span>Highest resolution <output class="num"></output></span><input type="range" min="25" max="100" step="5" data-key="performance.render_scale" data-unit="%"></label>
+      <p class="hint">Heavy shaders lower their resolution to stay under the limit</p>
+    </section>
+    <section class="card">
+      <h2>General</h2>
+      <label class="row">Start with Windows <input type="checkbox" id="autostart"></label>
+      <div class="row">Downloaded wallpapers <button class="btn" data-do="folder">Open folder</button></div>
+      <div class="row">Settings and adjustments <button class="btn" id="reset">Reset all</button></div>
+      <p class="hint num" id="version"></p>
+    </section>
+  </div></div>
 </main>
 
-<aside id="options" aria-label="Settings">
-  <h2>Performance</h2>
-  <label class="slide"><span>Frame rate limit <output class="num"></output></span>
-    <input type="range" min="10" max="144" step="1" data-key="performance.max_fps" data-unit=" fps"></label>
-  <label class="slide"><span>GPU limit for shaders <output class="num"></output></span>
-    <input type="range" min="0" max="50" step="1" data-key="performance.gpu_budget" data-unit="%" data-zero="Off"></label>
-  <p class="hint">Heavy shaders drop resolution to stay under this</p>
-  <label class="slide"><span>Highest shader resolution <output class="num"></output></span>
-    <input type="range" min="25" max="100" step="5" data-key="performance.render_scale" data-unit="%"></label>
-
-  <h2>Pause when</h2>
-  <label class="row">Windows cover the desktop <input type="checkbox" data-key="performance.pause_when_occluded"></label>
-  <label class="row">A game or video is fullscreen <input type="checkbox" data-key="performance.pause_on_fullscreen"></label>
-  <label class="row">Running on battery <input type="checkbox" data-key="performance.pause_on_battery"></label>
-  <label class="slide"><span>Frame rate on battery <output class="num"></output></span>
-    <input type="range" min="5" max="60" step="1" data-key="performance.battery_fps" data-unit=" fps"></label>
-
-  <h2>Wallpaper</h2>
-  <label class="row">Fit
-    <select data-key="wallpaper.fit"><option value="cover">Fill</option><option value="contain">Show all</option><option value="stretch">Stretch</option></select></label>
-  <label class="row">Change every
-    <select data-key="wallpaper.rotate_minutes" data-number><option value="0">Never</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">Hour</option><option value="1440">Day</option></select></label>
-  <label class="row">One across all monitors <input type="checkbox" data-key="wallpaper.span"></label>
-  <label class="slide"><span>Sound <output class="num"></output></span>
-    <input type="range" min="0" max="100" step="5" data-key="wallpaper.volume" data-unit="%" data-zero="Muted"></label>
-
-  <h2>General</h2>
-  <label class="row">Start with Windows <input type="checkbox" id="autostart"></label>
-  <div class="row"><span>Wallpapers</span><button class="btn" data-do="pause" id="pause">Pause</button></div>
-  <p class="hint num" id="version"></p>
-</aside>
+<aside id="tune" class="pane" aria-label="Selected wallpaper"><b class="rim"></b><div class="inner">
+  <h2 id="now"></h2>
+  <p class="hint" id="now-hint"></p>
+  <div id="sliders">
+    <label class="slide both"><span>Brightness <output class="num"></output></span><input type="range" min="-100" max="100" data-adjust="brightness"></label>
+    <label class="slide both"><span>Contrast <output class="num"></output></span><input type="range" min="-100" max="100" data-adjust="contrast"></label>
+    <label class="slide both"><span>Color <output class="num"></output></span><input type="range" min="-100" max="100" data-adjust="color"></label>
+    <label class="slide both"><span>Warmth <output class="num"></output></span><input type="range" min="-100" max="100" data-adjust="warmth"></label>
+    <label class="slide"><span>Blur <output class="num"></output></span><input type="range" min="0" max="100" data-adjust="blur"></label>
+    <label class="slide" data-not="Image Web"><span>Speed <output class="num"></output></span><input type="range" min="25" max="200" step="5" data-adjust="speed" data-unit="%"></label>
+    <label class="slide" data-not="Shader"><span>Zoom <output class="num"></output></span><input type="range" min="100" max="300" step="5" data-adjust="zoom" data-unit="%"></label>
+    <label class="slide both" data-not="Shader"><span>Left or right <output class="num"></output></span><input type="range" min="-100" max="100" data-adjust="x"></label>
+    <label class="slide both" data-not="Shader"><span>Up or down <output class="num"></output></span><input type="range" min="-100" max="100" data-adjust="y"></label>
+    <button class="btn" id="undo">Reset this wallpaper</button>
+  </div>
+  <button class="btn" data-do="pause" id="pause">Pause</button>
+</div></aside>
 
 <script>
-const $ = s => document.querySelector(s);
+const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
 const send = m => chrome.webview.postMessage(JSON.stringify(m));
 const el = (tag, cls, text) => {
   const e = document.createElement(tag);
@@ -186,9 +298,32 @@ const el = (tag, cls, text) => {
   if (text !== undefined) e.textContent = text;
   return e;
 };
+const ICONS = {
+  heart: 'M19 14c1.5-1.5 3-3.2 3-5.5A5.5 5.5 0 0 0 16.500 3c-1.800 0-3 .5-4.500 2-1.500-1.500-2.700-2-4.500-2A5.500 5.500 0 0 0 2 8.500c0 2.300 1.500 4 3 5.500l7 7Z',
+  close: 'M18 6 6 18M6 6l12 12', plus: 'M5 12h14M12 5v14',
+};
+const icon = name => {
+  const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+  s.setAttribute('viewBox', '0 0 24 24');
+  s.append(document.createElementNS(s.namespaceURI, 'path'));
+  s.firstChild.setAttribute('d', ICONS[name]);
+  return s;
+};
 const picture = file => file ? `url("https://thumbs.rustpaper/${file}")` : '';
 const label = id => id === 'all' ? 'All monitors' : 'Display ' + id.replace(/\D+/g, '');
-let state, selected, drawn = '';
+const PLAIN = { brightness: 0, contrast: 0, color: 0, warmth: 0, blur: 0, speed: 100, zoom: 100, x: 0, y: 0 };
+let state, selected, drawn = '', editing = null;
+const screen_ = () => state.screens.find(s => s.id === selected);
+const adjustOf = source => ({ ...PLAIN, ...(editing?.source === source ? editing.adjust : state.config.wallpaper.adjust[source]) });
+
+/* About what the engine will do, for the small monitors. */
+function preview(node, a, height) {
+  const part = v => 1 + v / 100;
+  node.style.filter = `brightness(${part(a.brightness)}) contrast(${part(a.contrast)}) saturate(${part(a.color)}) sepia(${Math.max(a.warmth, 0) / 300}) blur(${(a.blur / 100) ** 2 * height * .045}px)`;
+  const shift = v => -v / 200 * (a.zoom - 100);
+  node.style.transform = `translate(${shift(a.x)}%, ${shift(a.y)}%) scale(${a.zoom / 100})`;
+  node.style.backgroundPosition = `${50 + a.x / 2}% ${50 + a.y / 2}%`;
+}
 
 function drawScreens() {
   const all = state.screens;
@@ -196,7 +331,7 @@ function drawScreens() {
   if (!all.some(s => s.id === selected)) selected = all[0].id;
   const left = Math.min(...all.map(s => s.x)), top = Math.min(...all.map(s => s.y));
   const wide = Math.max(...all.map(s => s.x + s.w)) - left, tall = Math.max(...all.map(s => s.y + s.h)) - top;
-  const gap = 24, k = Math.min((innerWidth - 48 - gap * all.length) / wide, 176 / tall);
+  const gap = 24, k = Math.min((innerWidth - 96 - gap * all.length) / wide, 176 / tall);
   const box = $('#screens');
   const focused = document.activeElement?.dataset?.screen;
   box.style.width = wide * k + gap * (all.length - 1) + 'px';
@@ -209,48 +344,58 @@ function drawScreens() {
     b.style.width = s.w * k + 'px';
     b.dataset.screen = s.id;
     b.ariaPressed = s.id === selected;
-    const glass = el('span', 'glass');
+    const glass = el('span', 'glass'), pic = el('i');
     glass.style.height = s.h * k + 'px';
-    glass.style.backgroundImage = picture(state.library.find(i => i.source === s.source)?.thumb);
+    pic.style.backgroundImage = picture(s.thumb);
+    preview(pic, adjustOf(s.source), s.h * k);
+    glass.append(pic);
     let status = s.status;
     if (s.active && s.gpu != null) status += `, GPU ${(s.gpu * 100).toFixed(1)}%`;
     if (s.active && s.scale != null && s.scale < .995) status += `, ${Math.round(s.scale * 100)}% resolution`;
     const line = el('span', 'state num', status);
     line.title = status;
     b.append(glass, el('span', 'name', `${label(s.id)}: ${s.title}`), line);
-    b.onclick = () => { selected = s.id; drawScreens(); drawLibrary(); };
+    b.onclick = () => { selected = s.id; drawAll(); };
     return b;
   }));
   if (focused) box.querySelector(`[data-screen="${CSS.escape(focused)}"]`)?.focus();
 }
 
 function drawLibrary() {
-  const now = state.screens.find(s => s.id === selected)?.source;
-  $('#heading').textContent = state.screens.length > 1 ? `Library for ${label(selected)}` : 'Library';
-  const group = $('#group').value;
-  const key = JSON.stringify([state.library, now, selected, group]);
+  const now = screen_()?.source, liked = state.config.wallpaper.favorites;
+  const find = $('#find').value.trim().toLowerCase();
+  let group = $('#group').value;
+  const key = JSON.stringify([state.library, now, selected, group, find, liked]);
   if (key === drawn) return;
   drawn = key;
-  const groups = ['', ...new Set(state.library.map(i => i.group))];
-  const count = g => state.library.filter(i => !g || i.group === g).length;
-  $('#group').replaceChildren(...groups.map(g => new Option(`${g || 'All'} (${count(g)})`, g)));
-  $('#group').value = groups.includes(group) ? group : '';
-  $('#group').hidden = groups.length < 3;
-  $('#grid').replaceChildren(...state.library.filter(i => !$('#group').value || i.group === $('#group').value).map(i => {
+  const groups = [...new Set(state.library.map(i => i.group))];
+  const inside = (i, g) => !g || (g === '*' ? liked.includes(i.source) : i.group === g);
+  const count = g => state.library.filter(i => inside(i, g)).length;
+  const choices = [['', 'All'], ...(count('*') ? [['*', 'Favorites']] : []), ...groups.map(g => [g, g])];
+  if (!choices.some(c => c[0] === group)) group = '';
+  $('#group').replaceChildren(...choices.map(([v, t]) => new Option(`${t} (${count(v)})`, v)));
+  $('#group').value = group;
+  const shown = state.library.filter(i => inside(i, group) && i.title.toLowerCase().includes(find));
+  $('#grid').replaceChildren(...shown.map(i => {
     const box = el('div', 'item' + (i.source === now ? ' on' : ''));
     const pick = el('button', 'pick');
     const pic = el('span', 'pic', i.thumb ? '' : 'No preview');
     pic.style.backgroundImage = picture(i.thumb);
     pick.append(pic, el('span', 'title', i.title), el('span', 'kind', i.about || i.kind));
-    pick.title = i.about ? `${i.title}\n${i.about}` : i.source;
+    pick.title = i.about ? `${i.title}\n${i.about}` : `${i.title}\n${i.source}`;
     pick.onclick = () => send({ do: 'set', source: i.source, monitor: selected === 'all' ? undefined : selected });
-    box.append(pick);
-    const drop = el('button', 'drop', 'Remove');
-    drop.ariaLabel = `Remove ${i.title} from the library`;
+    const like = el('button', 'over like'), drop = el('button', 'over drop');
+    like.append(icon('heart'));
+    like.ariaPressed = liked.includes(i.source);
+    like.title = like.ariaLabel = like.ariaPressed === 'true' ? 'Remove from favorites' : 'Add to favorites';
+    like.onclick = () => send({ do: 'favorite', source: i.source, on: !liked.includes(i.source) });
+    drop.append(icon('close'));
+    drop.title = drop.ariaLabel = `Remove ${i.title}`;
     drop.onclick = () => send({ do: 'remove', source: i.source });
-    box.append(drop);
+    box.append(pick, like, drop);
     return box;
   }));
+  if (!shown.length && state.library.length) $('#grid').append(el('p', 'empty', `Nothing called “${$('#find').value.trim()}” here`));
 }
 
 const size = b => b < 1e9 ? `${Math.round(b / 1e6)} MB` : `${(b / 1e9).toFixed(1)} GB`;
@@ -268,27 +413,229 @@ function drawFetch({ running, have, count, got, total, error }) {
 }
 
 function showValue(input) {
+  const { unit = '', zero } = input.dataset, v = Number(input.value);
   const out = input.closest('.slide')?.querySelector('output');
-  if (out) out.textContent = input.value === '0' && input.dataset.zero || input.value + input.dataset.unit;
+  if (!out) return;
+  const signed = Number(input.min) < 0;
+  out.textContent = v === 0 && zero || (signed && v > 0 ? '+' : '') + v + unit;
+  input.style.setProperty('--at', (v - input.min) / (input.max - input.min) * 100 + '%');
 }
 
-for (const input of document.querySelectorAll('[data-key]')) {
-  const [section, key] = input.dataset.key.split('.');
-  input.oninput = () => showValue(input);
-  input.onchange = () => send({
-    do: 'change', section, key,
-    value: input.type === 'checkbox' ? input.checked
-      : input.type === 'range' || 'number' in input.dataset ? Number(input.value) : input.value,
+/* The panel on the right: changes to one wallpaper. */
+function drawTune() {
+  const s = screen_();
+  const kind = state.library.find(i => i.source === s?.source)?.kind;
+  $('#now').textContent = s?.source ? s.title : 'No wallpaper';
+  $('#now-hint').textContent = s?.source ? 'Changes here stay with this wallpaper' : 'Pick one from the library';
+  $('#sliders').hidden = !s?.source;
+  if (!s?.source) return;
+  const a = adjustOf(s.source);
+  for (const input of $$('[data-adjust]')) {
+    const box = input.closest('.slide');
+    box.hidden = !!box.dataset.not?.split(' ').includes(kind);
+    if (input.matches(':active')) continue;
+    input.value = a[input.dataset.adjust];
+    showValue(input);
+  }
+  $('#undo').hidden = JSON.stringify(a) === JSON.stringify(PLAIN);
+}
+let soon;
+function adjust(save) {
+  const source = editing?.source ?? screen_().source;
+  clearTimeout(soon);
+  soon = 0;
+  send({ do: 'adjust', source, adjust: editing?.adjust ?? null, save });
+  if (save) editing = null;
+}
+for (const input of $$('[data-adjust]')) {
+  input.oninput = () => {
+    const source = screen_().source;
+    editing = { source, adjust: { ...adjustOf(source), [input.dataset.adjust]: Number(input.value) } };
+    showValue(input);
+    preview($('.screen[aria-pressed=true] i'), editing.adjust, $('.screen[aria-pressed=true] .glass').offsetHeight);
+    soon ||= setTimeout(() => adjust(false), 60);
+  };
+  input.onchange = () => {
+    if (!editing) return;
+    state.config.wallpaper.adjust[editing.source] = editing.adjust;
+    adjust(true);
+    drawTune();
+  };
+  input.ondblclick = () => { input.value = PLAIN[input.dataset.adjust]; input.oninput(); input.onchange(); };
+}
+$('#undo').onclick = () => {
+  editing = null;
+  delete state.config.wallpaper.adjust[screen_().source];
+  adjust(true);
+  drawScreens();
+  drawTune();
+};
+
+/* Looks */
+const ACCENTS = ['#dd7a50', '#e0a83e', '#7fb069', '#4fb3a5', '#5c9ce6', '#d97a9a'];
+let tones = { accent: '#dd7a50', top: '#1b1b1e', bright: 128 }, sampled = '';
+const hex = c => '#' + c.map(v => Math.round(Math.min(255, Math.max(0, v))).toString(16).padStart(2, '0')).join('');
+/* The liveliest color of a picture, made light enough to read, and its average along the top. */
+function sample(file) {
+  if (!file || file === sampled) return;
+  sampled = file;
+  const img = new Image();
+  img.crossOrigin = 'anonymous';
+  img.onerror = () => { sampled = ''; };
+  img.onload = () => {
+    const c = el('canvas');
+    [c.width, c.height] = [48, 27];
+    const g = c.getContext('2d', { willReadFrequently: true });
+    g.drawImage(img, 0, 0, 48, 27);
+    const px = g.getImageData(0, 0, 48, 27).data, bins = Array.from({ length: 24 }, () => [0, 0, 0, 0]), top = [0, 0, 0], lights = [];
+    const light = c => .2126 * c[0] + .7152 * c[1] + .0722 * c[2];
+    for (let i = 0; i < px.length; i += 4) {
+      const [r, gr, b] = [px[i], px[i + 1], px[i + 2]], hi = Math.max(r, gr, b), lo = Math.min(r, gr, b), d = hi - lo;
+      if (i < 48 * 4 * 2) [r, gr, b].forEach((v, n) => top[n] += v / 96);
+      lights.push(light([r, gr, b]));
+      if (d < 24) continue;
+      const hue = ((hi === r ? (gr - b) / d : hi === gr ? 2 + (b - r) / d : 4 + (r - gr) / d) * 4 + 24) % 24 | 0;
+      const w = d * d / 255 * (hi / 255), bin = bins[hue];
+      bin[0] += r * w; bin[1] += gr * w; bin[2] += b * w; bin[3] += w;
+    }
+    const best = bins.reduce((a, b) => b[3] > a[3] ? b : a);
+    let color = best[3] > 60 ? best.slice(0, 3).map(v => v / best[3]) : [200, 200, 205];
+    for (let n = 0; n < 20 && light(color) < 135; n++) color = color.map(v => v + (255 - v) * .08 + v * .04);
+    tones = { accent: hex(color), top: hex(top.map(v => v * .45)), bright: lights.sort((a, b) => a - b)[lights.length * .95 | 0] };
+    drawLook();
+  };
+  img.src = 'https://thumbs.rustpaper/' + file;
+}
+
+let caption = '';
+function drawLook() {
+  const { theme, accent, frost, tint, tile, names } = state.config.look;
+  const glass = theme === 'glass', root = document.documentElement.style, s = screen_();
+  const thumb = s?.thumb;
+  sample(thumb);
+  document.body.classList.toggle('liquid', glass);
+  document.body.classList.toggle('plain', !names);
+  root.setProperty('--accent', accent === 'auto' ? tones.accent : /^#[0-9a-f]{6}$/i.test(accent) ? accent : ACCENTS[0]);
+  root.setProperty('--tile', tile + 'px');
+  root.setProperty('--frost', frost * .6 + 'px');
+  document.body.style.setProperty('--shade', Math.max(tint / 100, tones.bright > 80 ? (tones.bright - 80) / (tones.bright - 16) : 0));
+  const back = glass ? picture(s?.backdrop || thumb) : '';
+  if ($('#backdrop').dataset.now !== back) {
+    $('#backdrop').dataset.now = back;
+    $('#backdrop').style.backgroundImage = back;
+  }
+  for (const b of $$('#themes button')) b.ariaPressed = b.dataset.theme === theme;
+  for (const b of $$('#accents [data-accent]')) b.ariaPressed = b.dataset.accent === accent;
+  $('#auto').checked = accent === 'auto';
+  const own = accent !== 'auto' && !ACCENTS.includes(accent);
+  $('#own').ariaPressed = own;
+  $('#own').style.setProperty('--c', own ? accent : 'transparent');
+  const color = glass ? tones.top : '#0f0f10';
+  if (color !== caption) send({ do: 'caption', color: caption = color });
+  drawLenses();
+}
+const setLook = (key, value) => {
+  state.config.look[key] = value;
+  send({ do: 'change', section: 'look', key, value });
+  drawLook();
+};
+for (const b of $$('#themes button')) b.onclick = () => setLook('theme', b.dataset.theme);
+{
+  const dots = ACCENTS.map(c => {
+    const b = el('button');
+    b.dataset.accent = c;
+    b.style.setProperty('--c', c);
+    b.ariaLabel = `Accent ${c}`;
+    return b;
+  });
+  const own = el('label'), input = el('input');
+  own.id = 'own';
+  own.title = 'Your own color';
+  input.type = 'color';
+  input.ariaLabel = 'Your own accent color';
+  input.value = ACCENTS[0];
+  input.onchange = () => setLook('accent', input.value);
+  own.append(icon('plus'), input);
+  $('#accents').append(...dots, own);
+  $('#auto').onchange = e => setLook('accent', e.target.checked ? 'auto' : ACCENTS[0]);
+  for (const b of dots) b.onclick = () => setLook('accent', b.dataset.accent);
+}
+
+/* Each panel is a slab with a rounded edge. Near the edge its surface tilts,
+   so what lies behind is pulled inwards; the map stores that pull per pixel. */
+const lenses = new Map();
+function lensMap(w, h, radius, depth) {
+  const c = el('canvas'), q = 2;
+  [c.width, c.height] = [Math.ceil(w / q), Math.ceil(h / q)];
+  const g = c.getContext('2d'), img = g.createImageData(c.width, c.height), d = img.data;
+  for (let y = 0, i = 0; y < c.height; y++) for (let x = 0; x < c.width; x++, i += 4) {
+    const px = (x + .5) * q - w / 2, py = (y + .5) * q - h / 2;
+    const ax = Math.abs(px) - (w / 2 - radius), ay = Math.abs(py) - (h / 2 - radius);
+    const ox = Math.max(ax, 0), oy = Math.max(ay, 0), out = Math.hypot(ox, oy);
+    const inside = radius - out - Math.min(Math.max(ax, ay), 0);
+    let nx = 0, ny = 0;
+    if (inside < depth) {
+      const t = 1 - Math.max(inside, 0) / depth, pull = 1 - Math.sqrt(1 - t * t);
+      if (out > 0) { nx = ox / out; ny = oy / out; } else if (ax > ay) nx = 1; else ny = 1;
+      nx *= -Math.sign(px) * pull; ny *= -Math.sign(py) * pull;
+    }
+    d[i] = 128 + 127 * nx; d[i + 1] = 128 + 127 * ny; d[i + 2] = 128; d[i + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+  return c.toDataURL();
+}
+function drawLenses() {
+  const { theme, bend } = state.config.look;
+  const ns = 'http://www.w3.org/2000/svg';
+  $$('.pane').forEach((pane, n) => {
+    if (theme !== 'glass') { pane.style.backdropFilter = ''; return; }
+    const w = pane.offsetWidth, h = pane.offsetHeight, key = `${w} ${h}`;
+    let lens = lenses.get(pane);
+    if (!lens) {
+      const f = document.createElementNS(ns, 'filter');
+      const make = (tag, at) => { const e = document.createElementNS(ns, tag); for (const k in at) e.setAttribute(k, at[k]); f.append(e); return e; };
+      for (const [k, v] of Object.entries({ id: `lens${n}`, filterUnits: 'userSpaceOnUse', primitiveUnits: 'userSpaceOnUse', x: 0, y: 0, 'color-interpolation-filters': 'sRGB' })) f.setAttribute(k, v);
+      const map = make('feImage', { x: 0, y: 0, preserveAspectRatio: 'none', result: 'map' });
+      const move = make('feDisplacementMap', { in: 'SourceGraphic', in2: 'map', xChannelSelector: 'R', yChannelSelector: 'G' });
+      $('#lenses').append(f);
+      lenses.set(pane, lens = { f, map, move });
+    }
+    if (lens.key !== key) {
+      lens.key = key;
+      for (const e of [lens.f, lens.map]) { e.setAttribute('width', w); e.setAttribute('height', h); }
+      lens.map.setAttribute('href', lensMap(w, h, 24, 44));
+    }
+    lens.move.setAttribute('scale', bend * 2.4);
+    pane.style.backdropFilter = `${bend ? `url(#lens${n}) ` : ''}blur(var(--frost)) saturate(1.35)`;
   });
 }
 
-chrome.webview.addEventListener('message', ({ data }) => {
-  state = data;
+for (const input of $$('[data-key]')) {
+  const [section, key] = input.dataset.key.split('.');
+  const value = () => input.type === 'checkbox' ? input.checked
+    : input.type === 'range' || 'number' in input.dataset ? Number(input.value) : input.value;
+  input.oninput = () => {
+    showValue(input);
+    // Looks follow the slider right away.
+    if (section === 'look') { state.config.look[key] = value(); drawLook(); }
+  };
+  input.onchange = () => send({ do: 'change', section, key, value: value() });
+}
+
+function drawAll() {
   drawScreens();
   drawLibrary();
+  drawTune();
+  drawLook();
+}
+chrome.webview.addEventListener('message', ({ data }) => {
+  const dragged = $('[data-key]:active');
+  if (state && dragged?.dataset.key.startsWith('look.')) data.config.look = state.config.look;
+  state = data;
+  drawAll();
   drawFetch(data.download);
-  for (const input of document.querySelectorAll('[data-key]')) {
-    if (input.matches(':active')) continue; // Being dragged right now.
+  for (const input of $$('[data-key]')) {
+    if (input === dragged) continue;
     const [section, key] = input.dataset.key.split('.');
     const value = data.config[section][key];
     if (input.type === 'checkbox') input.checked = value;
@@ -300,14 +647,29 @@ chrome.webview.addEventListener('message', ({ data }) => {
     showValue(input);
   }
   $('#autostart').checked = data.autostart;
-  $('#pause').textContent = data.paused ? 'Resume' : 'Pause';
+  $('#pause').textContent = data.paused ? 'Resume wallpapers' : 'Pause wallpapers';
   $('#notice').textContent = data.notice;
   $('#version').textContent = 'RustPaper ' + data.version;
 });
-$('#group').onchange = drawLibrary;
+
+for (const tab of $$('[role=tab]')) tab.onclick = () => {
+  for (const t of $$('[role=tab]')) {
+    t.ariaSelected = t === tab;
+    $('#' + t.getAttribute('aria-controls')).hidden = t !== tab;
+  }
+  $('#find').hidden = $('#group').hidden = tab.id !== 'tab-library';
+};
+$('#group').onchange = $('#find').oninput = drawLibrary;
 $('#autostart').onchange = e => send({ do: 'autostart', on: e.target.checked });
-for (const b of document.querySelectorAll('[data-do]')) b.onclick = () => send({ do: b.dataset.do });
-for (const b of document.querySelectorAll('[data-tag]')) b.onclick = () => send({ do: 'shop', tag: b.dataset.tag });
+for (const b of $$('[data-do]')) b.onclick = () => send({ do: b.dataset.do });
+for (const b of $$('[data-tag]')) b.onclick = () => send({ do: 'shop', tag: b.dataset.tag });
+$('#reset').onclick = e => {
+  const b = e.target;
+  if (b.dataset.sure) { send({ do: 'reset' }); delete b.dataset.sure; b.textContent = 'Reset all'; return; }
+  b.dataset.sure = 1;
+  b.textContent = 'Click again to reset';
+  setTimeout(() => { delete b.dataset.sure; b.textContent = 'Reset all'; }, 4000);
+};
 $('#open-address').onclick = () => { $('#address').classList.toggle('open'); $('#address input').focus(); };
 $('#address').onsubmit = e => {
   e.preventDefault();
@@ -315,7 +677,13 @@ $('#address').onsubmit = e => {
   $('#address').classList.remove('open');
   e.target.reset();
 };
-addEventListener('resize', () => state && drawScreens());
+let resized;
+addEventListener('resize', () => {
+  if (!state) return;
+  drawScreens();
+  clearTimeout(resized);
+  resized = setTimeout(drawLenses, 80);
+});
 send({ do: 'ready' });
 </script>
 </body>

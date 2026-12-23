@@ -6,9 +6,9 @@ use anyhow::{Context, Result};
 use image::{AnimationDecoder, Frames, RgbaImage, codecs::gif::GifDecoder, imageops::FilterType};
 use windows::Win32::{Foundation::HWND, Graphics::Direct3D11::*};
 
-use super::{Frame, Wallpaper, place};
+use super::{Frame, Wallpaper, place, place_adjusted};
 use crate::{
-    config::Fit,
+    config::{Adjust, Fit},
     gpu::{Gpu, Surface},
 };
 
@@ -32,39 +32,46 @@ struct Quad {
     texture: ID3D11Texture2D,
     view: ID3D11ShaderResourceView,
     place: [f32; 4],
+    src: (u32, u32),
+    fit: Fit,
 }
 
 impl Quad {
     fn new(gpu: &Gpu, hwnd: HWND, dst: (u32, u32), src: (u32, u32), fit: Fit) -> Result<Self> {
-        let desc = D3D11_SAMPLER_DESC {
-            Filter: D3D11_FILTER_MIN_MAG_MIP_LINEAR,
-            AddressU: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressV: D3D11_TEXTURE_ADDRESS_CLAMP,
-            AddressW: D3D11_TEXTURE_ADDRESS_CLAMP,
-            ..Default::default()
-        };
-        let mut sampler = None;
-        unsafe { gpu.device.CreateSamplerState(&desc, Some(&mut sampler))? };
         let (texture, view) = gpu.texture(src.0, src.1)?;
-        let (s, o) = place(src, dst, fit);
-        Ok(Self {
+        let mut quad = Self {
             surface: Surface::new(gpu, hwnd, dst)?,
             ps: gpu.pixel_shader(PS, "main")?,
             buffer: gpu.constants(16)?,
-            sampler: sampler.unwrap(),
+            sampler: gpu.sampler()?,
             texture,
             view,
-            place: [s[0] / dst.0 as f32, s[1] / dst.1 as f32, o[0], o[1]],
-        })
+            place: [0.0; 4],
+            src,
+            fit,
+        };
+        quad.adjust(gpu, &Adjust::default())?;
+        Ok(quad)
+    }
+
+    fn adjust(&mut self, gpu: &Gpu, a: &Adjust) -> Result<()> {
+        let dst = self.surface.size;
+        let (s, o) = place_adjusted(self.src, dst, self.fit, a);
+        self.place = [s[0] / dst.0 as f32, s[1] / dst.1 as f32, o[0], o[1]];
+        self.surface.tune(gpu, a)
     }
 
     fn show(&self, gpu: &Gpu, pixels: &RgbaImage) -> Result<()> {
         unsafe {
             gpu.ctx.UpdateSubresource(&self.texture, 0, None, pixels.as_ptr() as _, pixels.width() * 4, 0);
         }
+        self.draw(gpu)
+    }
+
+    fn draw(&self, gpu: &Gpu) -> Result<()> {
         let texture = Some((&self.view, &self.sampler));
         gpu.draw(self.surface.target()?, self.surface.size, &self.ps, (&self.buffer, &self.place), texture);
-        self.surface.present()
+        self.surface.present(gpu)
     }
 }
 
@@ -99,8 +106,12 @@ impl Wallpaper for Still {
         // The pixels live on the GPU from here on.
         match self.pixels.take() {
             Some(p) => self.quad.show(gpu, &p),
-            None => Ok(()),
+            // Asked again only after a change.
+            None => self.quad.draw(gpu),
         }
+    }
+    fn adjust(&mut self, gpu: &Gpu, a: &Adjust) -> Result<()> {
+        self.quad.adjust(gpu, a)
     }
     fn is_static(&self) -> bool {
         true
@@ -146,5 +157,8 @@ impl Wallpaper for Gif {
         let ms = Some(n as f64 / d as f64).filter(|ms| *ms > 10.0).unwrap_or(100.0);
         self.next_at = f.time.max(self.next_at + ms / 1000.0).min(f.time + ms / 1000.0);
         self.quad.show(gpu, frame.buffer())
+    }
+    fn adjust(&mut self, gpu: &Gpu, a: &Adjust) -> Result<()> {
+        self.quad.adjust(gpu, a)
     }
 }
