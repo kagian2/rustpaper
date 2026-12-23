@@ -15,6 +15,10 @@ pub enum Cmd {
     Add(String),
     Remove(String),
     Import,
+    /// Fetch the wallpaper library, or stop doing so.
+    Download(bool),
+    /// Library files that are ready to use.
+    Downloaded(Vec<String>),
     /// Settings changed in the window: section, key, value.
     Change(String, String, serde_json::Value),
     Autostart(bool),
@@ -58,8 +62,8 @@ RustPaper: live wallpapers that stay off your GPU
   rustpaper snapshot <shader> <out.png> render one frame to a file
 
 <wallpaper> is an image, GIF, video, .html or .glsl file, a web address, a
-Lively or Wallpaper Engine project folder, or builtin:aurora, oxide, contours,
-dunes, drift, spectrum.";
+Lively or Wallpaper Engine project folder, or builtin:drive, katana, aurora,
+oxide, contours, dunes, drift, spectrum.";
 
 /// Parse command-line words meant for a running copy. `settings` is not here
 /// because the UI thread handles it.

@@ -61,7 +61,7 @@ pub struct Performance {
 impl Default for Wallpaper {
     fn default() -> Self {
         Self {
-            default: "builtin:aurora".into(),
+            default: "builtin:drive".into(),
             span: false,
             fit: Fit::Cover,
             volume: 0,
@@ -163,7 +163,7 @@ mod tests {
         c.wallpaper.monitors.insert(r"\\.\DISPLAY2".into(), r"C:\a b\c.mp4".into());
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(back.source_for(r"\\.\DISPLAY2"), r"C:\a b\c.mp4");
-        assert_eq!(back.source_for(r"\\.\DISPLAY1"), "builtin:aurora");
+        assert_eq!(back.source_for(r"\\.\DISPLAY1"), "builtin:drive");
     }
 
     #[test]
@@ -171,6 +171,6 @@ mod tests {
         let old = "[wallpaper]\nbackend = \"gradient\"\n[performance]\nmax_fps = 60\nbattery_fps = 24\n";
         let c: Config = toml::from_str(old).unwrap();
         assert_eq!(c.performance.max_fps, 60);
-        assert_eq!(c.wallpaper.default, "builtin:aurora");
+        assert_eq!(c.wallpaper.default, "builtin:drive");
     }
 }

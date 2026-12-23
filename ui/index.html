@@ -59,6 +59,17 @@ button { cursor: pointer; }
   flex: 1; height: 32px; padding: 0 12px; border-radius: 8px;
   border: 1px solid var(--line); background: var(--deep); user-select: text;
 }
+#fetch, #shop {
+  display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 12px 16px;
+  padding: 16px 20px; margin-bottom: 16px; border-radius: 12px; background: var(--card); box-shadow: inset 0 0 0 1px var(--line);
+}
+#fetch[hidden], progress[hidden] { display: none; }
+#fetch p, #shop p { color: var(--soft); }
+#tags { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; }
+#fetch p.bad { color: var(--bad); }
+progress { grid-column: 1 / -1; width: 100%; height: 4px; appearance: none; border: 0; border-radius: 2px; overflow: hidden; background: var(--raised); }
+progress::-webkit-progress-bar { background: var(--raised); }
+progress::-webkit-progress-value { background: var(--accent); }
 #notice { color: var(--soft); margin-bottom: 16px; }
 #notice:empty { display: none; }
 #grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(168px, 1fr)); gap: 20px 16px; }
@@ -72,7 +83,7 @@ button { cursor: pointer; }
 .item .pick:hover .pic { opacity: .82; }
 .item.on .pic { outline: 2px solid var(--accent); outline-offset: 2px; }
 .item .title { display: block; margin-top: 8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-.item .kind { display: block; font-size: 12px; line-height: 16px; color: var(--mute); }
+.item .kind { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 12px; line-height: 16px; color: var(--mute); }
 .item .drop {
   position: absolute; top: 8px; right: 8px; height: 24px; padding: 0 8px; border-radius: 4px; border: 0;
   font-size: 12px; background: rgb(15 15 16 / .88); opacity: 0; transition: opacity 140ms var(--ease);
@@ -109,14 +120,27 @@ select { height: 32px; padding: 0 8px; border-radius: 8px; border: 1px solid var
 <main id="library">
   <div class="bar">
     <h2 id="heading">Library</h2>
-    <button class="btn" data-do="import" title="Looks in your Lively and Wallpaper Engine folders">Import library</button>
+    <select id="group" aria-label="Show"></select>
+    <button class="btn" data-do="import" title="Looks in your Lively and Wallpaper Engine folders">Import from other apps</button>
     <button class="btn" id="open-address">Add web page</button>
-    <button class="btn main" data-do="browse">Add file</button>
+    <button class="btn" data-do="browse">Add file</button>
   </div>
   <form id="address">
     <input type="url" required placeholder="https://" aria-label="Web address" pattern="https?://.+">
     <button class="btn">Add</button>
   </form>
+  <section id="shop">
+    <div><h2>Anime, games and cars</h2><p>Thousands of free wallpapers on MotionBGs, added here when you download them</p></div>
+    <button class="btn main" data-tag="">Browse MotionBGs</button>
+    <div id="tags">
+      <button class="btn" data-tag="anime">Anime</button><button class="btn" data-tag="girl">Anime girls</button><button class="btn" data-tag="games">Games</button><button class="btn" data-tag="car">Cars</button><button class="btn" data-tag="samurai">Samurai</button><button class="btn" data-tag="cyberpunk">Cyberpunk</button>
+    </div>
+  </section>
+  <section id="fetch" hidden>
+    <div><h2 id="fetch-title"></h2><p id="fetch-text" class="num"></p></div>
+    <button class="btn" id="fetch-go"></button>
+    <progress max="1" hidden aria-label="Library download"></progress>
+  </section>
   <p id="notice" role="status"></p>
   <div id="grid"></div>
 </main>
@@ -190,7 +214,7 @@ function drawScreens() {
     glass.style.backgroundImage = picture(state.library.find(i => i.source === s.source)?.thumb);
     let status = s.status;
     if (s.active && s.gpu != null) status += `, GPU ${(s.gpu * 100).toFixed(1)}%`;
-    if (s.active && s.scale < .995) status += `, ${Math.round(s.scale * 100)}% resolution`;
+    if (s.active && s.scale != null && s.scale < .995) status += `, ${Math.round(s.scale * 100)}% resolution`;
     const line = el('span', 'state num', status);
     line.title = status;
     b.append(glass, el('span', 'name', `${label(s.id)}: ${s.title}`), line);
@@ -203,16 +227,22 @@ function drawScreens() {
 function drawLibrary() {
   const now = state.screens.find(s => s.id === selected)?.source;
   $('#heading').textContent = state.screens.length > 1 ? `Library for ${label(selected)}` : 'Library';
-  const key = JSON.stringify([state.library, now, selected]);
+  const group = $('#group').value;
+  const key = JSON.stringify([state.library, now, selected, group]);
   if (key === drawn) return;
   drawn = key;
-  $('#grid').replaceChildren(...state.library.map(i => {
+  const groups = ['', ...new Set(state.library.map(i => i.group))];
+  const count = g => state.library.filter(i => !g || i.group === g).length;
+  $('#group').replaceChildren(...groups.map(g => new Option(`${g || 'All'} (${count(g)})`, g)));
+  $('#group').value = groups.includes(group) ? group : '';
+  $('#group').hidden = groups.length < 3;
+  $('#grid').replaceChildren(...state.library.filter(i => !$('#group').value || i.group === $('#group').value).map(i => {
     const box = el('div', 'item' + (i.source === now ? ' on' : ''));
     const pick = el('button', 'pick');
     const pic = el('span', 'pic', i.thumb ? '' : 'No preview');
     pic.style.backgroundImage = picture(i.thumb);
-    pick.append(pic, el('span', 'title', i.title), el('span', 'kind', i.kind));
-    pick.title = i.source;
+    pick.append(pic, el('span', 'title', i.title), el('span', 'kind', i.about || i.kind));
+    pick.title = i.about ? `${i.title}\n${i.about}` : i.source;
     pick.onclick = () => send({ do: 'set', source: i.source, monitor: selected === 'all' ? undefined : selected });
     box.append(pick);
     if (i.own) {
@@ -223,6 +253,20 @@ function drawLibrary() {
     }
     return box;
   }));
+}
+
+const size = b => b < 1e9 ? `${Math.round(b / 1e6)} MB` : `${(b / 1e9).toFixed(1)} GB`;
+function drawFetch({ running, have, count, got, total, error }) {
+  const left = count - have;
+  $('#fetch').hidden = !left && !running;
+  $('#fetch-title').textContent = running ? 'Downloading the library' : have ? `${left} more 4K wallpapers` : `${count} free 4K wallpapers`;
+  $('#fetch-text').textContent = running ? `${have} of ${count} ready, ${size(got)} of ${size(total)}`
+    : error || 'Space, nebulae, night skies and sunsets, all looping and silent';
+  $('#fetch-text').classList.toggle('bad', !running && !!error);
+  $('#fetch-go').textContent = running ? 'Stop' : `Download library (${size(total - got)})`;
+  $('#fetch-go').onclick = () => send({ do: 'download', on: !running });
+  $('#fetch progress').hidden = !running;
+  $('#fetch progress').value = got / total;
 }
 
 function showValue(input) {
@@ -244,6 +288,7 @@ chrome.webview.addEventListener('message', ({ data }) => {
   state = data;
   drawScreens();
   drawLibrary();
+  drawFetch(data.download);
   for (const input of document.querySelectorAll('[data-key]')) {
     if (input.matches(':active')) continue; // Being dragged right now.
     const [section, key] = input.dataset.key.split('.');
@@ -261,8 +306,10 @@ chrome.webview.addEventListener('message', ({ data }) => {
   $('#notice').textContent = data.notice;
   $('#version').textContent = 'RustPaper ' + data.version;
 });
+$('#group').onchange = drawLibrary;
 $('#autostart').onchange = e => send({ do: 'autostart', on: e.target.checked });
 for (const b of document.querySelectorAll('[data-do]')) b.onclick = () => send({ do: b.dataset.do });
+for (const b of document.querySelectorAll('[data-tag]')) b.onclick = () => send({ do: 'shop', tag: b.dataset.tag });
 $('#open-address').onclick = () => { $('#address').classList.toggle('open'); $('#address input').focus(); };
 $('#address').onsubmit = e => {
   e.preventDefault();

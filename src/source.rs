@@ -8,6 +8,8 @@ use anyhow::{Context, Result, bail};
 use serde_json::{Map, Value};
 
 pub const BUILTIN: &[(&str, &str, &str)] = &[
+    ("drive", "Night drive", include_str!("shaders/drive.glsl")),
+    ("katana", "Katana", include_str!("shaders/katana.glsl")),
     ("aurora", "Aurora", include_str!("shaders/aurora.glsl")),
     ("oxide", "Oxide", include_str!("shaders/oxide.glsl")),
     ("contours", "Contours", include_str!("shaders/contours.glsl")),
@@ -72,7 +74,13 @@ pub fn resolve(source: &str) -> Result<Item> {
     }
     match path.file_name().and_then(|n| n.to_str()) {
         Some("LivelyInfo.json" | "project.json") => resolve_folder(path.parent().context("no folder")?),
-        _ => Ok(Item { title: stem(path), media: by_extension(path)?, preview: None }),
+        _ => {
+            let title = crate::library::entry(path)
+                .map(|e| e.title.clone())
+                .or_else(|| crate::shop::title(path))
+                .unwrap_or_else(|| stem(path));
+            Ok(Item { title, media: by_extension(path)?, preview: None })
+        }
     }
 }
 

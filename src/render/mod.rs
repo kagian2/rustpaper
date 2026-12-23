@@ -28,6 +28,8 @@ pub trait Wallpaper {
     fn frame(&mut self, gpu: &Gpu, frame: &Frame) -> Result<()>;
     fn set_paused(&mut self, _paused: bool, _hidden: bool) {}
     fn configure(&mut self, _config: &Config) {}
+    /// Hidden for a while: let go of what can be had back quickly.
+    fn rest(&mut self) {}
     /// One frame is all there will ever be.
     fn is_static(&self) -> bool {
         false

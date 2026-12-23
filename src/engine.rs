@@ -18,14 +18,18 @@ use crate::{
     geom::{Rect, visible_fraction},
     governor::{self, PauseReason, RenderDecision, SystemState},
     gpu::Gpu,
+    library,
     platform::{self, Monitor, desktop::Desktop},
     render::{self, Frame, Wallpaper, web::Browser},
+    shop,
     source::{self, Media},
     thumbs, ui,
 };
 
 /// How often visibility is checked when nothing prompts it sooner.
 const LOOK: Duration = Duration::from_millis(250);
+/// A wallpaper hidden this long gives its video memory back.
+const REST: Duration = Duration::from_secs(20);
 /// Slivers smaller than this (rounded corners, a hidden taskbar's edge) do not
 /// count as seeing the wallpaper.
 const SLIVER: f64 = 0.004;
@@ -46,6 +50,8 @@ struct Screen {
     clock: f64,
     ticked: Instant,
     frames: u32,
+    /// Since when nobody can see it.
+    hidden: Option<Instant>,
 }
 
 impl Screen {
@@ -237,6 +243,14 @@ impl Engine {
                 }
                 s.ticked = Instant::now();
                 s.due = s.ticked;
+                s.hidden = hidden(decision).then(|| s.hidden.unwrap_or(s.ticked));
+            }
+            if s.hidden.is_some_and(|t| t.elapsed() > REST) {
+                s.hidden = None;
+                if let Some(w) = &mut s.wallpaper {
+                    log::debug!("{}: resting", s.id);
+                    w.rest();
+                }
             }
         }
         let audible = self.screens.iter().any(|s| {
@@ -282,6 +296,7 @@ impl Engine {
                 clock: 0.0,
                 ticked: now,
                 frames: 0,
+                hidden: None,
             };
             if let Err(e) = self.open(&desktop, &mut s) {
                 log::error!("{}: {}: {e:#}", s.id, s.source);
@@ -405,7 +420,7 @@ impl Engine {
     }
 
     fn handle(&mut self, c: Cmd) {
-        if !matches!(c, Cmd::Report) {
+        if !matches!(c, Cmd::Report | Cmd::Downloaded(_)) {
             log::debug!("{c:?}");
             self.notice.clear();
         }
@@ -440,6 +455,13 @@ impl Engine {
                 Err(e) => self.notice = format!("{e:#}"),
             },
             Cmd::Remove(source) => {
+                // Our own download; a wallpaper still on screen keeps its file.
+                let w = &self.config.wallpaper;
+                let used = w.default == source || w.monitors.values().any(|m| *m == source);
+                let saved = shop::title(source.as_ref()).is_some();
+                if !used && (saved || library::entry(source.as_ref()).is_some()) {
+                    let _ = std::fs::remove_file(&source);
+                }
                 self.config.wallpaper.library.retain(|s| *s != source);
                 self.save();
             }
@@ -458,6 +480,13 @@ impl Engine {
                     (a, 0) => format!("Added {a}"),
                     (a, s) => format!("Added {a}, skipped {s} of a type RustPaper cannot play"),
                 };
+                self.save();
+            }
+            Cmd::Download(true) => library::download(),
+            Cmd::Download(false) => library::stop(),
+            Cmd::Downloaded(files) => {
+                let lib = &mut self.config.wallpaper.library;
+                lib.extend(files.into_iter().filter(|f| !lib.contains(f)).collect::<Vec<_>>());
                 self.save();
             }
             Cmd::Change(section, key, value) => {
@@ -514,12 +543,21 @@ impl Engine {
             .map(|source| {
                 let item = source::resolve(source);
                 let thumb = item.as_ref().ok().and_then(|i| thumbs::lookup(source, i, &mut thumbs));
+                let ours = library::entry(source.as_ref());
+                let builtin = source.starts_with("builtin:");
+                let own = match () {
+                    _ if builtin => "Built in",
+                    _ if shop::title(source.as_ref()).is_some() => "MotionBGs",
+                    _ => "Yours",
+                };
                 json!({
                     "source": source,
+                    "group": ours.map_or(own, |e| &e.category),
+                    "about": ours.map(|e| format!("{}, {}", e.credit, e.license)),
                     "title": item.as_ref().map_or(source.as_str(), |i| i.title.as_str()),
                     "kind": item.as_ref().map_or("Missing", |i| i.media.kind()),
                     "thumb": thumb,
-                    "own": !source.starts_with("builtin:"),
+                    "own": !builtin,
                 })
             })
             .collect();
@@ -547,6 +585,7 @@ impl Engine {
             json!({
                 "screens": screens,
                 "library": library,
+                "download": library::progress(),
                 "config": self.config,
                 "paused": self.paused,
                 "autostart": platform::autostart(),

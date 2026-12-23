@@ -9,6 +9,7 @@ Live wallpapers for Windows that stay off your GPU. One 4 MB program, written in
 - **Covered means stopped.** Each monitor is checked on its own. When windows hide the desktop, that wallpaper stops drawing completely, even if it takes several windows side by side to cover it.
 - **Shaders get a budget.** RustPaper times every shader on the GPU. If one would use more than 10% (you choose the number), it lowers its own resolution, then its frame rate.
 - **Video stays on the GPU.** Frames are decoded by the video engine and go straight to the screen.
+- **One file, one decoder.** The same video on two monitors is decoded once, and a video hidden for 20 seconds gives its decoder memory back to your game.
 - **Games come first.** It asks Windows for the lowest GPU priority and pauses for fullscreen apps, a locked PC or a sleeping display.
 - **Still images are drawn once.** After that they cost nothing.
 
@@ -18,7 +19,8 @@ Measured on an RTX 3080 Ti with a 1080p and a 1440p monitor:
 | --- | --- | --- |
 | Any wallpaper, covered by windows | 0% | 0.1% |
 | Still image on both monitors | 0% | 0.1% |
-| 4K 60 fps video plus a second video | 13%, and 37 to 58% of the video decoder | 21 to 23% |
+| 4K 60 fps video plus a second video | 13 to 16%, and 37 to 58% of the video decoder | 21 to 28% |
+| Same 4K clip on both monitors | 9%, and 13% of the video decoder | 13% |
 | A shader built to overload the GPU, limit at 10% | 9 to 11% | 1 to 5% |
 
 Web wallpapers run in Edge WebView2 and cost what the page costs: two that were tested used 6% and 19% GPU, and several hundred MB of memory.
@@ -42,9 +44,13 @@ Click the tray icon for settings. Right-click it to pause, skip to the next wall
 | Lively | Web, video, GIF and picture wallpapers, with their default properties and audio data |
 | Wallpaper Engine | Video and web projects |
 
-**Import library** finds installed Lively and Wallpaper Engine wallpapers. Files stay where they are.
+## Getting wallpapers
 
-Also included: a different wallpaper per monitor or one across all of them, timed rotation, six built-in shaders, sound for one video at a time, and start with Windows.
+- **Browse MotionBGs** opens [motionbgs.com](https://motionbgs.com) in a small window: thousands of anime, game, car and samurai loops. Use the site's own download button and the wallpaper lands in your library. RustPaper is not connected with the site and hosts none of its files.
+- **Download library** fetches 41 looping 4K clips of space, night skies and sunsets (1 GB) from this repository. [Credits and licenses](library/CREDITS.md).
+- **Import from other apps** finds installed Lively and Wallpaper Engine wallpapers. Files stay where they are.
+
+Also included: a different wallpaper per monitor or one across all of them, timed rotation, eight built-in shaders, sound for one video at a time, and start with Windows.
 
 ### Not supported yet
 
@@ -58,7 +64,7 @@ Also included: a different wallpaper per monitor or one across all of them, time
 ## Command line
 
 ```
-rustpaper set <wallpaper> [monitor]    file, folder, address or builtin:aurora
+rustpaper set <wallpaper> [monitor]    file, folder, address or builtin:drive
 rustpaper pause | resume | next | reload | settings | quit
 rustpaper snapshot <shader> <out.png>
 ```
@@ -79,7 +85,7 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 ## Files
 
 - Settings: `%APPDATA%\RustPaper\config.toml`. Run `rustpaper reload` after editing by hand.
-- Log, previews and browser data: `%LOCALAPPDATA%\RustPaper`
+- Downloaded wallpapers, log, previews and browser data: `%LOCALAPPDATA%\RustPaper`
 
 To remove RustPaper, turn off **Start with Windows**, quit it, and delete the program and those two folders.
 
@@ -94,4 +100,4 @@ cargo test
 
 ## License
 
-MIT. See [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE). The downloadable clips have their own licenses, listed in [library/CREDITS.md](library/CREDITS.md).

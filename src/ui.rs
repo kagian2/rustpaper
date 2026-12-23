@@ -29,18 +29,21 @@ use crate::{
     cmd::{self, Cmd},
     platform::wide,
     render::web,
+    shop,
     thumbs,
 };
 
 pub const CONTROL_CLASS: PCWSTR = w!("RustPaperControl");
 const WM_TRAY: u32 = WM_APP + 1;
 const WM_STATE: u32 = WM_APP + 2;
+const WM_SHOP: u32 = WM_APP + 3;
 const TIMER_REPORT: usize = 1;
 
 static CONTROL: AtomicIsize = AtomicIsize::new(0);
 static OPEN: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<String> = Mutex::new(String::new());
+static SHOP_TAG: Mutex<String> = Mutex::new(String::new());
 
 struct Settings {
     hwnd: HWND,
@@ -98,6 +101,15 @@ fn run(open_settings: bool) -> Result<()> {
             lpfnWndProc: Some(settings_proc),
             hInstance: instance,
             lpszClassName: w!("RustPaperSettings"),
+            hIcon: icon,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hbrBackground: CreateSolidBrush(COLORREF(0x151414)),
+            ..Default::default()
+        });
+        RegisterClassW(&WNDCLASSW {
+            lpfnWndProc: Some(shop::window_proc),
+            hInstance: instance,
+            lpszClassName: w!("RustPaperShop"),
             hIcon: icon,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             hbrBackground: CreateSolidBrush(COLORREF(0x151414)),
@@ -176,6 +188,12 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     let _ = s.view.PostWebMessageAsJson(&HSTRING::from(STATE.lock().unwrap().as_str()));
                 }
             }),
+            WM_SHOP => {
+                let tag = SHOP_TAG.lock().unwrap().clone();
+                if let Err(e) = shop::show(&tag) {
+                    log::error!("shop: {e:#}");
+                }
+            }
             WM_TIMER => cmd::send(Cmd::Report),
             WM_COPYDATA => {
                 let d = &*(lp.0 as *const COPYDATASTRUCT);
@@ -327,9 +345,16 @@ fn from_page(message: &str) -> Result<()> {
         "add" => Cmd::Add(text("source")?),
         "remove" => Cmd::Remove(text("source")?),
         "import" => Cmd::Import,
+        "download" => Cmd::Download(m["on"] == true),
         "change" => Cmd::Change(text("section")?, text("key")?, m["value"].clone()),
         "autostart" => Cmd::Autostart(m["on"] == true),
         "pause" => Cmd::Pause(None),
+        "shop" => {
+            // Opened from the message loop; a browser cannot start inside another's event.
+            *SHOP_TAG.lock().unwrap() = text("tag")?;
+            unsafe { PostMessageW(Some(control()), WM_SHOP, WPARAM(0), LPARAM(0))? };
+            return Ok(());
+        }
         "browse" => {
             pick_file();
             return Ok(());
