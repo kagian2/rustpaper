@@ -33,6 +33,10 @@ pub trait Wallpaper {
     fn adjust(&mut self, _gpu: &Gpu, _adjust: &Adjust) -> Result<()> {
         Ok(())
     }
+    /// There is a picture to show.
+    fn ready(&self) -> bool {
+        true
+    }
     /// Hidden for a while: let go of what can be had back quickly.
     fn rest(&mut self) {}
     /// One frame is all there will ever be.

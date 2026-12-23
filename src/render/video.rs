@@ -261,6 +261,10 @@ impl Wallpaper for Video {
         Ok(())
     }
 
+    fn ready(&self) -> bool {
+        self.shown > 0
+    }
+
     fn configure(&mut self, config: &Config) {
         self.volume = config.wallpaper.volume.min(100);
         self.wish();

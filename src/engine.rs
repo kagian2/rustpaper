@@ -7,6 +7,7 @@ use anyhow::{Context, Result};
 use serde_json::json;
 use windows::Win32::{
     Foundation::*,
+    Graphics::Gdi::*,
     System::{Com::*, Threading::*},
     UI::WindowsAndMessaging::*,
 };
@@ -14,11 +15,11 @@ use windows::Win32::{
 use crate::{
     audio,
     cmd::{self, Cmd},
-    config::{Adjust, Config, Theme},
+    config::{Adjust, Config, Theme, Transition},
     geom::{Rect, visible_fraction},
     governor::{self, PauseReason, RenderDecision, SystemState},
     gpu::Gpu,
-    library,
+    island, library,
     platform::{self, Monitor, desktop::Desktop},
     render::{self, Frame, Wallpaper, web::Browser},
     shop,
@@ -30,15 +31,46 @@ use crate::{
 const LOOK: Duration = Duration::from_millis(250);
 /// A wallpaper hidden this long gives its video memory back.
 const REST: Duration = Duration::from_secs(20);
+/// A new wallpaper gets this long to show its first picture.
+const PATIENCE: Duration = Duration::from_millis(1200);
 /// Slivers smaller than this (rounded corners, a hidden taskbar's edge) do not
 /// count as seeing the wallpaper.
 const SLIVER: f64 = 0.004;
+
+/// The wallpaper on its way out.
+struct Leaving {
+    hwnd: HWND,
+    /// Dropped before its window is.
+    wallpaper: Option<Box<dyn Wallpaper>>,
+}
+
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        self.wallpaper = None;
+        unsafe {
+            let _ = DestroyWindow(self.hwnd);
+        }
+    }
+}
+
+struct Entrance {
+    leaving: Leaving,
+    asked: Instant,
+    /// Set once there is a picture.
+    began: Option<Instant>,
+    /// 1 comes from the right, -1 from the left.
+    side: i32,
+    /// Where a growing circle starts, from the top left of the monitor.
+    from: (i32, i32),
+}
 
 struct Screen {
     id: String,
     area: Rect,
     source: String,
     title: String,
+    /// Fixed on the monitor; holds this wallpaper and one that is leaving.
+    frame: HWND,
     hwnd: HWND,
     wallpaper: Option<Box<dyn Wallpaper>>,
     has_sound: bool,
@@ -54,6 +86,7 @@ struct Screen {
     frames: u32,
     /// Since when nobody can see it.
     hidden: Option<Instant>,
+    entrance: Option<Entrance>,
 }
 
 impl Screen {
@@ -65,6 +98,7 @@ impl Screen {
                 self.id, self.source, self.frames, self.clock, self.frames as f64 / self.clock
             );
         }
+        self.entrance = None;
         self.wallpaper = None;
         self.clock = 0.0;
         if !self.hwnd.is_invalid() {
@@ -73,6 +107,57 @@ impl Screen {
             }
             self.hwnd = HWND::default();
         }
+        // Without a wallpaper, the one Windows has shows through.
+        if !self.frame.is_invalid() {
+            unsafe {
+                let _ = ShowWindow(self.frame, SW_HIDE);
+            }
+        }
+    }
+
+    /// Move the new wallpaper in by one step. The old one goes when it is done.
+    fn enter(&mut self, how: Transition, length: Duration) {
+        let Some(e) = &mut self.entrance else { return };
+        let now = Instant::now();
+        let ready = self.wallpaper.as_ref().is_none_or(|w| w.ready()) || e.asked.elapsed() > PATIENCE;
+        let began = match e.began {
+            Some(b) => b,
+            None if ready => *e.began.insert(now),
+            None => return,
+        };
+        let t = (now.duration_since(began).as_secs_f64() / length.as_secs_f64().max(0.001)).min(1.0);
+        // Quick start, long soft landing.
+        let at = 1.0 - (1.0 - t).powi(4);
+        let (w, h) = (self.area.w(), self.area.h());
+        let slide = |hwnd, x| unsafe {
+            let _ = SetWindowPos(hwnd, None, x, 0, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        };
+        unsafe {
+            let alpha = if how == Transition::Fade { (at * 255.0) as u8 } else { 255 };
+            if t < 1.0 && !hidden(self.decision) {
+                match how {
+                    Transition::Slide => {
+                        let new = ((1.0 - at) * w as f64) as i32;
+                        slide(self.hwnd, new * e.side);
+                        // One pixel behind the new one, so there is never a gap.
+                        slide(e.leaving.hwnd, (new - w + 1) * e.side);
+                    }
+                    Transition::Grow => {
+                        let far = |v: i32, size: i32| v.max(size - v) as f64;
+                        let r = (at * far(e.from.0, w).hypot(far(e.from.1, h))) as i32 + 1;
+                        let (x, y) = e.from;
+                        SetWindowRgn(self.hwnd, Some(CreateEllipticRgn(x - r, y - r, x + r, y + r)), false);
+                    }
+                    _ => {}
+                }
+                let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), alpha, LWA_ALPHA);
+                return;
+            }
+            SetWindowRgn(self.hwnd, None, false);
+            slide(self.hwnd, 0);
+            let _ = SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA);
+        }
+        self.entrance = None;
     }
 
     /// When this screen next needs the GPU, if at all.
@@ -88,6 +173,11 @@ impl Screen {
 impl Drop for Screen {
     fn drop(&mut self) {
         self.close();
+        if !self.frame.is_invalid() {
+            unsafe {
+                let _ = DestroyWindow(self.frame);
+            }
+        }
     }
 }
 
@@ -111,6 +201,13 @@ struct Engine {
     rotated: Instant,
     timer: HANDLE,
     notice: String,
+    /// Where the user came from, to go back: monitor and wallpaper.
+    history: Vec<(String, String)>,
+    /// For the next change: from which side, and where the cursor was.
+    side: i32,
+    pointer: Option<(i32, i32)>,
+    /// The volume to go back to after muting.
+    volume: u32,
 }
 
 pub fn run(config: Config) -> Result<()> {
@@ -146,7 +243,12 @@ pub fn run(config: Config) -> Result<()> {
         rotated: Instant::now(),
         timer,
         notice: String::new(),
+        history: Vec::new(),
+        side: 1,
+        pointer: None,
+        volume: 50,
     };
+    e.share();
     let result = e.main_loop();
     e.screens.clear();
     if let Some(d) = &e.desktop {
@@ -175,7 +277,15 @@ impl Engine {
                 look_at = Instant::now() + if self.locked || self.display_off { LOOK * 8 } else { LOOK };
             }
             self.render();
-            let next = self.screens.iter().filter_map(Screen::next).min().unwrap_or(look_at).min(look_at);
+            let mut next = self.screens.iter().filter_map(Screen::next).min().unwrap_or(look_at).min(look_at);
+            let motion = &self.config.motion;
+            let length = Duration::from_millis(motion.duration.clamp(100, 3000) as u64);
+            if self.screens.iter().any(|s| s.entrance.is_some()) {
+                for s in &mut self.screens {
+                    s.enter(motion.transition, length);
+                }
+                next = next.min(Instant::now() + Duration::from_millis(6));
+            }
             self.wait(next);
         }
     }
@@ -228,7 +338,7 @@ impl Engine {
         }
         let every = self.config.wallpaper.rotate_minutes as u64 * 60;
         if every > 0 && !self.paused && self.rotated.elapsed().as_secs() >= every {
-            self.rotate();
+            self.step(false, None);
         }
 
         let covers = platform::opaque_windows();
@@ -269,7 +379,8 @@ impl Engine {
             matches!(s.decision, RenderDecision::Render { .. })
                 && s.wallpaper.as_ref().is_some_and(|w| w.wants_audio())
         });
-        audio::listen(audible);
+        audio::listen(audio::WALLPAPER, audible);
+        ui::set_desktop_seen(self.screens.iter().any(|s| !hidden(s.decision)));
     }
 
     /// Make the open windows match the settings, touching only what changed.
@@ -298,6 +409,7 @@ impl Engine {
                 area,
                 title: source.clone(),
                 source,
+                frame: old.map(|i| std::mem::take(&mut self.screens[i].frame)).unwrap_or_default(),
                 hwnd: HWND::default(),
                 wallpaper: None,
                 has_sound: false,
@@ -310,10 +422,11 @@ impl Engine {
                 speed: 1.0,
                 frames: 0,
                 hidden: None,
+                entrance: None,
             };
             if s.source.is_empty() {
                 s.title = "No wallpaper".into();
-            } else if let Err(e) = self.open(&desktop, &mut s) {
+            } else if let Err(e) = self.open(&desktop, &mut s, old) {
                 log::error!("{}: {}: {e:#}", s.id, s.source);
                 s.close();
                 s.error = Some(format!("{e:#}"));
@@ -328,19 +441,42 @@ impl Engine {
         self.configure();
     }
 
-    fn open(&mut self, desktop: &Desktop, s: &mut Screen) -> Result<()> {
+    fn open(&mut self, desktop: &Desktop, s: &mut Screen, old: Option<usize>) -> Result<()> {
         let item = source::resolve(&s.source)?;
         s.title = item.title;
         s.has_sound = matches!(item.media, Media::Video(_) | Media::Page { .. } | Media::Url(_));
-        s.hwnd = desktop.create_window(s.area)?;
+        if s.frame.is_invalid() {
+            s.frame = desktop.create_frame(s.area)?;
+        }
+        s.hwnd = desktop.create_window(s.frame)?;
         let size = (s.area.w() as u32, s.area.h() as u32);
         s.wallpaper =
             Some(render::open(&self.gpu, &mut self.browser, s.hwnd, size, &item.media, &self.config)?);
         self.adjust(s)?;
         // Draw before showing, so there is no flash of an empty window.
         draw(&self.gpu, s, 30, self.epoch, None)?;
+        if self.config.motion.transition != Transition::None
+            && desktop.layered()
+            && let Some(old) = old.map(|i| &mut self.screens[i]).filter(|o| !hidden(o.decision))
+            && let Some(mut w) = old.wallpaper.take()
+        {
+            // Its last picture stays while it leaves.
+            w.set_paused(true, false);
+            let leaving = Leaving { hwnd: std::mem::take(&mut old.hwnd), wallpaper: Some(w) };
+            let from = self.pointer.map(|(x, y)| (x - s.area.l, y - s.area.t));
+            let inside = |p: &(i32, i32)| (0..s.area.w()).contains(&p.0) && (0..s.area.h()).contains(&p.1);
+            s.entrance = Some(Entrance {
+                leaving,
+                asked: Instant::now(),
+                began: None,
+                side: self.side,
+                from: from.filter(inside).unwrap_or((s.area.w() / 2, s.area.h() / 2)),
+            });
+            unsafe { SetLayeredWindowAttributes(s.hwnd, COLORREF(0), 0, LWA_ALPHA)? };
+        }
         unsafe {
             let _ = ShowWindow(s.hwnd, SW_SHOWNA);
+            let _ = ShowWindow(s.frame, SW_SHOWNA);
         }
         Ok(())
     }
@@ -420,7 +556,14 @@ impl Engine {
         self.config.wallpaper.library.clone()
     }
 
-    fn rotate(&mut self) {
+    /// Tell the other parts of the program about their settings.
+    fn share(&self) {
+        ui::set_keys(&self.config.keys, self.config.motion.hold);
+        island::configure(&self.config.island);
+    }
+
+    /// Change the wallpaper on the monitor at `at`, or on all of them.
+    fn step(&mut self, back: bool, at: Option<(i32, i32)>) {
         self.rotated = Instant::now();
         let w = &self.config.wallpaper;
         let mut library = self.library();
@@ -429,12 +572,24 @@ impl Engine {
         }
         let shuffle = w.shuffle;
         for s in &self.screens {
+            if at.is_some_and(|(x, y)| !s.area.contains(Rect::new(x, y, x + 1, y + 1))) {
+                continue;
+            }
             let here = library.iter().position(|l| *l == s.source);
             let jump = if shuffle && library.len() > 1 { random() % (library.len() - 1) } else { 0 };
-            let at = here.map_or(0, |i| i + 1) + jump;
-            let next = (0..library.len())
-                .map(|k| &library[(at + k) % library.len()])
-                .find(|l| source::resolve(l).is_ok());
+            let count = library.len();
+            let first = here.map_or(0, |i| i + 1) + jump;
+            let playable = |l: &&String| source::resolve(l).is_ok();
+            let next = if back {
+                let before = self.history.iter().rposition(|h| h.0 == s.id).map(|i| self.history.remove(i).1);
+                let last = here.unwrap_or(0) + count.saturating_sub(1);
+                before
+                    .filter(|b| *b != s.source && playable(&b))
+                    .or_else(|| (0..count).map(|k| &library[(last + count - k) % count]).find(playable).cloned())
+            } else {
+                self.history.push((s.id.clone(), s.source.clone()));
+                (0..count).map(|k| &library[(first + k) % count]).find(playable).cloned()
+            };
             if let Some(n) = next {
                 if s.id == "all" {
                     self.config.wallpaper.default = n.clone();
@@ -443,8 +598,13 @@ impl Engine {
                 }
             }
         }
+        if self.history.len() > 100 {
+            self.history.remove(0);
+        }
         self.save();
+        (self.side, self.pointer) = (if back { -1 } else { 1 }, at);
         self.sync();
+        (self.side, self.pointer) = (1, None);
     }
 
     fn save(&mut self) {
@@ -574,6 +734,7 @@ impl Engine {
                 (w.default, w.monitors, w.library) = (old.default, old.monitors, old.library);
                 (w.favorites, w.started) = (old.favorites, old.started);
                 self.save();
+                self.share();
                 self.screens.clear();
                 self.sync();
             }
@@ -582,10 +743,31 @@ impl Engine {
                 self.save();
             }
             Cmd::Pause(on) => self.paused = on.unwrap_or(!self.paused),
-            Cmd::Next => self.rotate(),
+            Cmd::Next => self.step(false, None),
+            Cmd::Step { back, at } => self.step(back, at),
+            Cmd::Mute => {
+                let now = &mut self.config.wallpaper.volume;
+                if *now > 0 {
+                    self.volume = std::mem::take(now);
+                } else {
+                    *now = self.volume;
+                }
+                self.save();
+                self.configure();
+            }
+            Cmd::Like => {
+                let at = platform::cursor().unwrap_or_default();
+                let under = Rect::new(at.0, at.1, at.0 + 1, at.1 + 1);
+                let s = self.screens.iter().find(|s| s.area.contains(under)).or(self.screens.first());
+                if let Some(source) = s.map(|s| s.source.clone()).filter(|s| !s.is_empty()) {
+                    let on = !self.config.wallpaper.favorites.contains(&source);
+                    self.handle(Cmd::Favorite(source, on));
+                }
+            }
             Cmd::Reload => match Config::load() {
                 Ok(c) => {
                     self.config = c;
+                    self.share();
                     self.screens.clear();
                     self.sync();
                 }
@@ -609,6 +791,7 @@ impl Engine {
         *all.get_mut(section).and_then(|s| s.get_mut(key)).context("unknown setting")? = value;
         self.config = serde_json::from_value(all)?;
         self.save();
+        self.share();
         if key == "fit" {
             self.screens.clear();
         }
@@ -677,6 +860,7 @@ impl Engine {
                 "paused": self.paused,
                 "autostart": platform::autostart(),
                 "notice": self.notice,
+                "taken": ui::taken_keys(),
                 "version": env!("CARGO_PKG_VERSION"),
             })
             .to_string(),

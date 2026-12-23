@@ -21,7 +21,10 @@ Measured on an RTX 3080 Ti with a 1080p and a 1440p monitor:
 | Still image on both monitors | 0% | 0.1% |
 | 4K 60 fps video plus a second video | 13 to 16%, and 37 to 58% of the video decoder | 21 to 28% |
 | Same 4K clip on both monitors | 9%, and 13% of the video decoder | 13% |
-| A shader built to overload the GPU, limit at 10% | 9 to 11% | 1 to 5% |
+| A shader built to overload the GPU, limit at 10% | 9 to 13% | 1 to 5% |
+| The island while its bars move | about 3% | 4% |
+
+These are shares of whatever speed the GPU runs at. On an idle desktop it slows down to save power, and the same video can then read 20% or more.
 
 Web wallpapers run in Edge WebView2 and cost what the page costs: two that were tested used 6% and 19% GPU, and several hundred MB of memory.
 
@@ -53,6 +56,12 @@ The wallpapers come from [MotionBGs](https://motionbgs.com). Your PC downloads t
 - **Download library** adds the rest of a list of 150 (3.8 GB), all 4K: anime girls, anime, games, cars and samurai.
 - **Import from other apps** finds installed Lively and Wallpaper Engine wallpapers. Files stay where they are.
 
+## Switching and the island
+
+- **Hold Alt and scroll on the desktop** to flip through your wallpapers, one monitor at a time. Pick another key, and slide, grow or fade, at the speed you like.
+- **The island** sits at the top of your main monitor with the clock, the date and what is playing. Rest the cursor on it for the cover, progress and controls. It works with every player that shows up in Windows' own media controls, stays out of the way of windows and fullscreen games, and can be resized, faded or turned off.
+- **Shortcuts** for next, previous, pause, mute and favorite: Ctrl+Win+Alt with Right, Left, P, U and F, until you choose your own.
+
 ## Making it yours
 
 - **Every wallpaper has its own look.** Brightness, contrast, color, warmth, blur, speed, zoom and position, changed live and remembered per wallpaper. Unused, they cost nothing; with a strong blur, a 4K clip on two monitors went from 9% to 14% GPU.
@@ -78,7 +87,7 @@ Also included: a different wallpaper per monitor or one across all of them, soun
 
 ```
 rustpaper set <wallpaper> [monitor]    file, folder, or address
-rustpaper pause | resume | next | reload | settings | quit
+rustpaper pause | resume | next | previous | reload | settings | quit
 rustpaper snapshot <shader> <out.png>
 ```
 

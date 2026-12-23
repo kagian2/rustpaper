@@ -139,6 +139,12 @@ pub fn fullscreen_app(monitors: &[Rect]) -> bool {
     }
 }
 
+pub fn cursor() -> Option<(i32, i32)> {
+    let mut p = POINT::default();
+    unsafe { GetCursorPos(&mut p).ok()? };
+    Some((p.x, p.y))
+}
+
 /// Cursor position, when it is over the desktop rather than some window.
 pub fn cursor_on_desktop() -> Option<(i32, i32)> {
     unsafe {

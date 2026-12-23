@@ -351,6 +351,11 @@ impl Wallpaper for Clip {
         Ok(())
     }
 
+    fn ready(&self) -> bool {
+        // mpv does not say; the caller has a time limit.
+        matches!(&self.player, Player::Windows(v) if v.ready())
+    }
+
     fn configure(&mut self, config: &Config) {
         let volume = config.wallpaper.volume.min(100);
         match &mut self.player {

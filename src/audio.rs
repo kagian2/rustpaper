@@ -5,7 +5,7 @@ use std::{
     f32::consts::PI,
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU8, Ordering::SeqCst},
     },
     time::Duration,
 };
@@ -16,7 +16,10 @@ use windows::Win32::{Media::Audio::*, System::Com::*};
 pub type Bands = [f32; 64];
 pub const SILENCE: Bands = [0.0; 64];
 
-static WANTED: AtomicBool = AtomicBool::new(false);
+/// Who is listening, as bits.
+pub const WALLPAPER: u8 = 1;
+pub const ISLAND: u8 = 2;
+static WANTED: AtomicU8 = AtomicU8::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static BANDS: Mutex<Bands> = Mutex::new(SILENCE);
 const N: usize = 2048;
@@ -25,14 +28,18 @@ pub fn bands() -> Bands {
     *BANDS.lock().unwrap()
 }
 
-pub fn listen(on: bool) {
-    WANTED.store(on, SeqCst);
+pub fn listen(who: u8, on: bool) {
+    if on {
+        WANTED.fetch_or(who, SeqCst);
+    } else {
+        WANTED.fetch_and(!who, SeqCst);
+    }
     if on && !RUNNING.swap(true, SeqCst) {
         std::thread::spawn(|| {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
-            while WANTED.load(SeqCst) {
+            while WANTED.load(SeqCst) != 0 {
                 // Fails when the output device changes; the next try finds the new one.
                 if let Err(e) = capture() {
                     log::warn!("audio capture: {e:#}");
@@ -65,7 +72,7 @@ fn capture() -> Result<()> {
 
         let mut ring = vec![0f32; N];
         let mut level = SILENCE;
-        while WANTED.load(SeqCst) {
+        while WANTED.load(SeqCst) != 0 {
             std::thread::sleep(Duration::from_millis(30));
             let mut fresh = false;
             while input.GetNextPacketSize()? > 0 {

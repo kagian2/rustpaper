@@ -52,9 +52,32 @@ impl Desktop {
         unsafe { IsWindow(Some(self.host)).as_bool() }
     }
 
-    /// Create a window covering `area` (screen coordinates), below the icons
-    /// and above any wallpaper window made earlier.
-    pub fn create_window(&self, area: Rect) -> Result<HWND> {
+    /// Create a frame covering `area` (screen coordinates), below the icons.
+    /// Wallpapers live inside, so one sliding in never shows on the next monitor.
+    pub fn create_frame(&self, area: Rect) -> Result<HWND> {
+        unsafe {
+            let mut o = RECT::default();
+            GetWindowRect(self.host, &mut o)?;
+            let at = Rect::new(area.l - o.left, area.t - o.top, area.r - o.left, area.b - o.top);
+            self.window(self.host, at, self.icons.unwrap_or(HWND_TOP))
+        }
+    }
+
+    /// Whether windows here can fade.
+    pub fn layered(&self) -> bool {
+        self.icons.is_some()
+    }
+
+    /// A window for one wallpaper, filling a frame and above any earlier one.
+    pub fn create_window(&self, frame: HWND) -> Result<HWND> {
+        unsafe {
+            let mut r = RECT::default();
+            GetClientRect(frame, &mut r)?;
+            self.window(frame, r.into(), HWND_TOP)
+        }
+    }
+
+    fn window(&self, parent: HWND, at: Rect, below: HWND) -> Result<HWND> {
         unsafe {
             let instance = GetModuleHandleW(None)?.into();
             let class = w!("RustPaperWallpaper");
@@ -64,29 +87,17 @@ impl Desktop {
                 lpszClassName: class,
                 ..Default::default()
             });
-            let mut origin = RECT::default();
-            GetWindowRect(self.host, &mut origin)?;
             // The raised desktop only composites layered children.
-            let ex = WS_EX_NOACTIVATE | if self.icons.is_some() { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
+            let ex = WS_EX_NOACTIVATE | if self.layered() { WS_EX_LAYERED } else { WINDOW_EX_STYLE(0) };
+            let style = WS_CHILD | WS_DISABLED | WS_CLIPCHILDREN;
             let hwnd = CreateWindowExW(
-                ex,
-                class,
-                w!("RustPaper wallpaper"),
-                WS_CHILD | WS_DISABLED | WS_CLIPCHILDREN,
-                area.l - origin.left,
-                area.t - origin.top,
-                area.w(),
-                area.h(),
-                Some(self.host),
-                None,
-                Some(instance),
-                None,
+                ex, class, w!("RustPaper wallpaper"), style, at.l, at.t, at.w(), at.h(), Some(parent), None, Some(instance), None,
             )
             .context("creating the wallpaper window")?;
-            if self.icons.is_some() {
+            if self.layered() {
                 SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA)?;
             }
-            SetWindowPos(hwnd, Some(self.icons.unwrap_or(HWND_TOP)), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
+            SetWindowPos(hwnd, Some(below), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)?;
             Ok(hwnd)
         }
     }

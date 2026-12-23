@@ -25,6 +25,9 @@ pub struct Config {
     pub wallpaper: Wallpaper,
     pub performance: Performance,
     pub look: Look,
+    pub motion: Motion,
+    pub keys: Keys,
+    pub island: Island,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -55,6 +58,111 @@ impl Default for Look {
     fn default() -> Self {
         let accent = "#dd7a50".into();
         Self { theme: Theme::Graphite, accent, frost: 35, tint: 45, bend: 60, tile: 168, names: true }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Transition {
+    None,
+    Fade,
+    #[default]
+    Slide,
+    Grow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Hold {
+    Off,
+    #[default]
+    Alt,
+    Ctrl,
+    Shift,
+    Win,
+}
+
+/// Switching wallpapers.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Motion {
+    pub transition: Transition,
+    /// Milliseconds.
+    pub duration: u32,
+    /// Held while scrolling on the desktop.
+    pub hold: Hold,
+}
+
+impl Default for Motion {
+    fn default() -> Self {
+        Self { transition: Transition::Slide, duration: 600, hold: Hold::Alt }
+    }
+}
+
+/// Shortcuts that work everywhere, like `Ctrl+Alt+Right`. Empty is off.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Keys {
+    pub next: String,
+    pub previous: String,
+    pub pause: String,
+    pub mute: String,
+    pub favorite: String,
+}
+
+impl Default for Keys {
+    fn default() -> Self {
+        Self {
+            next: "Ctrl+Win+Alt+Right".into(),
+            previous: "Ctrl+Win+Alt+Left".into(),
+            pause: "Ctrl+Win+Alt+P".into(),
+            mute: "Ctrl+Win+Alt+U".into(),
+            favorite: "Ctrl+Win+Alt+F".into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Show {
+    Always,
+    /// Only while no window is in its place, and briefly for a new song.
+    #[default]
+    Free,
+}
+
+/// The pill at the top of the main monitor.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Island {
+    pub on: bool,
+    pub show: Show,
+    /// Percent.
+    pub size: u32,
+    pub shade: u32,
+    /// Pixels from the top edge.
+    pub gap: u32,
+    pub music: bool,
+    pub bars: bool,
+    pub clock: bool,
+    pub date: bool,
+    pub hours24: bool,
+}
+
+impl Default for Island {
+    fn default() -> Self {
+        Self {
+            on: true,
+            show: Show::Free,
+            size: 100,
+            shade: 100,
+            gap: 8,
+            music: true,
+            bars: true,
+            clock: true,
+            date: true,
+            hours24: true,
+        }
     }
 }
 

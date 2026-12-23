@@ -123,6 +123,7 @@ impl Browser {
             wants_audio: Rc::default(),
             crashed: Rc::default(),
             loaded: Rc::default(),
+            arrived: false,
             sent_fps: 0,
             cursor: None,
             style: Default::default(),
@@ -200,6 +201,7 @@ pub struct Web {
     crashed: Rc<Cell<bool>>,
     /// A page has just arrived and knows nothing yet.
     loaded: Rc<Cell<bool>>,
+    arrived: bool,
     sent_fps: u32,
     cursor: Option<(i32, i32)>,
     /// CSS filter and transform.
@@ -220,7 +222,9 @@ impl Wallpaper for Web {
             return Err(anyhow!("the page crashed"));
         }
         // Repeated now and then because a page that is still loading misses it.
-        if self.sent_fps == 0 || self.loaded.take() {
+        let loaded = self.loaded.take();
+        self.arrived |= loaded;
+        if self.sent_fps == 0 || loaded {
             self.send(serde_json::json!({ "fps": f.fps, "paused": false, "style": self.style }));
             self.sent_fps = f.fps * 2;
         }
@@ -282,6 +286,10 @@ impl Wallpaper for Web {
         }
         self.sent_fps = 0;
         Ok(())
+    }
+
+    fn ready(&self) -> bool {
+        self.arrived
     }
 
     fn configure(&mut self, config: &Config) {

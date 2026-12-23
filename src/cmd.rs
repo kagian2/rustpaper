@@ -26,6 +26,11 @@ pub enum Cmd {
     Autostart(bool),
     Pause(Option<bool>),
     Next,
+    /// One monitor's next or previous wallpaper: the one at this point, or all.
+    Step { back: bool, at: Option<(i32, i32)> },
+    Mute,
+    /// Add what is on screen to the favorites, or take it out.
+    Like,
     Reload,
     /// Windows moved around; check visibility now instead of at the next tick.
     Look,
@@ -67,7 +72,7 @@ RustPaper: live wallpapers that stay off your GPU
 
   rustpaper                             start, or open settings if running
   rustpaper set <wallpaper> [monitor]   monitor is a number, 1 for DISPLAY1
-  rustpaper pause | resume | next | reload | settings | quit
+  rustpaper pause | resume | next | previous | reload | settings | quit
   rustpaper snapshot <shader> <out.png> render one frame to a file
 
 <wallpaper> is an image, GIF, video, .html or .glsl file, a web address, a
@@ -85,6 +90,7 @@ pub fn parse(words: &[&str]) -> Option<Cmd> {
         ["pause"] => Cmd::Pause(Some(true)),
         ["resume"] => Cmd::Pause(Some(false)),
         ["next"] => Cmd::Next,
+        ["previous"] => Cmd::Step { back: true, at: None },
         ["reload"] => Cmd::Reload,
         ["quit"] => Cmd::Quit,
         _ => return None,

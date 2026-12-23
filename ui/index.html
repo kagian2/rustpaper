@@ -149,6 +149,10 @@ progress::-webkit-progress-value { background: var(--accent); }
 #accents input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
 #accents label svg { position: absolute; inset: 4px; }
 
+.keys { min-width: 128px; }
+.keys.taken { color: var(--bad); }
+.keys.waiting { outline: 2px solid var(--accent); outline-offset: 2px; }
+
 /* Liquid glass: the wallpaper fills the window and the panels bend it. */
 .liquid {
   --deep: rgb(0 0 0 / .24); --card: rgb(255 255 255 / .06); --raised: rgb(255 255 255 / .12); --hover: rgb(255 255 255 / .2);
@@ -240,6 +244,35 @@ body:not(.liquid) .rim, body:not(.liquid) .only-glass { display: none; }
       <label class="slide"><span>Sound <output class="num"></output></span><input type="range" min="0" max="100" step="5" data-key="wallpaper.volume" data-unit="%" data-zero="Muted"></label>
       <label class="row">Fit <select data-key="wallpaper.fit"><option value="cover">Fill the screen</option><option value="contain">Show all of it</option><option value="stretch">Stretch</option></select></label>
       <label class="row">One wallpaper across all monitors <input type="checkbox" data-key="wallpaper.span"></label>
+    </section>
+    <section class="card">
+      <h2>Island</h2>
+      <label class="row">Show at the top of the main monitor <input type="checkbox" data-key="island.on"></label>
+      <label class="row">Visible <select data-key="island.show"><option value="free">When no window is there</option><option value="always">Always on top</option></select></label>
+      <label class="row">Music and controls <input type="checkbox" data-key="island.music"></label>
+      <label class="row">Bars that move with the music <input type="checkbox" data-key="island.bars"></label>
+      <label class="row">Clock <input type="checkbox" data-key="island.clock"></label>
+      <label class="row">Date <input type="checkbox" data-key="island.date"></label>
+      <label class="row">24-hour clock <input type="checkbox" data-key="island.hours24"></label>
+      <label class="slide"><span>Size <output class="num"></output></span><input type="range" min="70" max="160" step="5" data-key="island.size" data-unit="%"></label>
+      <label class="slide"><span>Opacity <output class="num"></output></span><input type="range" min="40" max="100" step="5" data-key="island.shade" data-unit="%"></label>
+      <label class="slide"><span>Distance from the top <output class="num"></output></span><input type="range" min="0" max="32" data-key="island.gap" data-unit=" px" data-zero="None"></label>
+      <p class="hint">Rest the cursor on it to open it. Behind windows, a new song brings it out for a moment, and so does the cursor at the top edge.</p>
+    </section>
+    <section class="card">
+      <h2>Switching</h2>
+      <label class="row">Scroll on the desktop while holding <select data-key="motion.hold"><option value="alt">Alt</option><option value="ctrl">Ctrl</option><option value="shift">Shift</option><option value="win">Win</option><option value="off">Off</option></select></label>
+      <label class="row">Transition <select data-key="motion.transition"><option value="slide">Slide</option><option value="grow">Grow from the cursor</option><option value="fade">Fade</option><option value="none">None</option></select></label>
+      <label class="slide"><span>Duration <output class="num"></output></span><input type="range" min="100" max="2000" step="50" data-key="motion.duration" data-unit=" ms"></label>
+    </section>
+    <section class="card">
+      <h2>Shortcuts</h2>
+      <div class="row">Next wallpaper <button class="btn keys" data-shortcut="next"></button></div>
+      <div class="row">Previous wallpaper <button class="btn keys" data-shortcut="previous"></button></div>
+      <div class="row">Pause or resume <button class="btn keys" data-shortcut="pause"></button></div>
+      <div class="row">Mute or unmute <button class="btn keys" data-shortcut="mute"></button></div>
+      <div class="row">Add to favorites <button class="btn keys" data-shortcut="favorite"></button></div>
+      <p class="hint" id="keys-hint"></p>
     </section>
     <section class="card">
       <h2>Change automatically</h2>
@@ -622,11 +655,55 @@ for (const input of $$('[data-key]')) {
   input.onchange = () => send({ do: 'change', section, key, value: value() });
 }
 
+/* Shortcuts: click one, then press the keys. */
+let recording = null;
+const KEYNAMES = { ArrowLeft: 'Left', ArrowRight: 'Right', ArrowUp: 'Up', ArrowDown: 'Down' };
+function drawKeys() {
+  for (const b of $$('[data-shortcut]')) {
+    const name = b.dataset.shortcut, taken = state.taken.includes(name);
+    b.classList.toggle('waiting', recording === name);
+    b.classList.toggle('taken', taken);
+    b.textContent = recording === name ? 'Press keys' : state.config.keys[name].replaceAll('+', ' + ') || 'Off';
+    b.title = taken ? 'Another program already uses this' : '';
+  }
+  $('#keys-hint').textContent = recording ? 'Backspace turns it off, Esc cancels'
+    : state.taken.length ? 'Another program already uses the ones in red' : 'They work everywhere, also in games';
+}
+for (const b of $$('[data-shortcut]')) {
+  b.onclick = () => { recording = b.dataset.shortcut; drawKeys(); };
+  b.onblur = () => { if (recording) { recording = null; drawKeys(); } };
+}
+addEventListener('keydown', e => {
+  if (!recording) return;
+  e.preventDefault();
+  let keys;
+  if (e.code === 'Backspace') keys = '';
+  else if (e.code !== 'Escape') {
+    const code = e.code.replace(/^(Key|Digit)/, '');
+    const key = KEYNAMES[code] || code;
+    if (!/^([A-Z0-9]|F\d+|Left|Right|Up|Down|Space|PageUp|PageDown|Home|End|Insert|Delete)$/.test(key)) return;
+    const mods = [e.ctrlKey && 'Ctrl', e.metaKey && 'Win', e.altKey && 'Alt', e.shiftKey && 'Shift'].filter(Boolean);
+    if (!/^F\d/.test(key) && !mods.some(m => m !== 'Shift')) {
+      $('#keys-hint').textContent = 'Add Ctrl, Alt or Win';
+      return;
+    }
+    keys = [...mods, key].join('+');
+  }
+  const name = recording;
+  recording = null;
+  if (keys !== undefined) {
+    state.config.keys[name] = keys;
+    send({ do: 'change', section: 'keys', key: name, value: keys });
+  }
+  drawKeys();
+}, true);
+
 function drawAll() {
   drawScreens();
   drawLibrary();
   drawTune();
   drawLook();
+  drawKeys();
 }
 chrome.webview.addEventListener('message', ({ data }) => {
   const dragged = $('[data-key]:active');
