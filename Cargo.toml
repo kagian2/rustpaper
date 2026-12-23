@@ -1,0 +1,39 @@
+[package]
+name = "rustpaper"
+version = "0.1.0"
+edition = "2024"
+description = "A fast, GPU-friendly live wallpaper and Windows customization engine."
+license = "MIT"
+repository = "https://github.com/kagian2/rustpaper"
+authors = ["kagian2"]
+
+[dependencies]
+anyhow = "1.0.105"
+dirs = "7.0.0"
+env_logger = "0.11.13"
+log = "0.4.35"
+serde = { version = "1.0.230", features = ["derive"] }
+toml = "1.2.3"
+
+[dependencies.windows]
+version = "0.101.0"
+features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Power",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+]
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+
+[[bin]]
+name = "rustpaper"
+path = "src/main.rs"
