@@ -27,7 +27,7 @@ use windows::Win32::{
 use windows_core::{BSTR, Interface, implement};
 
 use super::{
-    Frame, Wallpaper, place_adjusted,
+    Frame, fit, Wallpaper, place_adjusted,
     reel::{self, Projector, Reel},
 };
 use crate::{
@@ -229,6 +229,13 @@ enum Film {
 
 pub struct Video {
     film: Film,
+    /// What plays: the file itself, or a copy that fits this screen.
+    file: PathBuf,
+    /// The better one, on its way in.
+    coming: Option<(PathBuf, Option<Rc<Reel>>)>,
+    /// When the choice of files was last looked at; see [`fit::news`].
+    news: Option<u32>,
+    fps: u32,
     /// Only the media engine will do for this file.
     heavy: bool,
     /// Whether the file has sound, once that mattered.
@@ -250,6 +257,10 @@ impl Video {
     pub fn new(gpu: &Gpu, hwnd: HWND, size: (u32, u32), path: &Path, fit: Fit) -> Result<Self> {
         Ok(Self {
             film: Film::Resting,
+            file: path.into(),
+            coming: None,
+            news: None,
+            fps: 30,
             heavy: std::env::var_os("RUSTPAPER_ENGINE").is_some(),
             sound: None,
             manager: gpu.video.clone(),
@@ -269,7 +280,13 @@ impl Video {
     fn wake(&mut self) -> Result<()> {
         self.shown = 0;
         if !self.heavy && (self.volume == 0 || !self.has_sound()) {
-            match Reel::get(&self.manager, &self.path, self.position) {
+            self.file = self.best();
+            let mut open = Reel::get(&self.manager, &self.file, self.position);
+            if open.is_err() && self.file != self.path {
+                self.drop_copy();
+                open = Reel::get(&self.manager, &self.path, self.position);
+            }
+            match open {
                 Ok(r) => self.film = Film::Reel(r, None),
                 Err(e) => {
                     log::info!("{}: {e:#}; using the media engine", self.path.display());
@@ -282,6 +299,67 @@ impl Video {
         }
         self.wish();
         Ok(())
+    }
+
+    /// How large a film of this shape is on the screen, all of it.
+    fn full(&self, size: (u32, u32)) -> (u32, u32) {
+        let (scale, _) = place_adjusted(size, self.surface.size, self.fit, &self.adjust);
+        let to = |d: u32, s: f32| (d as f32 / s).round() as u32;
+        (to(self.surface.size.0, scale[0]), to(self.surface.size.1, scale[1]))
+    }
+
+    fn best(&self) -> PathBuf {
+        fit::copy(&self.path, self.fps, |size| self.full(size)).unwrap_or_else(|| self.path.clone())
+    }
+
+    /// A copy that does not play is worth nothing.
+    fn drop_copy(&mut self) {
+        log::warn!("{} does not play", self.file.display());
+        let _ = std::fs::remove_file(&self.file);
+        self.file = self.path.clone();
+    }
+
+    /// Say what would fit this screen, and go over to it once it is there: in
+    /// the middle of the film, at the very picture that is due.
+    fn follow(&mut self, r: &Rc<Reel>) -> Result<bool> {
+        let news = fit::news();
+        if self.news.replace(news) != Some(news) {
+            let best = self.best();
+            self.coming = (best != self.file).then_some((best, None));
+            let from = r.shape().size;
+            let want = fit::Want { film: self.path.clone(), from, size: self.full(from), fps: self.fps };
+            fit::want(self.id, (self.file == self.path).then_some(want));
+        }
+        let at = r.position();
+        let Some((file, reel)) = &mut self.coming else { return Ok(false) };
+        let Some(new) = reel else {
+            // Early in the film, so the end does not come in between.
+            if at < 1.0 {
+                match Reel::get(&self.manager, file, at + 0.4) {
+                    Ok(n) => {
+                        n.play(self.id, Some(false));
+                        *reel = Some(n);
+                    }
+                    Err(e) => {
+                        log::warn!("{}: {e:#}", file.display());
+                        self.coming = None;
+                    }
+                }
+            }
+            return Ok(false);
+        };
+        if new.first().is_none_or(|first| at + 0.001 < first) {
+            return Ok(false);
+        }
+        r.play(self.id, None);
+        self.file = std::mem::take(file);
+        self.film = Film::Reel(new.clone(), None);
+        self.coming = None;
+        self.shown = 0;
+        fit::want(self.id, None);
+        log::debug!("{} goes on with {}", self.path.display(), self.file.display());
+        self.wish();
+        Ok(true)
     }
 
     fn has_sound(&mut self) -> bool {
@@ -326,13 +404,21 @@ impl Video {
     }
 
     fn reel_frame(&mut self, gpu: &Gpu, frame: &Frame) -> Result<()> {
-        let Film::Reel(r, projector) = &mut self.film else { return Ok(()) };
-        let n = r.tick(1.0 / frame.fps as f64)?;
+        let step = 1.0 / frame.fps as f64;
+        let Film::Reel(r, _) = &self.film else { return Ok(()) };
+        let mut r = r.clone();
+        let mut n = r.tick(step)?;
+        if n != self.shown && self.follow(&r)? {
+            let Film::Reel(new, _) = &self.film else { return Ok(()) };
+            r = new.clone();
+            n = r.tick(step)?;
+        }
         self.pace.next = r.next();
         if n == self.shown {
             return Ok(());
         }
-        let (r, mut projector) = (r.clone(), projector.take());
+        let Film::Reel(_, projector) = &mut self.film else { return Ok(()) };
+        let mut projector = projector.take();
         let shape = r.shape();
         let (part, dst) = self.cut(shape.size);
         let at = |v: f32, size: u32, first: u32| (v * size as f32).round() as i32 + first as i32;
@@ -347,7 +433,7 @@ impl Video {
         }
         let p = projector.as_mut().unwrap();
         let target = self.surface.texture()?;
-        r.picture(|texture, layer| p.show(texture, layer, src, dst, &target))?;
+        r.picture(|texture, layer| p.show(texture, layer, src, dst, &target, 0))?;
         self.shown = n;
         let at = r.at();
         self.film = Film::Reel(r, projector);
@@ -359,6 +445,9 @@ impl Video {
 
 impl Wallpaper for Video {
     fn frame(&mut self, gpu: &Gpu, frame: &Frame) -> Result<()> {
+        if std::mem::replace(&mut self.fps, frame.fps) != frame.fps {
+            self.news = None;
+        }
         if matches!(self.film, Film::Resting) {
             self.wake()?;
         }
@@ -367,9 +456,13 @@ impl Wallpaper for Video {
             if let Err(e) = &done
                 && !gpu.lost()
             {
-                log::info!("{}: {e:#}; using the media engine", self.path.display());
                 self.rest();
-                self.heavy = true;
+                if self.file != self.path {
+                    self.drop_copy();
+                } else {
+                    log::info!("{}: {e:#}; using the media engine", self.path.display());
+                    self.heavy = true;
+                }
                 return self.wake();
             }
             return done;
@@ -417,6 +510,8 @@ impl Wallpaper for Video {
     fn adjust(&mut self, gpu: &Gpu, a: &Adjust) -> Result<()> {
         self.surface.tune(gpu, a)?;
         self.adjust = a.clone();
+        // Zoomed in, a larger copy may be right.
+        self.news = None;
         self.shown = 0;
         self.wish();
         Ok(())
@@ -448,6 +543,10 @@ impl Wallpaper for Video {
 
     /// Give the decoder's video memory back. The last frame stays on screen.
     fn rest(&mut self) {
+        if let Some((_, Some(r))) = self.coming.take() {
+            r.play(self.id, None);
+        }
+        self.news = None;
         match std::mem::replace(&mut self.film, Film::Resting) {
             Film::Resting => {}
             Film::Reel(r, _) => {
@@ -469,6 +568,7 @@ impl Drop for Video {
             self.path.display(), self.pace.uneven, self.pace.count, self.pace.worst * 1000.0
         );
         self.rest();
+        fit::want(self.id, None);
     }
 }
 
@@ -500,11 +600,12 @@ mod tests {
             SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS).unwrap();
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST).unwrap();
             let gpu = Gpu::new().unwrap();
+            fit::configure(std::env::var_os("RP_FIT").is_some());
             let mut v = Video::new(&gpu, hwnd, size, &film, Fit::Cover).unwrap();
             let timer = CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).unwrap();
             let bands = crate::audio::SILENCE;
             let mut calls = 0;
-            let mut run = |secs: f64| {
+            let mut run = |v: &mut Video, secs: f64| {
                 let began = Instant::now();
                 while began.elapsed().as_secs_f64() < secs {
                     v.frame(&gpu, &Frame { time: 0.0, fps: env("RP_FPS", 30.0) as u32, cursor: None, audio: &bands }).unwrap();
@@ -515,12 +616,16 @@ mod tests {
                         WaitForSingleObject(timer, INFINITE);
                     }
                 }
+                println!("plays {} at {:?}", v.file.display(), if let Film::Reel(r, _) = &v.film { r.position() } else { -1.0 });
                 (calls, v.pace.count, v.pace.uneven, v.pace.worst)
             };
-            run(2.0);
+            run(&mut v, 2.0);
+            if std::env::var_os("RP_FIT").is_some_and(|v| v == "now") {
+                std::thread::spawn(fit::make_all).join().unwrap();
+            }
             println!("pid {}", std::process::id());
             let (secs, before) = (env("RP_SECS", 10.0), cpu());
-            let (a, b) = (run(0.0), run(secs));
+            let (a, b) = (run(&mut v, 0.0), run(&mut v, secs));
             println!(
                 "{:.2}% of a core, {:.0} calls/s, {:.1} pictures/s, {} uneven, worst {:.1} ms off",
                 (cpu() - before) / secs * 100.0, (b.0 - a.0) as f64 / secs, (b.1 - a.1) as f64 / secs, b.2 - a.2, b.3 * 1000.0

@@ -102,7 +102,7 @@ pub fn still(video: &Path) -> Result<DynamicImage> {
 }
 
 /// Programs in this job end when RustPaper does, however it ends.
-fn tie(child: &Child) -> Result<()> {
+pub fn tie(child: &Child) -> Result<()> {
     static JOB: OnceLock<usize> = OnceLock::new();
     unsafe {
         let job = match JOB.get() {

@@ -34,6 +34,8 @@ const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 const AHEAD: usize = 4;
 /// How soon to look again when the decoder is late.
 const LATE: Duration = Duration::from_millis(3);
+/// A decoder silent for this long will not come back.
+const DEAD: Duration = Duration::from_secs(4);
 
 /// One decoded picture; `at` counts on when the film starts over.
 #[derive(Clone)]
@@ -108,11 +110,21 @@ pub struct Shape {
     pub size: (u32, u32),
     /// Of the whole texture, with the rows decoders add.
     coded: (u32, u32),
-    colors: DXGI_COLOR_SPACE_TYPE,
+    pub colors: DXGI_COLOR_SPACE_TYPE,
+}
+
+impl Shape {
+    /// Matrix and range, the way media types name them.
+    pub fn meaning(&self) -> (u32, u32) {
+        let old = matches!(self.colors, DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P601 | DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601);
+        let full = matches!(self.colors, DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P709 | DXGI_COLOR_SPACE_YCBCR_FULL_G22_LEFT_P601);
+        let range = if full { MFNominalRange_0_255 } else { MFNominalRange_16_235 };
+        (if old { 2 } else { 1 }, range.0 as u32)
+    }
 }
 
 /// Refuses what needs more than a plain copy to the screen.
-fn shape(t: &IMFMediaType) -> Result<Shape> {
+pub fn shape(t: &IMFMediaType) -> Result<Shape> {
     unsafe {
         let pair = |k: &GUID| t.GetUINT64(k).ok().map(|v| ((v >> 32) as u32, v as u32));
         let coded = pair(&MF_MT_FRAME_SIZE).context("a film without a size")?;
@@ -148,7 +160,7 @@ fn shape(t: &IMFMediaType) -> Result<Shape> {
     }
 }
 
-/// A reader that decodes on the GPU. Also says whether the film has sound.
+/// A reader that decodes on the GPU.
 pub fn reader(manager: &IMFDXGIDeviceManager, path: &Path, callback: Option<&IMFSourceReaderCallback>) -> Result<IMFSourceReader> {
     unsafe {
         let mut attrs = None;
@@ -199,6 +211,8 @@ pub struct Reel {
     clock: Cell<Option<(Instant, f64)>>,
     rate: Cell<f64>,
     next: Cell<Option<Instant>>,
+    /// Since when a picture is overdue.
+    dry: Cell<Option<Instant>>,
     /// What each screen wants, by window.
     playing: RefCell<HashMap<isize, bool>>,
 }
@@ -233,6 +247,7 @@ impl Reel {
             clock: Cell::new(None),
             rate: Cell::new(1.0),
             next: Cell::new(None),
+            dry: Cell::new(None),
             playing: RefCell::default(),
         };
         if from > 0.0 {
@@ -299,6 +314,13 @@ impl Reel {
         at - if at >= i.round { i.round } else { i.before }
     }
 
+    /// Film time of the next picture, once there is one.
+    pub fn first(&self) -> Option<f64> {
+        // Going to a place in the middle takes more than the first few.
+        let _ = self.ask();
+        self.inbox.lock().unwrap().shots.front().map(|s| s.at)
+    }
+
     pub fn next(&self) -> Option<Instant> {
         self.next.get()
     }
@@ -323,6 +345,10 @@ impl Reel {
             return Ok(self.count.get());
         }
         let Some(front) = i.shots.front() else {
+            // Some drivers go quiet instead of failing.
+            let since = self.dry.get().unwrap_or(now);
+            self.dry.set(Some(since));
+            ensure!(now.duration_since(since) < DEAD, "the decoder stopped");
             // Late: carry on from here instead of hurrying after the clock.
             if self.clock.get().is_some_and(|(t, at)| self.now.borrow().as_ref().is_some_and(|s| {
                 now.duration_since(t).as_secs_f64() * self.rate.get() + at > s.at + 0.25
@@ -332,6 +358,7 @@ impl Reel {
             self.next.set(Some(now + LATE));
             return Ok(self.count.get());
         };
+        self.dry.set(None);
         let rate = self.rate.get();
         let (began, base) = match self.clock.get() {
             Some(c) => c,
@@ -407,7 +434,7 @@ pub struct Projector {
     to: ((u32, u32), DXGI_COLOR_SPACE_TYPE),
     /// Views are made once for every picture the decoder goes round in.
     views: Vec<(ID3D11Texture2D, u32, ID3D11VideoProcessorInputView)>,
-    out: Option<(ID3D11Texture2D, ID3D11VideoProcessorOutputView)>,
+    outs: Vec<(ID3D11Texture2D, u32, ID3D11VideoProcessorOutputView)>,
 }
 
 impl Projector {
@@ -431,7 +458,7 @@ impl Projector {
             ctx.VideoProcessorSetStreamAutoProcessingMode(&processor, 0, false);
             ctx.VideoProcessorSetStreamColorSpace1(&processor, 0, shape.colors);
             ctx.VideoProcessorSetOutputColorSpace1(&processor, colors);
-            Ok(Self { device, ctx, list, processor, shape, to: (size, colors), views: Vec::new(), out: None })
+            Ok(Self { device, ctx, list, processor, shape, to: (size, colors), views: Vec::new(), outs: Vec::new() })
         }
     }
 
@@ -440,8 +467,9 @@ impl Projector {
         (self.shape, self.to.0) == (shape, size)
     }
 
-    /// Put the part `src` of the picture at `dst`, black around it.
-    pub fn show(&mut self, texture: &ID3D11Texture2D, layer: u32, src: RECT, dst: RECT, target: &ID3D11Texture2D) -> Result<()> {
+    /// Put the part `src` of the picture at `dst` in the layer `to` of the
+    /// target, black around it.
+    pub fn show(&mut self, texture: &ID3D11Texture2D, layer: u32, src: RECT, dst: RECT, target: &ID3D11Texture2D, to: u32) -> Result<()> {
         unsafe {
             if !self.views.iter().any(|v| v.0 == *texture && v.1 == layer) {
                 // A decoder that starts over brings new textures.
@@ -459,15 +487,25 @@ impl Projector {
                 self.device.CreateVideoProcessorInputView(texture, &self.list, &desc, Some(&mut view))?;
                 self.views.push((texture.clone(), layer, view.unwrap()));
             }
-            if self.out.as_ref().is_none_or(|o| o.0 != *target) {
-                let desc = D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
-                    ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D,
-                    ..Default::default()
+            if !self.outs.iter().any(|o| o.0 == *target && o.1 == to) {
+                if self.outs.len() >= 16 {
+                    self.outs.clear();
+                }
+                let desc = if to == 0 {
+                    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC { ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2D, ..Default::default() }
+                } else {
+                    D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC {
+                        ViewDimension: D3D11_VPOV_DIMENSION_TEXTURE2DARRAY,
+                        Anonymous: D3D11_VIDEO_PROCESSOR_OUTPUT_VIEW_DESC_0 {
+                            Texture2DArray: D3D11_TEX2D_ARRAY_VPOV { MipSlice: 0, FirstArraySlice: to, ArraySize: 1 },
+                        },
+                    }
                 };
                 let mut view = None;
                 self.device.CreateVideoProcessorOutputView(target, &self.list, &desc, Some(&mut view))?;
-                self.out = Some((target.clone(), view.unwrap()));
+                self.outs.push((target.clone(), to, view.unwrap()));
             }
+            let out = &self.outs.iter().find(|o| o.0 == *target && o.1 == to).unwrap().2;
             let view = &self.views.iter().find(|v| v.0 == *texture && v.1 == layer).unwrap().2;
             let c = &self.ctx;
             c.VideoProcessorSetStreamSourceRect(&self.processor, 0, true, Some(&src));
@@ -477,6 +515,6 @@ impl Projector {
                 pInputSurface: std::mem::transmute_copy(view),
                 ..Default::default()
             };
-            Ok(c.VideoProcessorBlt(&self.processor, &self.out.as_ref().unwrap().1, 0, &[stream])?)
+            Ok(c.VideoProcessorBlt(&self.processor, out, 0, &[stream])?)
         }
     }}

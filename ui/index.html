@@ -357,6 +357,8 @@ input[type=color]::-webkit-color-swatch { border: 1px solid var(--line); border-
     <section class="card">
       <h2>Playback</h2>
       <label class="slide"><span>Frame rate limit <output class="num"></output></span><input type="range" min="10" max="144" data-key="performance.max_fps" data-unit=" fps"></label>
+      <label class="row">Lighter copies of films that fit this screen <input type="checkbox" data-key="performance.fit"></label>
+      <p class="hint">Made once while you are away. The original files stay</p>
       <label class="slide"><span>Sound <output class="num"></output></span><input type="range" min="0" max="100" step="5" data-key="wallpaper.volume" data-unit="%" data-zero="Muted"></label>
       <label class="row">Fit <select data-key="wallpaper.fit"><option value="cover">Fill the screen</option><option value="contain">Show all of it</option><option value="stretch">Stretch</option></select></label>
       <label class="row">One wallpaper across all monitors <input type="checkbox" data-key="wallpaper.span"></label>

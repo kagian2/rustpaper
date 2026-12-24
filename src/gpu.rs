@@ -66,7 +66,10 @@ impl Gpu {
                 None,
                 D3D_DRIVER_TYPE_HARDWARE,
                 HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT,
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT
+                    // Threads of the driver's own only cost here: a third of the
+                    // processor time without them, and steadier pictures.
+                    | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
                 Some(&[D3D_FEATURE_LEVEL_11_0]),
                 D3D11_SDK_VERSION,
                 Some(&mut device),
@@ -217,6 +220,36 @@ impl Gpu {
             self.ctx.Unmap(&staging, 0);
             out.chunks_exact_mut(4).for_each(|p| p[3] = 255);
             RgbaImage::from_raw(w, h, out).ok_or_else(|| anyhow!("bad readback size"))
+        }
+    }
+
+    /// Have a picture painted in the decoder's own format and read it back:
+    /// all of the brightness, then the colors.
+    pub fn nv12(&self, (w, h): (u32, u32), draw: impl FnOnce(&ID3D11Texture2D) -> Result<()>) -> Result<Vec<u8>> {
+        unsafe {
+            let desc = tex_desc(w, h, DXGI_FORMAT_NV12, D3D11_BIND_RENDER_TARGET);
+            let (mut tex, mut staging) = (None, None);
+            self.device.CreateTexture2D(&desc, None, Some(&mut tex))?;
+            let tex = tex.unwrap();
+            draw(&tex)?;
+            let desc = D3D11_TEXTURE2D_DESC {
+                Usage: D3D11_USAGE_STAGING,
+                BindFlags: 0,
+                CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
+                ..desc
+            };
+            self.device.CreateTexture2D(&desc, None, Some(&mut staging))?;
+            let staging = staging.unwrap();
+            self.ctx.CopyResource(&staging, &tex);
+            let mut map = D3D11_MAPPED_SUBRESOURCE::default();
+            self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
+            let mut out = Vec::with_capacity((w * h * 3 / 2) as usize);
+            for y in 0..(h * 3 / 2) as usize {
+                let row = (map.pData as *const u8).add(y * map.RowPitch as usize);
+                out.extend_from_slice(std::slice::from_raw_parts(row, w as usize));
+            }
+            self.ctx.Unmap(&staging, 0);
+            Ok(out)
         }
     }
 }

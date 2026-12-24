@@ -29,7 +29,7 @@ use crate::{
     cmd::{self, Cmd},
     config::Keys,
     keys, picker,
-    platform::wide,
+    platform::{self, wide},
     render::web,
     shop,
     thumbs,
@@ -55,6 +55,8 @@ struct Settings {
     hwnd: HWND,
     controller: ICoreWebView2Controller,
     view: ICoreWebView2,
+    /// The state the page has.
+    shown: String,
 }
 
 thread_local! {
@@ -189,8 +191,10 @@ fn run(open_settings: bool) -> Result<()> {
         );
         for (from, to) in [
             (EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
-            (EVENT_SYSTEM_MOVESIZEEND, EVENT_SYSTEM_MOVESIZEEND),
+            (EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
             (EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            // Other desktops, and apps from the Store.
+            (EVENT_OBJECT_CLOAKED, EVENT_OBJECT_UNCLOAKED),
         ] {
             SetWinEventHook(from, to, None, Some(window_moved), 0, 0, WINEVENT_OUTOFCONTEXT);
         }
@@ -232,8 +236,9 @@ fn tray(action: NOTIFY_ICON_MESSAGE) {
 }
 
 unsafe extern "system" fn window_moved(
-    _: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32,
+    _: HWINEVENTHOOK, event: u32, _: HWND, _: i32, _: i32, _: u32, _: u32,
 ) {
+    platform::stirred(event == EVENT_SYSTEM_MOVESIZESTART);
     cmd::send(Cmd::Look);
 }
 
@@ -245,9 +250,12 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 WM_RBUTTONUP => menu(hwnd),
                 _ => {}
             },
-            WM_STATE => SETTINGS.with_borrow(|s| {
-                if let Some(s) = s {
-                    let _ = s.view.PostWebMessageAsJson(&HSTRING::from(STATE.lock().unwrap().as_str()));
+            WM_STATE => SETTINGS.with_borrow_mut(|s| {
+                // The page works through all of it each time.
+                let state = STATE.lock().unwrap();
+                if let Some(s) = s.as_mut().filter(|s| s.shown != *state) {
+                    let _ = s.view.PostWebMessageAsJson(&HSTRING::from(state.as_str()));
+                    s.shown.clone_from(&state);
                 }
             }),
             WM_SHOP => {
@@ -256,7 +264,12 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     log::error!("shop: {e:#}");
                 }
             }
-            WM_TIMER => cmd::send(Cmd::Report),
+            WM_TIMER => {
+                let seen = SETTINGS.with_borrow(|s| s.as_ref().is_some_and(|s| !IsIconic(s.hwnd).as_bool()));
+                if seen {
+                    cmd::send(Cmd::Report);
+                }
+            }
             WM_KEYS => use_keys(hwnd),
             WM_HOTKEY => match wp.0 {
                 0 => cmd::send(Cmd::Step { back: false, at: None }),
@@ -394,7 +407,7 @@ fn open_settings() -> Result<()> {
                 }
             })?;
             view.NavigateToString(&HSTRING::from(include_str!("../ui/index.html")))?;
-            Ok(Settings { hwnd, controller, view })
+            Ok(Settings { hwnd, controller, view, shown: String::new() })
         })();
         match opened {
             Ok(s) => {
@@ -415,7 +428,11 @@ fn from_page(message: &str) -> Result<()> {
     let m: Value = serde_json::from_str(message)?;
     let text = |k: &str| m[k].as_str().map(str::to_string).with_context(|| format!("missing {k}"));
     cmd::send(match m["do"].as_str().unwrap_or_default() {
-        "ready" => Cmd::Report,
+        "ready" => {
+            // From inside the page's own message; nobody else holds it now.
+            SETTINGS.with_borrow_mut(|s| s.iter_mut().for_each(|s| s.shown.clear()));
+            Cmd::Report
+        }
         "set" => Cmd::Set { source: text("source")?, monitor: text("monitor").ok() },
         "add" => Cmd::Add(text("source")?),
         "remove" => Cmd::Remove(text("source")?),

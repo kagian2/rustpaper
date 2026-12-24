@@ -78,6 +78,8 @@ fn start(args: &[String]) -> Result<()> {
             return Ok(());
         }
         ["snapshot", source, out] => return snapshot(source, out),
+        // Not for people: how copies that fit the screen are made.
+        ["fit", ref rest @ ..] => return render::fit::work(rest),
         _ => {}
     }
     // Resolve paths here: the running copy has a different current folder.

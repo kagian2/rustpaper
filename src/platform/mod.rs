@@ -2,6 +2,11 @@
 
 pub mod desktop;
 
+use std::{
+    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    time::Duration,
+};
+
 use windows::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
@@ -33,6 +38,22 @@ pub fn rest(ms: u32) {
             let _ = KillTimer(None, timer);
         }
     }
+}
+
+/// Counted in milliseconds since Windows started; the largest is "now, and on".
+static STIRRED: AtomicU64 = AtomicU64::new(0);
+
+/// Windows moved, came or went. With `on`, one is moving until told otherwise.
+pub fn stirred(on: bool) {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    STIRRED.store(if on { u64::MAX } else { now }, Relaxed);
+}
+
+/// How often to look at what is where: often while things happen, seldom once
+/// they are quiet. Windows tells about nearly everything, but not all of it.
+pub fn look_every() -> Duration {
+    let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+    Duration::from_millis(if now.saturating_sub(STIRRED.load(Relaxed)) < 3000 { 250 } else { 1000 })
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -285,5 +306,29 @@ pub fn steam_path() -> Option<std::path::PathBuf> {
         .ok()?;
         let n = buf.iter().position(|&c| c == 0)?;
         Some(String::from_utf16_lossy(&buf[..n]).into())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// What the regular looks around cost.
+    #[test]
+    #[ignore]
+    fn cost_of_looking() {
+        let time = |name: &str, f: &dyn Fn()| {
+            let began = std::time::Instant::now();
+            for _ in 0..50 {
+                f();
+            }
+            println!("{name}: {:.0} us", began.elapsed().as_secs_f64() / 50.0 * 1e6);
+        };
+        let areas: Vec<Rect> = monitors().iter().map(|m| m.rect).collect();
+        time("monitors", &|| drop(monitors()));
+        time("opaque windows", &|| drop(opaque_windows()));
+        time("full screen", &|| { let _ = fullscreen_app(&areas); });
+        time("power", &|| { let _ = power_source(); });
+        time("cursor", &|| { let _ = cursor_on_desktop(); });
     }
 }

@@ -30,8 +30,8 @@ use crate::{
     ui, update,
 };
 
-/// How often visibility is checked when nothing prompts it sooner.
-const LOOK: Duration = Duration::from_millis(250);
+/// How often to look around while the PC is locked or the display off.
+const AWAY: Duration = Duration::from_secs(2);
 /// A wallpaper hidden this long gives its video memory back.
 const REST: Duration = Duration::from_secs(20);
 /// A new wallpaper gets this long to show its first picture.
@@ -217,7 +217,12 @@ struct Engine {
     color: Option<(String, Option<colors::Rgb>)>,
     still: Option<std::path::PathBuf>,
     slot: Option<Slot>,
+    /// The library as the settings window shows it: for which sources, and when.
+    shelf: Option<(Vec<String>, serde_json::Value, Instant)>,
 }
+
+/// Looking at every file of the library takes a tenth of a second.
+const SHELF: Duration = Duration::from_secs(20);
 
 pub fn run(config: Config) -> Result<()> {
     unsafe {
@@ -262,6 +267,7 @@ pub fn run(config: Config) -> Result<()> {
         color: None,
         still: None,
         slot: None,
+        shelf: None,
     };
     e.share();
     let result = e.main_loop();
@@ -295,7 +301,7 @@ impl Engine {
             if now >= look_at {
                 self.schedule();
                 self.look();
-                look_at = Instant::now() + if self.locked || self.display_off { LOOK * 8 } else { LOOK };
+                look_at = Instant::now() + if self.locked || self.display_off { AWAY } else { platform::look_every() };
             }
             self.render();
             let mut next = self.screens.iter().filter_map(Screen::next).min().unwrap_or(look_at).min(look_at);
@@ -412,6 +418,7 @@ impl Engine {
         let fullscreen = platform::fullscreen_app(&areas);
         let power = platform::power_source();
         let policy = self.config.policy();
+        let mut rested = false;
         for s in &mut self.screens {
             let state = SystemState {
                 fullscreen_app_active: fullscreen,
@@ -438,7 +445,14 @@ impl Engine {
                 if let Some(w) = &mut s.wallpaper {
                     log::debug!("{}: resting", s.id);
                     w.rest();
+                    rested = true;
                 }
+            }
+        }
+        if rested && self.screens.iter().all(|s| hidden(s.decision)) {
+            // Most of the memory was for playing; a game may have it.
+            unsafe {
+                let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
             }
         }
         let audible = self.screens.iter().any(|s| {
@@ -647,10 +661,6 @@ impl Engine {
         }
     }
 
-    fn library(&self) -> Vec<String> {
-        self.config.wallpaper.library.clone()
-    }
-
     /// Tell the other parts of the program about their settings.
     fn share(&self) {
         ui::set_keys(&self.config.keys);
@@ -661,6 +671,7 @@ impl Engine {
         start::configure(&self.config.start);
         tap::configure(self.config.switcher.on, self.config.start.on);
         update::keep(self.config.general.update);
+        render::fit::configure(self.config.performance.fit);
     }
 
     /// Start the playlist whose time has come, once, so choosing another one
@@ -1009,14 +1020,18 @@ impl Engine {
         Ok(())
     }
 
-    fn report(&self) {
-        let library = self.library();
-        let mut thumbs = Vec::new();
-        let library: Vec<_> = library
+    /// The library for the settings window, looked at again when it changed.
+    fn shelf(&mut self, thumbs: &mut Vec<thumbs::Missing>) -> serde_json::Value {
+        let sources = &self.config.wallpaper.library;
+        if let Some((_, all, _)) = self.shelf.as_ref().filter(|s| s.0 == *sources && s.2.elapsed() < SHELF) {
+            return all.clone();
+        }
+        let before = thumbs.len();
+        let all: serde_json::Value = sources
             .iter()
             .map(|source| {
                 let item = source::resolve(source);
-                let thumb = item.as_ref().ok().and_then(|i| thumbs::lookup(source, i, Size::Small, &mut thumbs));
+                let thumb = item.as_ref().ok().and_then(|i| thumbs::lookup(source, i, Size::Small, thumbs));
                 let ours = library::entry(source.as_ref());
                 let author = extras::author(source.as_ref());
                 let own = if author.is_some() { "Interactive" } else if shop::title(source.as_ref()).is_some() { "MotionBGs" } else { "Yours" };
@@ -1030,6 +1045,14 @@ impl Engine {
                 })
             })
             .collect();
+        // Previews being made should show up as they come.
+        self.shelf = (thumbs.len() == before).then(|| (sources.clone(), all.clone(), Instant::now()));
+        all
+    }
+
+    fn report(&mut self) {
+        let mut thumbs = Vec::new();
+        let library = self.shelf(&mut thumbs);
         let mut picture = |s: &Screen, size| {
             let item = source::resolve(&s.source).ok()?;
             thumbs::lookup(&s.source, &item, size, &mut thumbs)
