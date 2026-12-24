@@ -513,8 +513,9 @@ impl Engine {
         let (t, w) = (&self.config.taskbar, &self.config.windows);
         let main = self.monitors.iter().find(|m| m.primary).map(|m| m.id.as_str()).unwrap_or_default();
         let source = self.screens.iter().find(|s| s.id == main).or(self.screens.first()).map(|s| s.source.clone());
-        let Some(source) = source.filter(|s| !s.is_empty()) else { return };
-        if self.color.as_ref().is_none_or(|c| c.0 != source || c.1.is_none()) || (w.lock && self.still.is_none()) {
+        let stale = |s: &String| self.color.as_ref().is_none_or(|c| c.0 != *s || c.1.is_none()) || (w.lock && self.still.is_none());
+        // The rest of the desktop does not need a wallpaper.
+        if let Some(source) = source.filter(|s| !s.is_empty() && stale(s)) {
             let mut missing = Vec::new();
             let item = source::resolve(&source).ok();
             let mut file = |size| {
