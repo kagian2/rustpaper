@@ -267,6 +267,17 @@ impl Hidden {
     }
 }
 
+/// Let a minimized window hide at once when it comes back, see `Hidden`.
+pub fn ready(window: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        if ex as u32 & WS_EX_LAYERED.0 == 0 && !moving(window.0 as isize) && SetPropW(window, READY, Some(HANDLE(1 as _))).is_ok() {
+            SetWindowLongPtrW(window, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+            let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
+        }
+    }
+}
+
 impl Drop for Hidden {
     fn drop(&mut self) {
         unsafe { self.before.restore(self.window, self.ready) };

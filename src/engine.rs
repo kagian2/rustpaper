@@ -1072,6 +1072,7 @@ impl Engine {
                 "config": self.config,
                 "paused": self.paused,
                 "autostart": platform::autostart(),
+                "icons_left": platform::icons_left(),
                 "notice": self.notice,
                 "taken": ui::taken_keys(),
                 "apps": apps::installed(),

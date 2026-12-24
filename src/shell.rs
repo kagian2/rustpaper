@@ -442,6 +442,8 @@ impl Shell {
             }
             if !t.still {
                 genie::forget(hwnd);
+            } else if !t.native && unsafe { IsIconic(hwnd) }.as_bool() {
+                genie::ready(hwnd);
             }
         }
         if !t.framed {
