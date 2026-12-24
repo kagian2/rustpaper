@@ -9,20 +9,20 @@ use std::{
     collections::HashMap,
     sync::{
         LazyLock, Mutex, Once,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
         mpsc::{Receiver, Sender, channel},
     },
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use windows::Win32::{
     Foundation::*,
     Graphics::{Direct2D::{Common::*, *}, Direct3D11::ID3D11Device, DirectComposition::*, Dwm::*, Gdi::*},
     System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::*},
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
-use windows_core::{BOOL, Interface, w};
+use windows_core::{BOOL, Interface, PCWSTR, w};
 use windows_numerics::Matrix3x2;
 
 use crate::{
@@ -48,42 +48,54 @@ pub enum Word {
 }
 
 /// Only shown when the keys are held longer than this.
-const TAP: Duration = Duration::from_millis(110);
+const TAP: Duration = Duration::from_millis(80);
+/// Sizes of icons: beside a name, and in place of a picture.
+const SMALL: i32 = 32;
+const LARGE: i32 = 96;
 
 static OPEN: AtomicBool = AtomicBool::new(false);
 static WORDS: Mutex<Vec<Word>> = Mutex::new(Vec::new());
 static CONFIG: Mutex<Option<config::Switcher>> = Mutex::new(None);
-/// The program behind a window, by its handle, and the icons of programs.
-type Icons = (HashMap<isize, String>, HashMap<String, Icon>);
+/// The program behind a window, by its handle, and the icons of programs by size.
+type Icons = (HashMap<isize, String>, HashMap<(String, i32), Icon>);
 static ICONS: LazyLock<Mutex<Icons>> = LazyLock::new(Default::default);
+/// A window, and the size of the icon it needs.
+type Ask = Vec<(isize, i32)>;
 
 /// Finds icons, which can take a while, and wakes the panel for each.
-fn reader(asked: Receiver<Vec<isize>>) {
+fn reader(asked: Receiver<Ask>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
     while let Ok(windows) = asked.recv() {
         // Handles are used again for other windows.
-        ICONS.lock().unwrap().0.retain(|h, _| windows.contains(h));
-        for h in windows {
-            if ICONS.lock().unwrap().0.contains_key(&h) {
-                continue;
+        ICONS.lock().unwrap().0.retain(|h, _| unsafe { IsWindow(Some(HWND(*h as _))) }.as_bool());
+        for (h, size) in windows {
+            let known = ICONS.lock().unwrap().0.get(&h).cloned();
+            let Some(source) = known.or_else(|| icons::source(HWND(h as _))) else { continue };
+            let key = (source.clone(), size);
+            let there = ICONS.lock().unwrap().1.contains_key(&key);
+            if !there {
+                let Ok(icon) = icons::load(&source, size) else { continue };
+                ICONS.lock().unwrap().1.insert(key, icon);
             }
-            let Some(source) = icons::source(HWND(h as _)) else { continue };
-            if !ICONS.lock().unwrap().1.contains_key(&source) {
-                let Ok(icon) = icons::load(&source, 32) else { continue };
-                ICONS.lock().unwrap().1.insert(source.clone(), icon);
-            }
-            ICONS.lock().unwrap().0.insert(h, source);
-            unsafe {
-                let _ = SetEvent(HANDLE(*WAKE as _));
+            let new = ICONS.lock().unwrap().0.insert(h, source).is_none();
+            if new || !there {
+                wake();
             }
         }
     }
 }
 
-static WAKE: LazyLock<usize> =
-    LazyLock::new(|| unsafe { CreateEventW(None, false, false, None).expect("event").0 as usize });
+static THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// A message and not an event: only those also let the thread notice hooks
+/// while it sleeps, see `platform::rest`.
+fn wake() {
+    unsafe {
+        let _ = PostThreadMessageW(THREAD.load(SeqCst), WM_NULL, WPARAM(0), LPARAM(0));
+    }
+}
 
 pub fn configure(c: &config::Switcher) {
     static START: Once = Once::new();
@@ -106,46 +118,131 @@ pub fn open() -> bool {
 }
 
 pub fn begin(backwards: bool) {
-    WORDS.lock().unwrap().clear();
+    *WORDS.lock().unwrap() = vec![if backwards { Word::Previous } else { Word::Next }];
     OPEN.store(true, SeqCst);
-    tell(if backwards { Word::Previous } else { Word::Next });
+    wake();
 }
 
 pub fn tell(word: Word) {
     WORDS.lock().unwrap().push(word);
-    unsafe {
-        let _ = SetEvent(HANDLE(*WAKE as _));
+    wake();
+}
+
+thread_local! {
+    /// Windows by when they were last in use, the newest first.
+    static RECENT: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Note that a window is in use, and what it belongs to: a dialog has no card
+/// of its own.
+fn used(window: HWND) {
+    let mut chain = vec![];
+    let mut next = Some(window);
+    while let Some(h) = next.filter(|h| !h.is_invalid() && chain.len() < 8) {
+        chain.push(h.0 as isize);
+        next = unsafe { GetWindow(h, GW_OWNER) }.ok();
     }
+    RECENT.with_borrow_mut(|r| {
+        r.retain(|h| !chain.contains(h));
+        r.splice(0..0, chain);
+        r.truncate(300);
+    });
+}
+
+unsafe extern "system" fn event(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
+    used(hwnd);
+}
+
+/// The last used first. `there` comes from front to back, `true` for what is
+/// minimized or always on top: its place there says nothing, so it goes last
+/// unless it is known when it was used.
+fn order(there: &[(isize, bool)], recent: &[isize]) -> Vec<isize> {
+    let mut all = there.to_vec();
+    all.sort_by_key(|(h, odd)| (recent.iter().position(|r| r == h).unwrap_or(usize::MAX), *odd));
+    all.into_iter().map(|a| a.0).collect()
 }
 
 /// Windows one can switch to, the last used first.
 fn windows() -> Vec<HWND> {
     unsafe extern "system" fn each(hwnd: HWND, out: LPARAM) -> BOOL {
         unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) == 0 {
+                return true.into();
+            }
             let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
-            let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid());
+            // Some programs hide the window that owns the one people see.
+            let owned = GetWindow(hwnd, GW_OWNER).is_ok_and(|o| !o.is_invalid() && IsWindowVisible(o).as_bool());
             let mut cloaked = 0u32;
             let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
-            let wanted = IsWindowVisible(hwnd).as_bool()
-                && cloaked == 0
+            let wanted = cloaked == 0
                 && !ex.contains(WS_EX_TOOLWINDOW)
-                && (!owned || ex.contains(WS_EX_APPWINDOW))
-                && !ex.contains(WS_EX_NOACTIVATE)
-                && GetWindowTextLengthW(hwnd) > 0
+                && (ex.contains(WS_EX_APPWINDOW) || !owned && !ex.contains(WS_EX_NOACTIVATE))
                 && !matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd");
             if wanted {
-                (*(out.0 as *mut Vec<HWND>)).push(hwnd);
+                let odd = IsIconic(hwnd).as_bool() || ex.contains(WS_EX_TOPMOST);
+                (*(out.0 as *mut Vec<(isize, bool)>)).push((hwnd.0 as isize, odd));
             }
         }
         true.into()
     }
-    let mut all = Vec::<HWND>::new();
+    let mut all = Vec::<(isize, bool)>::new();
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
     }
-    // What is minimized was not used last, whatever Windows says.
-    let (up, down): (Vec<_>, Vec<_>) = all.into_iter().partition(|h| unsafe { !IsIconic(*h).as_bool() });
-    up.into_iter().chain(down).collect()
+    RECENT.with_borrow(|r| order(&all, r)).into_iter().map(|h| HWND(h as _)).collect()
+}
+
+/// The monitor being used. The desktop reaches over all of them, and what is
+/// minimized is on none, so then it is the one with the mouse.
+fn screen(front: HWND) -> HMONITOR {
+    unsafe {
+        let mut r = RECT::default();
+        let _ = GetWindowRect(front, &mut r);
+        let there = IsWindowVisible(front).as_bool() && !IsIconic(front).as_bool() && r.right > r.left && r.bottom > r.top;
+        if there && !matches!(class_name(front).as_str(), "Progman" | "WorkerW") {
+            return MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST);
+        }
+        let (x, y) = platform::cursor().unwrap_or_default();
+        MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTOPRIMARY)
+    }
+}
+
+/// The part of a window's picture that people see, without the invisible
+/// border. None if there is no picture.
+fn view(on: HWND, window: HWND) -> Option<RECT> {
+    unsafe {
+        if !IsIconic(window).as_bool() {
+            let p = genie::place(window)?;
+            let (x, y) = (p.seen.left - p.all.left, p.seen.top - p.all.top);
+            return Some(RECT { left: x, top: y, right: x + p.seen.right - p.seen.left, bottom: y + p.seen.bottom - p.seen.top });
+        }
+        // Windows keeps the last picture, but only this tells its size.
+        let id = DwmRegisterThumbnail(on, window).ok()?;
+        let size = DwmQueryThumbnailSourceSize(id);
+        let _ = DwmUnregisterThumbnail(id);
+        let size = size.ok()?;
+        let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        GetWindowPlacement(window, &mut p).ok()?;
+        let n = p.rcNormalPosition;
+        let filled = p.flags.contains(WPF_RESTORETOMAXIMIZED).then(|| {
+            let dpi = GetDpiForWindow(window);
+            GetSystemMetricsForDpi(SM_CXFRAME, dpi) + GetSystemMetricsForDpi(SM_CXPADDEDBORDER, dpi)
+        });
+        last_view((size.cx, size.cy), (n.right - n.left, n.bottom - n.top), filled)
+    }
+}
+
+/// The same for a minimized window, from the size of its picture and its size
+/// when it is back, or the border it has when it comes back maximized.
+fn last_view((w, h): (i32, i32), normal: (i32, i32), filled: Option<i32>) -> Option<RECT> {
+    let (x, y) = match filled {
+        Some(border) => (border, border),
+        None => (Some((normal.0 - w) / 2).filter(|b| (0..=40).contains(b)).unwrap_or(0), 0),
+    };
+    // Of a window that was never seen, Windows makes up a small picture.
+    let shape = |(w, h): (i32, i32)| w as f32 / h.max(1) as f32;
+    let like = (shape((w, h)) / shape(normal) - 1.0).abs() < 0.12 && w * 5 > normal.0 * 2;
+    (w > 40 && h > 40 && if filled.is_some() { w > 300 } else { like }).then_some(RECT { left: x, top: y, right: x + w, bottom: y + h })
 }
 
 /// Space around the panel's contents and between the cards, and the line with
@@ -206,12 +303,34 @@ struct Item {
     window: isize,
     title: String,
     icon: Option<ID2D1BitmapBrush>,
-    _picture: Option<Picture>,
+    /// Without one its icon is shown large.
+    picture: Option<Picture>,
+}
+
+impl Item {
+    fn size(&self) -> i32 {
+        if self.picture.is_some() { SMALL } else { LARGE }
+    }
+
+    /// Where its icon goes on a card: left, top and size.
+    fn place(&self, [x, y, w, h]: Card) -> (f32, f32, f32) {
+        if self.picture.is_some() {
+            return (x + PAD + 2.0, y + PAD + 6.0, 18.0);
+        }
+        let (bw, bh) = (w - 2.0 * PAD, h - NAME - 2.0 * PAD);
+        let size = 64f32.min(bw * 0.6).min(bh * 0.6);
+        (x + PAD + (bw - size) / 2.0, y + PAD + NAME + (bh - size) / 2.0, size)
+    }
 }
 
 struct Shown {
-    layer: Layer,
+    // Dropped in this order: what outlives the layer crashes.
+    /// Names and icons, which only change when an icon arrives.
+    names: Option<ID2D1CommandList>,
     items: Vec<Item>,
+    /// What it took the place of, until that is off the screen.
+    gone: Vec<Item>,
+    layer: Layer,
     cards: Vec<Card>,
     scale: f32,
     size: (i32, i32),
@@ -220,9 +339,16 @@ struct Shown {
     seen: Spring,
 }
 
+#[derive(Default)]
+struct Mouse {
+    moved: Option<(f32, f32)>,
+    clicked: bool,
+    wheel: i32,
+}
+
 thread_local! {
-    /// Where the mouse is and whether it clicked.
-    static MOUSE: RefCell<(Option<(f32, f32)>, bool)> = const { RefCell::new((None, false)) };
+    /// What the mouse did since this was last looked at.
+    static MOUSE: RefCell<Mouse> = RefCell::default();
 }
 
 fn title(h: HWND) -> String {
@@ -233,45 +359,44 @@ fn title(h: HWND) -> String {
 }
 
 impl Shown {
-    fn new(device: ID3D11Device, hwnd: HWND, windows: &[HWND], chosen: usize, config: &config::Switcher) -> Result<Self> {
+    /// `old` is what it takes the place of while the panel is open.
+    fn new(
+        device: ID3D11Device, hwnd: HWND, windows: &[HWND], monitor: HMONITOR, chosen: usize, config: &config::Switcher, old: Option<Shown>,
+    ) -> Result<Self> {
         unsafe {
-            let monitor = MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY);
             let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(monitor, &mut info);
             let m = info.rcMonitor;
             let (mut dpi, mut other) = (96, 96);
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut other);
             let scale = dpi as f32 / 96.0;
-            let shapes: Vec<f32> = windows
-                .iter()
-                .map(|h| {
-                    let mut r = RECT::default();
-                    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-                    let _ = GetWindowRect(*h, &mut r);
-                    if IsIconic(*h).as_bool() && GetWindowPlacement(*h, &mut p).is_ok() {
-                        r = p.rcNormalPosition;
-                    }
-                    (r.right - r.left).max(1) as f32 / (r.bottom - r.top).max(1) as f32
-                })
-                .collect();
+            let views: Vec<Option<RECT>> = windows.iter().map(|h| view(hwnd, *h)).collect();
+            let shape = |v: &Option<RECT>| v.map_or(1.5, |r| (r.right - r.left) as f32 / (r.bottom - r.top).max(1) as f32);
+            let shapes: Vec<f32> = views.iter().map(shape).collect();
             let room = ((m.right - m.left) as f32 / scale * 0.86, (m.bottom - m.top) as f32 / scale * 0.86);
             let (cards, (w, h)) = arrange(&shapes, room, config.size.clamp(50, 200) as f32 / 100.0);
             let size = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
             let at = ((m.left + m.right - size.0) / 2, (m.top + m.bottom - size.1) / 2);
             SetWindowPos(hwnd, Some(HWND_TOPMOST), at.0, at.1, size.0, size.1, SWP_NOACTIVATE)?;
 
-            let layer = Layer::new(device, hwnd, (size.0 as u32, size.1 as u32), scale)?;
+            // Keeping the layer means no moment without any contents.
+            let (layer, seen, gone) = match old.filter(|o| !o.layer.canvas.lost()) {
+                Some(mut o) => {
+                    o.layer.root.RemoveAllVisuals()?;
+                    o.layer.root.AddVisual(&o.layer.back, true, None)?;
+                    o.layer.resize((size.0 as u32, size.1 as u32))?;
+                    (o.layer, o.seen, o.items)
+                }
+                None => (Layer::new(device, hwnd, (size.0 as u32, size.1 as u32), scale)?, Spring { to: 1.0, ..Spring::new(0.0) }, vec![]),
+            };
             let dev = &layer.dev;
             let make3: IDCompositionDevice3 = dev.cast()?;
             let dwm = Dwm::get()?;
 
             let mut items = Vec::new();
-            for (window, [x, y, w, h]) in windows.iter().zip(&cards) {
-                // A minimized window has no picture, only its icon.
-                let picture = if IsIconic(*window).as_bool() { None } else { genie::place(*window) }.and_then(|p| {
-                    let (wide, tall) = ((p.seen.right - p.seen.left) as f32, (p.seen.bottom - p.seen.top) as f32);
-                    let (dx, dy) = (p.seen.left - p.all.left, p.seen.top - p.all.top);
-                    let from = RECT { left: dx, top: dy, right: dx + wide as i32, bottom: dy + tall as i32 };
+            for ((window, from), [x, y, w, h]) in windows.iter().zip(views).zip(&cards) {
+                let picture = from.and_then(|from| {
+                    let (wide, tall) = ((from.right - from.left) as f32, (from.bottom - from.top) as f32);
                     let live = dwm.picture(hwnd, *window, from, dev).ok()?;
                     let (bw, bh) = ((w - 2.0 * PAD) * scale, (h - NAME - 2.0 * PAD) * scale);
                     let k = (bw / wide).min(bh / tall);
@@ -281,34 +406,87 @@ impl Shown {
                     let clip = make3.CreateRectangleClip().ok()?;
                     round(&clip, wide, tall, 8.0 * scale / k).ok()?;
                     holder.SetClip(&clip).ok()?;
+                    if IsIconic(*window).as_bool() {
+                        holder.cast::<IDCompositionVisual3>().ok()?.SetOpacity2(0.6).ok()?;
+                    }
                     holder.AddVisual(&live.visual, true, None).ok()?;
                     layer.root.AddVisual(&holder, true, &layer.back).ok()?;
                     Some(live)
                 });
-                items.push(Item { window: window.0 as isize, title: title(*window), icon: None, _picture: picture });
+                items.push(Item { window: window.0 as isize, title: title(*window), icon: None, picture });
             }
             let ring = cards[chosen].map(Spring::new);
-            Ok(Self { layer, items, cards, scale, size, ring, seen: Spring { to: 1.0, ..Spring::new(0.0) } })
+            Ok(Self { layer, items, cards, scale, size, names: None, ring, seen, gone })
         }
+    }
+
+    /// Which icons it needs.
+    fn wants(&self) -> Ask {
+        self.items.iter().map(|i| (i.window, i.size())).collect()
     }
 
     /// Take the icons that are there by now. True if one is new.
     fn load_icons(&mut self) -> bool {
         let icons = ICONS.lock().unwrap();
         let mut new = false;
-        for (item, [x, y, _, _]) in self.items.iter_mut().zip(&self.cards).filter(|i| i.0.icon.is_none()) {
-            let Some(i) = icons.0.get(&item.window).and_then(|s| icons.1.get(s)) else { continue };
+        for (item, card) in self.items.iter_mut().zip(&self.cards).filter(|i| i.0.icon.is_none()) {
+            let Some(i) = icons.0.get(&item.window).and_then(|s| icons.1.get(&(s.clone(), item.size()))) else { continue };
             item.icon = self.layer.canvas.picture(&i.px, i.w, i.h).ok();
             if let Some(b) = &item.icon {
-                let (kx, ky) = (18.0 / i.w as f32, 18.0 / i.h as f32);
-                unsafe { b.SetTransform(&Matrix3x2 { M11: kx, M12: 0.0, M21: 0.0, M22: ky, M31: x + PAD + 2.0, M32: y + PAD + 6.0 }) };
+                let (x, y, size) = item.place(*card);
+                let (kx, ky) = (size / i.w as f32, size / i.h as f32);
+                unsafe { b.SetTransform(&Matrix3x2 { M11: kx, M12: 0.0, M21: 0.0, M22: ky, M31: x, M32: y }) };
                 new = true;
             }
+        }
+        if new {
+            self.names = None;
         }
         new
     }
 
-    fn draw(&self) -> Result<()> {
+    /// Setting text is slow, so it is done once and not for every frame.
+    fn record(&self) -> Result<ID2D1CommandList> {
+        let c = &self.layer.canvas;
+        unsafe {
+            let list = c.dc.CreateCommandList()?;
+            c.dc.SetTarget(&list);
+            c.dc.BeginDraw();
+            c.dc.SetTransform(&Matrix3x2::identity());
+            let drawn = self.write();
+            c.dc.SetTarget(None);
+            c.dc.EndDraw(None, None)?;
+            drawn?;
+            list.Close()?;
+            Ok(list)
+        }
+    }
+
+    fn write(&self) -> Result<()> {
+        let c = &self.layer.canvas;
+        for (item, card) in self.items.iter().zip(&self.cards) {
+            let [x, y, w, h] = *card;
+            // The name does not jump when the icon arrives.
+            let left = x + PAD + if item.picture.is_some() { 28.0 } else { 4.0 };
+            let wide = x + w - PAD - 2.0 - left;
+            if item.picture.is_none() {
+                c.pill(rect(x + PAD, y + PAD + NAME, w - 2.0 * PAD, h - NAME - 2.0 * PAD), 8.0, faded(WHITE, 0.05))?;
+            }
+            if let Some(icon) = &item.icon {
+                let (x, y, size) = item.place(*card);
+                unsafe { c.dc.FillRectangle(&rect(x, y, size, size), icon) };
+            }
+            if wide > 10.0 {
+                c.text(&item.title, 13.0, false, Align::Left, rect(left, y + PAD, wide, 30.0), faded(WHITE, 0.92))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn draw(&mut self) -> Result<()> {
+        if self.names.is_none() {
+            self.names = Some(self.record()?);
+        }
         let c = &self.layer.canvas;
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
         c.frame(|| {
@@ -317,18 +495,8 @@ impl Shown {
             let [x, y, rw, rh] = self.ring.map(|s| s.at);
             c.pill(rect(x, y, rw, rh), 14.0, faded(WHITE, 0.1))?;
             c.outline(rect(x, y, rw, rh), 14.0, 2.0, faded(WHITE, 0.85))?;
-            for (item, [x, y, w, h]) in self.items.iter().zip(&self.cards) {
-                // The name does not jump when the icon arrives.
-                let left = x + PAD + 28.0;
-                if let Some(icon) = &item.icon {
-                    unsafe { c.dc.FillRectangle(&rect(x + PAD + 2.0, y + PAD + 6.0, 18.0, 18.0), icon) };
-                }
-                c.text(&item.title, 13.0, false, Align::Left, rect(left, y + PAD, x + w - PAD - 2.0 - left, 30.0), faded(WHITE, 0.92))?;
-                if item._picture.is_none() {
-                    let r = rect(x + PAD, y + PAD + NAME, w - 2.0 * PAD, h - NAME - 2.0 * PAD);
-                    c.pill(r, 8.0, faded(WHITE, 0.05))?;
-                    c.text("Minimized", 12.0, false, Align::Center, r, faded(WHITE, 0.55))?;
-                }
+            if let Some(names) = &self.names {
+                unsafe { c.dc.DrawImage(names, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER) };
             }
             Ok(())
         })
@@ -343,7 +511,11 @@ impl Shown {
         self.seen.step(seconds);
         let moving = self.ring.iter().chain([&self.seen]).any(|s| !s.still());
         self.draw()?;
-        self.layer.pose(0.96 + 0.04 * self.seen.at, 0.0, self.seen.at)?;
+        // Clear to see well before it stands still.
+        self.layer.pose(0.96 + 0.04 * self.seen.at, 0.0, self.seen.at * 2.0)?;
+        if !moving {
+            self.gone.clear();
+        }
         Ok(moving)
     }
 
@@ -385,10 +557,16 @@ fn window() -> Result<HWND> {
     }
 }
 
-/// Wait for more words, `ms` at most.
-fn wait(ms: u32) {
+/// Wait for more words, for `ms` at most or until `timer` rings.
+fn wait(ms: u32, timer: Option<HANDLE>) {
     unsafe {
-        MsgWaitForMultipleObjectsEx(Some(&[HANDLE(*WAKE as _)]), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+        MsgWaitForMultipleObjectsEx(timer.as_ref().map(std::slice::from_ref), ms, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+    }
+    pump();
+}
+
+fn pump() {
+    unsafe {
         let mut msg = MSG::default();
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             DispatchMessageW(&msg);
@@ -401,139 +579,250 @@ fn run() -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
         let hwnd = window()?;
-        let (ask, asked) = channel();
+        THREAD.store(GetCurrentThreadId(), SeqCst);
+        // Others are up to 16 ms late.
+        let timer = CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)?;
+        let (ask, asked) = channel::<Ask>();
         std::thread::spawn(move || reader(asked));
+        // From now on it is known what is used when; until now only what
+        // lies above what.
+        let e = EVENT_SYSTEM_FOREGROUND;
+        let hook = SetWinEventHook(e, e, None, Some(event), 0, 0, WINEVENT_OUTOFCONTEXT);
+        if hook.is_invalid() {
+            log::warn!("switcher: cannot see which window is used");
+        }
+        let all = windows();
+        RECENT.with_borrow_mut(|r| r.extend(all.iter().map(|h| h.0 as isize)));
+        used(platform::front());
         // The first time should be as quick as any other.
         let mut device = None;
-        let all = windows();
-        let _ = ask.send(all.iter().map(|h| h.0 as isize).collect());
-        let _ = Shown::new(paint::warm(&mut device)?, hwnd, &all[..all.len().min(1)], 0, &Default::default()).and_then(|s| s.draw());
+        let _ = ask.send(all.iter().map(|h| (h.0 as isize, SMALL)).collect());
+        let _ = Shown::new(paint::warm(&mut device)?, hwnd, &all[..all.len().min(1)], screen(HWND::default()), 0, &Default::default(), None)
+            .and_then(|mut s| s.draw());
+        let mut newest = 0;
         loop {
-            wait(INFINITE);
-            if !open() {
-                continue;
+            while !open() {
+                let _ = WaitMessage();
+                pump();
+                // Have the icon of a new program before it is needed.
+                let now = RECENT.with_borrow(|r| r.first().copied().unwrap_or(0));
+                if now != newest {
+                    newest = now;
+                    let _ = ask.send(vec![(now, SMALL)]);
+                }
             }
             let config = CONFIG.lock().unwrap().clone().unwrap_or_default();
-            let taken = session(hwnd, &config, &mut device, &ask).unwrap_or_else(|e| {
-                log::warn!("switcher: {e:#}");
-                None
-            });
+            let held = || GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+            let mut shown = None;
+            let taken = session(hwnd, &config, &mut device, &ask, timer, &held, &mut shown);
             let _ = ShowWindow(hwnd, SW_HIDE);
             OPEN.store(false, SeqCst);
             if let Some(h) = taken {
                 tap::activate(h);
             }
+            // Taking the panel apart can wait until the switch is done.
+            drop(shown);
         }
     }
 }
 
 /// From the first Tab until the keys are let go. The window to switch to.
 fn session(
-    hwnd: HWND, config: &config::Switcher, device: &mut Option<ID3D11Device>, ask: &Sender<Vec<isize>>,
-) -> Result<Option<HWND>> {
+    hwnd: HWND, config: &config::Switcher, device: &mut Option<ID3D11Device>, ask: &Sender<Ask>, timer: HANDLE, held: &dyn Fn() -> bool,
+    shown: &mut Option<Shown>,
+) -> Option<HWND> {
+    let began = Instant::now();
+    let front = platform::front();
+    used(front);
     let mut all = windows();
     if all.is_empty() {
-        return Ok(None);
+        return None;
     }
     // Before the first Tab: the window in use, or nothing if that is the desktop.
-    let front = unsafe { GetAncestor(platform::front(), GA_ROOTOWNER) };
-    let mut at: i64 = match all.iter().position(|h| *h == front) {
-        // Windows that always stay on top come before it otherwise.
-        Some(i) => {
-            all[..=i].rotate_right(1);
-            0
-        }
-        None => -1,
-    };
-    let began = Instant::now();
-    let _ = ask.send(all.iter().map(|h| h.0 as isize).collect());
-    let mut shown: Option<Shown> = None;
+    let mut at: i64 = if belongs(front, all[0]) { 0 } else { -1 };
+    let monitor = screen(front);
+    unsafe {
+        let due = -(TAP.as_nanos() as i64 / 100);
+        let _ = SetWaitableTimer(timer, &due, 0, None, None, false);
+    }
+    // On the screen; until then it is only being made ready.
+    let mut visible = false;
+    // Without a panel the keys still switch.
+    let mut broken = false;
+    let mut stale = true;
     let mut last = Instant::now();
     let mut moving = true;
-    MOUSE.set((None, false));
-    let mut rested = None;
+    MOUSE.take();
+    // Where the mouse happens to be when it opens is no choice.
+    let mut still = platform::cursor();
+    // A button may be down from before, in a game.
+    let mut pressed = true;
     loop {
         let words = std::mem::take(&mut *WORDS.lock().unwrap());
-        let mut done = unsafe { GetAsyncKeyState(VK_MENU.0 as i32) } >= 0;
+        let mut done = !held();
         for word in words {
             let count = all.len() as i64;
             match word {
                 Word::Next => at = (at + 1) % count,
                 Word::Previous => at = if at < 0 { count - 1 } else { (at + count - 1) % count },
                 Word::Up | Word::Down => {
-                    if let Some(s) = &shown {
+                    // The cards of a panel that is no longer right may be fewer.
+                    if let Some(s) = shown.as_ref().filter(|_| !stale) {
                         at = beside(&s.cards, at.max(0) as usize, word == Word::Down) as i64;
                     }
                 }
                 Word::Take => done = true,
-                Word::Close => return Ok(None),
+                Word::Close => return None,
                 Word::Quit => {
                     let h = all.remove(at.max(0) as usize);
                     unsafe {
                         let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
                     }
                     if all.is_empty() {
-                        return Ok(None);
+                        return None;
                     }
                     at = at.clamp(0, all.len() as i64 - 1);
-                    shown = None;
+                    stale = true;
                 }
             }
             moving = true;
         }
-        let (mouse, clicked) = MOUSE.replace((MOUSE.with_borrow(|m| m.0), false));
-        if let Some(s) = &shown {
-            // Where the mouse happens to be when it opens is no choice.
-            let first = *rested.get_or_insert(mouse);
-            if let Some(i) = mouse.filter(|m| Some(*m) != first).and_then(|m| s.under(m)) {
-                moving |= at != i as i64;
-                if clicked || Some(mouse) != rested {
-                    at = i as i64;
-                }
-                rested = Some(mouse);
+        let mouse = MOUSE.take();
+        // Fine wheels send parts of a step.
+        MOUSE.with_borrow_mut(|m| m.wheel = mouse.wheel % 120);
+        if let Some(s) = shown.as_ref().filter(|_| visible && !stale) {
+            let turns = (mouse.wheel / 120) as i64;
+            if turns != 0 {
+                at = (at - turns).rem_euclid(all.len() as i64);
+                moving = true;
             }
-            done |= clicked;
+            let over = mouse.moved.filter(|_| mouse.clicked || platform::cursor() != still).and_then(|m| s.under(m));
+            if let Some(i) = over {
+                moving |= at != i as i64;
+                at = i as i64;
+                done |= mouse.clicked;
+            }
+            // A click beside the panel. Only a hook would tell at once, and
+            // that would slow down the mouse everywhere.
+            let down = unsafe { [VK_LBUTTON, VK_RBUTTON].iter().any(|b| GetAsyncKeyState(b.0 as i32) < 0) };
+            if down && !pressed && platform::cursor().is_some_and(|(x, y)| unsafe { WindowFromPoint(POINT { x, y }) } != hwnd) {
+                return None;
+            }
+            pressed = down;
+        }
+        if done {
+            return all.get(at.max(0) as usize).copied();
+        }
+        // Windows may close by themselves.
+        let chosen = all.get(at.max(0) as usize).copied();
+        let before = all.len();
+        all.retain(|h| unsafe { IsWindowVisible(*h) }.as_bool());
+        if all.is_empty() {
+            return None;
+        }
+        if all.len() != before {
+            let same = all.iter().position(|h| Some(*h) == chosen);
+            at = same.map_or(at.min(all.len() as i64 - 1), |i| i as i64);
+            stale = true;
         }
         let chosen = at.max(0) as usize;
-        if done {
-            return Ok(all.get(chosen).copied());
+
+        if stale && !broken {
+            let made = paint::warm(device).and_then(|d| Shown::new(d, hwnd, &all, monitor, chosen, config, shown.take()));
+            match made {
+                Ok(mut s) => {
+                    let _ = ask.send(s.wants());
+                    s.load_icons();
+                    broken = s.step(0.0, chosen).inspect_err(|e| log::warn!("switcher: {e:#}")).is_err();
+                    *shown = Some(s);
+                }
+                Err(e) => {
+                    log::warn!("switcher: {e:#}");
+                    broken = true;
+                }
+            }
+            if !visible {
+                log::debug!("switcher: {} windows, ready after {:?}", all.len(), began.elapsed());
+            }
+            stale = false;
+            still = platform::cursor();
+            moving = true;
+            last = Instant::now();
+            // Keys that came meanwhile.
+            pump();
+            continue;
         }
-        if shown.is_none() {
+        let Some(s) = shown.as_mut().filter(|_| !broken) else {
+            wait(50, None);
+            continue;
+        };
+        if !visible {
             if began.elapsed() < TAP {
-                wait((TAP - began.elapsed().min(TAP)).as_millis() as u32 + 1);
+                wait(50, Some(timer));
                 continue;
             }
-            let mut s = Shown::new(paint::warm(device)?, hwnd, &all, chosen, config).context("panel")?;
+            s.ring = s.cards[chosen].map(Spring::new);
             s.load_icons();
-            s.step(0.0, chosen)?;
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            }
-            log::debug!("switcher: {} windows, there after {:?}", all.len(), began.elapsed());
-            shown = Some(s);
+            broken = s.step(0.0, chosen).is_err();
+            // Again on top: a game may have put itself there since.
+            raise(hwnd);
+            log::debug!("switcher: there after {:?}", began.elapsed());
+            visible = true;
+            still = platform::cursor();
             last = Instant::now();
         }
-        moving |= shown.as_mut().is_some_and(Shown::load_icons);
-        if let Some(s) = shown.as_mut().filter(|_| moving) {
+        moving |= s.load_icons();
+        if moving {
             let now = Instant::now();
-            moving = s.step(now.duration_since(last).as_secs_f32().min(0.05), chosen)?;
+            match s.step(now.duration_since(last).as_secs_f32().min(0.05), chosen) {
+                Ok(m) => moving = m,
+                Err(e) => {
+                    log::warn!("switcher: {e:#}");
+                    broken = true;
+                }
+            }
             last = now;
             unsafe {
                 let _ = DwmFlush();
             }
-            wait(0);
+            pump();
         } else {
-            wait(50);
+            wait(40, None);
             last = Instant::now();
         }
     }
 }
 
+/// Show the panel above everything, also other windows that stay on top.
+fn raise(hwnd: HWND) {
+    unsafe {
+        let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE;
+        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
+        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, flags);
+    }
+}
+
+/// `window` is `to`, or a dialog of it.
+fn belongs(window: HWND, to: HWND) -> bool {
+    let mut h = window;
+    for _ in 0..8 {
+        if h == to {
+            return true;
+        }
+        match unsafe { GetWindow(h, GW_OWNER) } {
+            Ok(o) if !o.is_invalid() => h = o,
+            _ => break,
+        }
+    }
+    false
+}
+
 extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let point = || ((lp.0 & 0xffff) as i16 as f32, (lp.0 >> 16 & 0xffff) as i16 as f32);
     match msg {
-        WM_MOUSEMOVE => MOUSE.with_borrow_mut(|m| m.0 = Some(point())),
-        WM_LBUTTONUP => MOUSE.set((Some(point()), true)),
+        WM_MOUSEMOVE => MOUSE.with_borrow_mut(|m| m.moved = Some(point())),
+        WM_LBUTTONUP => MOUSE.with_borrow_mut(|m| (m.moved, m.clicked) = (Some(point()), true)),
+        WM_MOUSEWHEEL => MOUSE.with_borrow_mut(|m| m.wheel += (wp.0 >> 16) as i16 as i32),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -561,22 +850,198 @@ mod tests {
             let hwnd = window().unwrap();
             let mut kept = None;
             let began = Instant::now();
-            drop(Shown::new(paint::warm(&mut kept).unwrap(), hwnd, &all[..1], 0, &Default::default()).unwrap());
+            drop(Shown::new(paint::warm(&mut kept).unwrap(), hwnd, &all[..1], screen(all[0]), 0, &Default::default(), None).unwrap());
             println!("warm after {:?}", began.elapsed());
             let began = Instant::now();
-            let mut s = Shown::new(paint::warm(&mut kept).unwrap(), hwnd, &all, 0, &Default::default()).unwrap();
+            let mut s = Shown::new(paint::warm(&mut kept).unwrap(), hwnd, &all, screen(all[0]), 0, &Default::default(), None).unwrap();
             s.step(0.0, 0).unwrap();
-            println!("ready after {:?}, live pictures {}", began.elapsed(), s.items.iter().filter(|i| i._picture.is_some()).count());
+            println!("ready after {:?}, live pictures {}", began.elapsed(), s.items.iter().filter(|i| i.picture.is_some()).count());
             let mut frames = 0;
             while s.step(1.0 / 60.0, 1).unwrap() {
                 frames += 1;
                 assert!(frames < 200, "never comes to rest");
             }
             println!("at rest after {frames} frames");
-            assert!(s.items.iter().all(|i| i._picture.is_some()));
+            assert!(s.items.iter().all(|i| i.picture.is_some()));
             let dir = std::path::PathBuf::from(std::env::var("RP_SHOTS").unwrap());
             s.layer.canvas.snapshot().unwrap().save(dir.join("switcher.png")).unwrap();
+            // Made anew while open, and taken apart: once a crash.
+            let icon = Icon { px: vec![200; 32 * 32 * 4], w: 32, h: 32 };
+            ICONS.lock().unwrap().1.insert(("test".into(), SMALL), icon);
+            ICONS.lock().unwrap().0.extend(all.iter().map(|h| (h.0 as isize, "test".to_string())));
+            for i in 0..40 {
+                let mut n = Shown::new(paint::warm(&mut kept).unwrap(), hwnd, &all[i % 2..], screen(all[0]), 0, &Default::default(), Some(s)).unwrap();
+                n.step(0.0, 1).unwrap();
+                assert!(n.load_icons());
+                while n.step(1.0 / 60.0, 1).unwrap() {}
+                drop(n);
+                s = Shown::new(paint::warm(&mut kept).unwrap(), hwnd, &all, screen(all[0]), 0, &Default::default(), None).unwrap();
+                s.step(0.0, 0).unwrap();
+            }
         }
+    }
+
+    /// The real thing on the second monitor, above a window like a borderless
+    /// game. Shows windows, but never presses keys or switches to one.
+    #[test]
+    #[ignore]
+    fn panel_above_a_game() {
+        struct Print;
+        impl log::Log for Print {
+            fn enabled(&self, _: &log::Metadata) -> bool {
+                true
+            }
+            fn log(&self, r: &log::Record) {
+                println!("{}", r.args());
+            }
+            fn flush(&self) {}
+        }
+        let _ = log::set_logger(&Print).map(|_| log::set_max_level(log::LevelFilter::Debug));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let dir = std::path::PathBuf::from(std::env::var("RP_SHOTS").unwrap());
+            let m = platform::monitors().into_iter().find(|m| !m.primary).expect("a second monitor").rect;
+            let (send, made) = channel();
+            let (close, closing) = channel::<isize>();
+            std::thread::spawn(move || {
+                let ex = WS_EX_NOACTIVATE | WS_EX_APPWINDOW;
+                let (x, y) = (m.l + 200, m.t + 200);
+                let make = |ex, name: PCWSTR, style, x, y, w, h| CreateWindowExW(ex, w!("STATIC"), name, style, x, y, w, h, None, None, None, None).unwrap().0 as isize;
+                let game = make(ex | WS_EX_TOPMOST, w!("RustPaper test game"), WS_POPUP, m.l, m.t, m.r - m.l, m.b - m.t);
+                let all = [
+                    game,
+                    make(ex, w!("Minimized"), WS_OVERLAPPEDWINDOW, x, y, 900, 600),
+                    make(ex, w!("Plain"), WS_OVERLAPPEDWINDOW, x + 300, y + 100, 500, 700),
+                    make(ex, w!("Never seen"), WS_OVERLAPPEDWINDOW, x, y, 900, 600),
+                    make(ex, w!("Goes away"), WS_OVERLAPPEDWINDOW, x + 90, y + 90, 700, 500),
+                ];
+                for i in [1, 2, 4, 0] {
+                    let _ = ShowWindow(HWND(all[i] as _), SW_SHOWNOACTIVATE);
+                }
+                let mut left = 0;
+                loop {
+                    wait(10, None);
+                    left += 1;
+                    if left == 30 {
+                        for i in [1, 3] {
+                            let _ = ShowWindow(HWND(all[i] as _), SW_SHOWMINNOACTIVE);
+                        }
+                    }
+                    if left == 50 {
+                        send.send(all).unwrap();
+                    }
+                    if let Ok(h) = closing.try_recv() {
+                        let _ = DestroyWindow(HWND(h as _));
+                    }
+                }
+            });
+            let all = made.recv().unwrap();
+            let began = Instant::now();
+            let exclusive = platform::exclusive_game();
+            println!("exclusive {exclusive}: {:?}", began.elapsed());
+            let began = Instant::now();
+            println!("in front {}: {:?}", platform::game_in_front(), began.elapsed());
+
+            let hwnd = window().unwrap();
+            THREAD.store(GetCurrentThreadId(), SeqCst);
+            let timer = CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).unwrap();
+            let (ask, asked) = channel::<Ask>();
+            std::thread::spawn(move || reader(asked));
+            let mut device = None;
+            let _ = Shown::new(paint::warm(&mut device).unwrap(), hwnd, &windows()[..1], screen(HWND::default()), 0, &Default::default(), None)
+                .and_then(|mut s| s.draw());
+            for i in [4, 3, 2, 1, 0] {
+                used(HWND(all[i] as _));
+            }
+            assert_eq!(windows()[..5], all.map(|h| HWND(h as _)));
+
+            let held = AtomicBool::new(true);
+            // A quick tap goes to the window before, minimized or not.
+            begin(false);
+            tell(Word::Take);
+            let began = Instant::now();
+            let mut shown = None;
+            let taken = session(hwnd, &Default::default(), &mut device, &ask, timer, &|| true, &mut shown);
+            assert_eq!((taken, shown.is_some()), (Some(HWND(all[1] as _)), false));
+            println!("tap after {:?}", began.elapsed());
+
+            for round in 0..3 {
+                held.store(true, SeqCst);
+                begin(round == 2);
+                let taken = std::thread::scope(|s| {
+                    s.spawn(|| {
+                        let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
+                        let hwnd = FindWindowW(w!("RustPaperSwitcher"), None).unwrap();
+                        sleep(600);
+                        assert!(IsWindowVisible(hwnd).as_bool());
+                        let mut above = GetWindow(hwnd, GW_HWNDPREV);
+                        while let Ok(h) = above {
+                            assert_ne!(h.0 as isize, all[0], "the game is above");
+                            above = GetWindow(h, GW_HWNDPREV);
+                        }
+                        if round == 0 {
+                            grab(m).save(dir.join("switcher_live1.png")).unwrap();
+                            tell(Word::Next);
+                            tell(Word::Next);
+                            close.send(all[4]).unwrap();
+                            sleep(500);
+                            grab(m).save(dir.join("switcher_live2.png")).unwrap();
+                        }
+                        held.store(false, SeqCst);
+                    });
+                    session(hwnd, &Default::default(), &mut device, &ask, timer, &|| held.load(SeqCst), &mut shown)
+                });
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                shown = None;
+                match round {
+                    0 => assert_eq!(taken, Some(HWND(all[3] as _))),
+                    1 => assert_eq!(taken, Some(HWND(all[1] as _))),
+                    _ => assert_eq!(taken, windows().last().copied()),
+                }
+            }
+        }
+    }
+
+    unsafe fn grab(m: crate::geom::Rect) -> image::RgbaImage {
+        unsafe {
+            let (w, h) = (m.r - m.l, m.b - m.t);
+            let screen = GetDC(None);
+            let dc = CreateCompatibleDC(Some(screen));
+            let bitmap = CreateCompatibleBitmap(screen, w, h);
+            let old = SelectObject(dc, bitmap.into());
+            let _ = BitBlt(dc, 0, 0, w, h, Some(screen), m.l, m.t, SRCCOPY);
+            let mut info = BITMAPINFO::default();
+            info.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() };
+            let mut px = vec![0u8; (w * h * 4) as usize];
+            SelectObject(dc, old);
+            GetDIBits(dc, bitmap, 0, h as u32, Some(px.as_mut_ptr() as _), &mut info, DIB_RGB_COLORS);
+            for p in px.as_chunks_mut::<4>().0 {
+                p.swap(0, 2);
+                p[3] = 255;
+            }
+            image::RgbaImage::from_raw(w as u32, h as u32, px).unwrap()
+        }
+    }
+
+    #[test]
+    fn the_last_used_come_first() {
+        let there = [(1, true), (2, false), (3, false), (4, true)];
+        // Known ones by use, also minimized ones; then as they lie, odd ones last.
+        assert_eq!(order(&there, &[4, 9, 3]), [4, 3, 2, 1]);
+        assert_eq!(order(&there, &[]), [2, 3, 1, 4]);
+        assert!(order(&[], &[1]).is_empty());
+    }
+
+    #[test]
+    fn minimized_windows_show_their_last_picture() {
+        let whole = |r: Option<RECT>| r.map(|r| (r.left, r.top, r.right, r.bottom));
+        assert_eq!(whole(last_view((886, 493), (900, 500), None)), Some((7, 0, 893, 493)));
+        assert_eq!(whole(last_view((2560, 1440), (900, 500), Some(8))), Some((8, 8, 2568, 1448)));
+        // Never seen: a picture Windows made up.
+        assert_eq!(whole(last_view((200, 113), (900, 500), None)), None);
+        assert_eq!(whole(last_view((200, 113), (900, 500), Some(8))), None);
+        assert_eq!(whole(last_view((0, 0), (0, 0), None)), None);
     }
 
     #[test]

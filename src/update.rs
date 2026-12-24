@@ -96,7 +96,8 @@ fn number(version: &str) -> Option<[u32; 3]> {
 
 /// Version, file name and hash from a line of `SHA256SUMS.txt`.
 fn read(line: &str) -> Option<(String, String, String)> {
-    let (hash, file) = line.split_once("  ")?;
+    // A star before the name says that the file was read as it is.
+    let (hash, file) = line.split_once("  ").or_else(|| line.split_once(" *"))?;
     let version = file.trim().strip_prefix("RustPaper-")?.strip_suffix("-windows-x64.zip")?;
     number(version)?;
     let good = hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit());
@@ -190,6 +191,7 @@ mod tests {
         let hash = "ab".repeat(32);
         let line = format!("{hash}  RustPaper-0.10.2-windows-x64.zip");
         assert_eq!(read(&line).unwrap().0, "0.10.2");
+        assert_eq!(read(&line.replace("  ", " *")), read(&line));
         for bad in ["", "x  RustPaper-1.0.0-windows-x64.zip", &format!("{hash}  RustPaper-1.0/../2-windows-x64.zip")] {
             assert!(read(bad).is_none(), "{bad}");
         }

@@ -5,9 +5,12 @@
 //! take time: it only notes what happened and wakes someone else. No key is
 //! stored or passed anywhere.
 
-use std::sync::{
-    Once,
-    atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+use std::{
+    sync::{
+        Once, OnceLock,
+        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
+    },
+    thread::Thread,
 };
 
 use windows::Win32::{
@@ -23,6 +26,9 @@ static START: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 /// The Windows key is down, and nothing else was pressed since.
 static ALONE: AtomicBool = AtomicBool::new(false);
+/// A game had the screen for itself when Alt or the Windows key went down.
+static EXCLUSIVE: AtomicBool = AtomicBool::new(false);
+static LOOKER: OnceLock<Thread> = OnceLock::new();
 /// Marks the keys we send ourselves.
 const OURS: usize = 0x5250_4B59;
 
@@ -31,7 +37,14 @@ pub fn configure(tab: bool, menu: bool) {
     TAB.store(tab, SeqCst);
     START.store(menu, SeqCst);
     if tab || menu {
-        BEGIN.call_once(|| drop(std::thread::spawn(run)));
+        BEGIN.call_once(|| {
+            let looker = std::thread::spawn(|| loop {
+                std::thread::park();
+                EXCLUSIVE.store(platform::exclusive_game(), SeqCst);
+            });
+            let _ = LOOKER.set(looker.thread().clone());
+            std::thread::spawn(run);
+        });
     }
     unsafe {
         let _ = PostThreadMessageW(THREAD.load(SeqCst), WM_NULL, WPARAM(0), LPARAM(0));
@@ -80,6 +93,12 @@ pub fn nothing() {
     }
 }
 
+/// Ours would not be seen, so Windows gets the keys. `game_in_front` is asked
+/// again, for the answer about the game may be from an earlier one.
+fn step_aside() -> bool {
+    EXCLUSIVE.load(SeqCst) && platform::game_in_front()
+}
+
 /// Put a window in front and give it the keyboard.
 pub fn activate(window: HWND) {
     unsafe {
@@ -87,6 +106,9 @@ pub fn activate(window: HWND) {
         if IsIconic(window).as_bool() {
             let _ = ShowWindowAsync(window, SW_RESTORE);
         }
+        // A window that waits for its dialog cannot take the keyboard.
+        let popup = GetLastActivePopup(window);
+        let window = if IsWindowVisible(popup).as_bool() && !IsWindowEnabled(window).as_bool() { popup } else { window };
         if !SetForegroundWindow(window).as_bool() || GetForegroundWindow() != window {
             SwitchToThisWindow(window, true);
         }
@@ -103,6 +125,12 @@ unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let vk = VIRTUAL_KEY(info.vkCode as u16);
         let held = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
         let swallow = LRESULT(1);
+        // Asked now, the answer is there before the next key.
+        if down && matches!(vk, VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN) && !held(vk) && platform::game_in_front() {
+            if let Some(l) = LOOKER.get() {
+                l.unpark();
+            }
+        }
 
         if switcher::open() {
             match vk {
@@ -122,11 +150,12 @@ unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     }
                     return swallow;
                 }
+                // Alt is down: these would close the window in front or open its menu.
+                VK_F4 | VK_SPACE if down => return swallow,
                 _ => {}
             }
         } else if vk == VK_TAB && TAB.load(SeqCst) && info.flags.contains(LLKHF_ALTDOWN) && !held(VK_CONTROL) && !held(VK_LWIN) {
-            // A game that fills the screen would hide ours.
-            if down && !platform::game_in_front() {
+            if down && !step_aside() {
                 switcher::begin(held(VK_SHIFT));
                 nothing();
                 return swallow;
@@ -139,7 +168,7 @@ unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 if !held(vk) {
                     ALONE.store(true, SeqCst);
                 }
-            } else if ALONE.swap(false, SeqCst) && START.load(SeqCst) && !platform::game_in_front() {
+            } else if ALONE.swap(false, SeqCst) && START.load(SeqCst) && !step_aside() {
                 nothing();
                 start::toggle();
             }
