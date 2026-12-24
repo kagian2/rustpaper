@@ -6,6 +6,8 @@ pub mod shader;
 pub mod video;
 pub mod web;
 
+use std::time::Instant;
+
 use anyhow::Result;
 use windows::Win32::Foundation::HWND;
 
@@ -41,6 +43,10 @@ pub trait Wallpaper {
     }
     /// Hidden for a while: let go of what can be had back quickly.
     fn rest(&mut self) {}
+    /// When to call `frame` again, if not at the next beat of the frame rate.
+    fn next(&self) -> Option<Instant> {
+        None
+    }
     /// One frame is all there will ever be.
     fn is_static(&self) -> bool {
         false

@@ -31,6 +31,7 @@ pub struct Config {
     pub picker: Picker,
     pub taskbar: Taskbar,
     pub windows: Windows,
+    pub glass: Glass,
     pub general: General,
 }
 
@@ -174,6 +175,51 @@ pub enum Bar {
     Clear,
     Tint,
     Blur,
+    /// Liquid glass; see [`Glass`].
+    Glass,
+}
+
+/// Title bars, where the app lets Windows draw them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Titles {
+    #[default]
+    Off,
+    Color,
+    Glass,
+}
+
+impl<'de> Deserialize<'de> for Titles {
+    /// Up to version 0.8.0 this was only on or off.
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Old {
+            On(bool),
+            Name(String),
+        }
+        Ok(match Old::deserialize(d)? {
+            Old::On(true) => Self::Color,
+            Old::Name(n) if n == "color" => Self::Color,
+            Old::Name(n) if n == "glass" => Self::Glass,
+            _ => Self::Off,
+        })
+    }
+}
+
+/// How the liquid glass of the taskbar and title bars looks, in percent.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Glass {
+    pub frost: u32,
+    pub bend: u32,
+    pub tint: u32,
+}
+
+impl Default for Glass {
+    fn default() -> Self {
+        Self { frost: 15, bend: 70, tint: 25 }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -213,15 +259,17 @@ pub enum Corners {
 pub struct Windows {
     /// A colored line around windows, brightest on the one in use.
     pub borders: bool,
-    /// Title bars in the same color, where the app lets Windows draw them.
-    pub titles: bool,
+    /// Title bars in the same color, or of glass.
+    pub titles: Titles,
     /// `#rrggbb`, or `auto` to take it from the wallpaper.
     pub color: String,
     pub corners: Corners,
     /// How solid windows are while another one is in use, in percent.
     pub fade: u32,
-    /// Minimized windows pour into the taskbar.
-    pub minimize: bool,
+    /// Windows pour into the taskbar and out of it, and glide when maximized.
+    pub animate: bool,
+    /// How fast, in percent.
+    pub speed: u32,
     /// Windows' accent color and lock screen follow the wallpaper.
     pub accent: bool,
     pub lock: bool,
@@ -231,11 +279,12 @@ impl Default for Windows {
     fn default() -> Self {
         Self {
             borders: false,
-            titles: false,
+            titles: Titles::Off,
             color: "auto".into(),
             corners: Corners::Default,
             fade: 100,
-            minimize: false,
+            animate: false,
+            speed: 100,
             accent: false,
             lock: false,
         }

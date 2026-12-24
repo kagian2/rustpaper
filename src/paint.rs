@@ -21,8 +21,9 @@ pub struct Canvas {
     pub dc: ID2D1DeviceContext,
     d2d: ID2D1Factory1,
     write: IDWriteFactory,
-    _dcomp: IDCompositionDevice,
-    _target: IDCompositionTarget,
+    /// Shows it in a window, unless someone else does.
+    _shown: Option<(IDCompositionDevice, IDCompositionTarget)>,
+    wait: u32,
     swap: IDXGISwapChain1,
     pub scale: f32,
 }
@@ -46,23 +47,61 @@ pub enum Align {
     Right,
 }
 
+/// A graphics device of its own, for one thread. Takes a while.
+pub fn device() -> Result<ID3D11Device> {
+    let mut d3d = None;
+    unsafe {
+        D3D11CreateDevice(
+            None,
+            D3D_DRIVER_TYPE_HARDWARE,
+            HMODULE::default(),
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
+            None,
+            D3D11_SDK_VERSION,
+            Some(&mut d3d),
+            None,
+            None,
+        )?;
+    }
+    d3d.context("no graphics device")
+}
+
 impl Canvas {
     /// Covers all of `hwnd`, which is `w` by `h` pixels.
-    pub fn new(hwnd: HWND, (w, h): (u32, u32), scale: f32) -> Result<Self> {
+    pub fn new(hwnd: HWND, size: (u32, u32), scale: f32) -> Result<Self> {
+        let mut c = Self::bare(device()?, size, scale)?;
         unsafe {
-            let mut d3d = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d),
-                None,
-                None,
-            )?;
-            let d3d = d3d.context("no graphics device")?;
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&c.device()?)?;
+            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = dcomp.CreateVisual()?;
+            visual.SetContent(&c.swap)?;
+            target.SetRoot(&visual)?;
+            dcomp.Commit()?;
+            c._shown = Some((dcomp, target));
+            c.wait = 1;
+        }
+        Ok(c)
+    }
+
+    fn device(&self) -> Result<IDXGIDevice> {
+        Ok(self.d3d.cast()?)
+    }
+
+    pub fn swap(&self) -> &IDXGISwapChain1 {
+        &self.swap
+    }
+
+    pub fn resize(&mut self, (w, h): (u32, u32)) -> Result<()> {
+        unsafe {
+            self.dc.SetTarget(None);
+            self.swap.ResizeBuffers(0, w.max(1), h.max(1), DXGI_FORMAT_UNKNOWN, DXGI_SWAP_CHAIN_FLAG(0))?;
+        }
+        Ok(())
+    }
+
+    /// Not in any window yet, for [`Canvas::swap`] to be put somewhere.
+    pub fn bare(d3d: ID3D11Device, (w, h): (u32, u32), scale: f32) -> Result<Self> {
+        unsafe {
             let dxgi: IDXGIDevice = d3d.cast()?;
             let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
             let swap = factory.CreateSwapChainForComposition(
@@ -80,17 +119,11 @@ impl Canvas {
                 },
                 None,
             )?;
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = dcomp.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            target.SetRoot(&visual)?;
-            dcomp.Commit()?;
             let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let dc = d2d.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let write = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            Ok(Self { d3d, dc, d2d, write, _dcomp: dcomp, _target: target, swap, scale })
+            Ok(Self { d3d, dc, d2d, write, _shown: None, wait: 0, swap, scale })
         }
     }
 
@@ -121,7 +154,7 @@ impl Canvas {
             self.dc.SetTarget(None);
             self.dc.EndDraw(None, None)?;
             drawn?;
-            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+            self.swap.Present(self.wait, DXGI_PRESENT(0)).ok()?;
         }
         Ok(())
     }

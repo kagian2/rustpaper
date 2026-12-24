@@ -12,6 +12,7 @@ use std::{
         Arc,
         atomic::{AtomicU32, Ordering::Relaxed},
     },
+    time::{Duration, Instant},
 };
 
 use anyhow::{Result, bail};
@@ -46,6 +47,10 @@ struct Decoder {
     error: Arc<AtomicU32>,
     /// Counts decoded frames, so each screen knows if it has the newest.
     frame: Cell<u64>,
+    /// When that frame belongs in the film, in seconds.
+    at: Cell<f64>,
+    /// The shortest time between two pictures so far.
+    gap: Cell<f64>,
     /// Where to continue, once the file is open far enough to seek.
     seek: Cell<f64>,
     /// What each screen wants: whether to play, and how loud.
@@ -93,7 +98,7 @@ impl Decoder {
             engine.SetMuted(true)?;
             engine.SetSource(&BSTR::from(path.to_string_lossy().as_ref()))?;
             engine.Play()?;
-            Ok(Self { engine, error, frame: Cell::new(0), seek: Cell::new(seek), wishes: RefCell::default() })
+            Ok(Self { engine, error, frame: Cell::new(0), at: Cell::new(0.0), gap: Cell::new(0.0), seek: Cell::new(seek), wishes: RefCell::default() })
         }
     }
 
@@ -142,6 +147,12 @@ impl Decoder {
             let mut pts = 0;
             if (self.engine.vtable().OnVideoStreamTick)(self.engine.as_raw(), &mut pts) == S_OK {
                 self.frame.set(self.frame.get() + 1);
+                let (at, was) = (pts as f64 / 1e7, self.at.get());
+                self.at.set(at);
+                let (gap, old) = (at - was, self.gap.get());
+                if gap > 0.004 && gap < 0.2 && (old == 0.0 || gap < old) {
+                    self.gap.set(gap);
+                }
             }
         }
         Ok(self.frame.get() > 0)
@@ -156,6 +167,51 @@ impl Drop for Decoder {
     }
 }
 
+/// How evenly pictures follow each other, for the log.
+#[derive(Default)]
+struct Pace {
+    last: Option<(Instant, f64)>,
+    count: u32,
+    /// Shown more than 8 ms before or after their time, next to the one before.
+    uneven: u32,
+    next: Option<Instant>,
+}
+
+/// How often to ask for a picture that is due any moment.
+const ASK: Duration = Duration::from_millis(2);
+
+impl Pace {
+    /// Whether a new picture is to be shown at `step` seconds per picture.
+    /// Leaving out every second one keeps a fast film even; following a beat
+    /// of our own would not, as it drifts against the film's.
+    fn wants(&self, at: f64, step: f64) -> bool {
+        self.last.is_none_or(|(_, was)| at < was || at - was > step * 0.75 + 1e-4)
+    }
+
+    /// Nothing new was there. Ask again soon, or later if it takes long.
+    fn waits(&mut self) {
+        let long = self.last.is_none_or(|(t, _)| t.elapsed() > Duration::from_millis(150));
+        self.next = Some(Instant::now() + if long { ASK * 5 } else { ASK });
+    }
+
+    /// The next picture to show is `after` seconds away.
+    fn came(&mut self, after: f64) {
+        self.next = Some(Instant::now() + Duration::from_secs_f64((after - 0.004).clamp(0.002, 0.1)));
+    }
+
+    fn shown(&mut self, at: f64) {
+        let now = Instant::now();
+        if let Some((then, was)) = self.last.replace((now, at)) {
+            let (real, film) = (now.duration_since(then).as_secs_f64(), at - was);
+            // Not after a pause or when the film starts over.
+            if real < 0.25 && film > 0.0 {
+                self.count += 1;
+                self.uneven += ((real - film).abs() > 0.008) as u32;
+            }
+        }
+    }
+}
+
 pub struct Video {
     /// None while resting.
     decoder: Option<Rc<Decoder>>,
@@ -165,6 +221,7 @@ pub struct Video {
     fit: Fit,
     id: Screen,
     shown: u64,
+    pace: Pace,
     playing: bool,
     volume: u32,
     position: f64,
@@ -181,6 +238,7 @@ impl Video {
             fit,
             id: hwnd.0 as isize,
             shown: 0,
+            pace: Pace::default(),
             playing: true,
             volume: 0,
             position: 0.0,
@@ -213,12 +271,23 @@ impl Video {
 }
 
 impl Wallpaper for Video {
-    fn frame(&mut self, gpu: &Gpu, _: &Frame) -> Result<()> {
+    fn frame(&mut self, gpu: &Gpu, frame: &Frame) -> Result<()> {
         if self.decoder.is_none() {
             self.wake()?;
         }
         let Some(d) = &self.decoder else { return Ok(()) };
         if !d.tick()? || d.frame.get() == self.shown {
+            self.pace.waits();
+            return Ok(());
+        }
+        // The film may run faster or slower than it was made.
+        let speed = (self.adjust.speed as f64 / 100.0).max(0.1);
+        let at = d.at.get() / speed;
+        let step = 1.0 / frame.fps as f64;
+        let gap = d.gap.get() / speed;
+        if self.shown > 0 && !self.pace.wants(at, step) {
+            self.shown = d.frame.get();
+            self.pace.waits();
             return Ok(());
         }
         unsafe {
@@ -245,11 +314,17 @@ impl Wallpaper for Video {
             d.engine.TransferVideoFrame(&self.surface.texture()?, Some(&src), &dst, Some(&black))?;
             self.shown = d.frame.get();
         }
-        self.surface.present(gpu)
+        self.surface.present(gpu)?;
+        self.pace.shown(at);
+        // Skipped pictures are not worth waking up for.
+        let skipped = if gap > 0.0 { (step * 0.75 / gap).floor() } else { 0.0 };
+        self.pace.came(gap * (skipped + 1.0));
+        Ok(())
     }
 
     fn set_paused(&mut self, paused: bool, _: bool) {
         self.playing = !paused;
+        self.pace.last = None;
         self.wish();
     }
 
@@ -259,6 +334,10 @@ impl Wallpaper for Video {
         self.shown = 0;
         self.wish();
         Ok(())
+    }
+
+    fn next(&self) -> Option<Instant> {
+        self.pace.next
     }
 
     fn ready(&self) -> bool {
@@ -281,6 +360,36 @@ impl Wallpaper for Video {
 
 impl Drop for Video {
     fn drop(&mut self) {
+        log::debug!("{}: {} of {} pictures at the wrong moment", self.path.display(), self.pace.uneven, self.pace.count);
         self.rest();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fast_films_lose_every_second_picture() {
+        let shown = |film: f64, cap: f64| {
+            let mut p = Pace::default();
+            let all = (0..120).map(|i| i as f64 / film).filter(|&at| {
+                let yes = p.wants(at, 1.0 / cap);
+                if yes {
+                    p.shown(at);
+                }
+                yes
+            });
+            let all: Vec<f64> = all.collect();
+            let gaps: Vec<f64> = all.windows(2).map(|w| w[1] - w[0]).collect();
+            assert!(gaps.iter().all(|g| (g - gaps[0]).abs() < 1e-6), "{film} at {cap}: {gaps:?}");
+            (1.0 / gaps[0]).round()
+        };
+        assert_eq!(shown(60.0, 30.0), 30.0);
+        assert_eq!(shown(59.94, 30.0), 30.0);
+        assert_eq!(shown(30.0, 30.0), 30.0);
+        assert_eq!(shown(24.0, 30.0), 24.0);
+        assert_eq!(shown(60.0, 15.0), 15.0);
+        assert_eq!(shown(60.0, 144.0), 60.0);
     }
 }

@@ -10,6 +10,7 @@ mod config;
 mod engine;
 mod extras;
 mod genie;
+mod glass;
 mod geom;
 mod governor;
 mod gpu;

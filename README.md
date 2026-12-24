@@ -68,8 +68,9 @@ The wallpapers come from [MotionBGs](https://motionbgs.com). Your PC downloads t
 
 All of this is off until you turn it on, and turning it off brings back what you had.
 
-- **Taskbar** (Windows 11): clear, blurred or tinted, with a color you choose or one from the wallpaper. Tinted, it can also float with round corners.
-- **App windows**: colored borders and title bars, corner shape, see-through windows that are not in use, and minimized windows that pour into the taskbar.
+- **Taskbar** (Windows 11): clear, blurred, tinted or liquid glass, with a color you choose or one from the wallpaper. Tinted or glass, it can also float with round corners.
+- **App windows**: colored borders, colored or liquid glass title bars, corner shape and see-through windows that are not in use. Windows pour into the taskbar when minimized, rise out of it when restored and glide when maximized, at the speed you choose.
+- **Liquid glass**: bends and frosts what is really behind it, live. You choose how much it bends, frosts and tints. Title bars that an app draws itself, as Chrome, Discord and Explorer do, stay as they are.
 - **Accent color and lock screen** follow the wallpaper.
 - **Keyboard and PC lights** follow it too, through [OpenRGB](https://openrgb.org) with its server turned on.
 
@@ -93,7 +94,7 @@ Also included: a different wallpaper per monitor or one across all of them, soun
 - Clicks and keyboard in web wallpapers. Mouse movement works.
 - Browsing the Steam Workshop, a wallpaper editor, and rules per app.
 - Styling the Start menu.
-- Blur on a floating taskbar. Windows blurs the whole bar or nothing.
+- Blur on a floating taskbar. Windows blurs the whole bar or nothing. Liquid glass can float.
 
 ## Command line
 
@@ -139,7 +140,7 @@ cargo build --release --workspace
 cargo test --workspace
 ```
 
-`src/engine.rs` is the render loop, `src/governor.rs` decides who may draw, `src/render/` has one file per kind of wallpaper, and `src/platform/desktop.rs` gets windows behind the icons. `src/shell.rs` looks after windows and colors, and `taskbar/` is the library that runs in Explorer.
+`src/engine.rs` is the render loop, `src/governor.rs` decides who may draw, `src/render/` has one file per kind of wallpaper, and `src/platform/desktop.rs` gets windows behind the icons. `src/shell.rs` looks after windows and colors, `src/genie.rs` animates them, `src/glass.rs` makes the glass, and `taskbar/` is the library that runs in Explorer.
 
 ## License
 

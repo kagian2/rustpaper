@@ -224,6 +224,8 @@ pub fn run(config: Config) -> Result<()> {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         // Games and apps come first on the CPU too.
         let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+        // This thread does little, but has to do it on time.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     let timer = unsafe {
         CreateWaitableTimerExW(None, None, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)?
@@ -528,6 +530,7 @@ impl Engine {
         shell::wish(shell::Wish {
             taskbar: t.clone(),
             windows: w.clone(),
+            glass: self.config.glass.clone(),
             color: self.color.as_ref().and_then(|c| c.1),
             picture: self.still.clone(),
         });
@@ -1098,10 +1101,11 @@ fn draw(gpu: &Gpu, s: &mut Screen, fps: u32, epoch: Instant, cursor: Option<(i32
     let bands = audio::bands();
     let Some(w) = &mut s.wallpaper else { return Ok(()) };
     w.frame(gpu, &Frame { time: s.clock, fps, cursor, audio: &bands })?;
+    let next = w.next();
     s.drawn = true;
     s.frames += 1;
     let step = 1.0 / fps as f64;
     let beat = (now.duration_since(epoch).as_secs_f64() / step + 0.5).floor() + 1.0;
-    s.due = epoch + Duration::from_secs_f64(beat * step);
+    s.due = next.unwrap_or(epoch + Duration::from_secs_f64(beat * step));
     Ok(())
 }

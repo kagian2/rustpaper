@@ -281,14 +281,14 @@ input[type=color]::-webkit-color-swatch { border: 1px solid var(--line); border-
     </section>
     <section class="card">
       <h2>Taskbar</h2>
-      <label class="row">Style <select data-key="taskbar.style"><option value="off">Windows default</option><option value="clear">Clear</option><option value="blur">Blur</option><option value="tint">Tint</option></select></label>
+      <label class="row">Style <select data-key="taskbar.style"><option value="off">Windows default</option><option value="clear">Clear</option><option value="blur">Blur</option><option value="tint">Tint</option><option value="glass">Liquid glass</option></select></label>
       <div data-if="taskbar.style off">
         <label class="row">Color from the wallpaper <input type="checkbox" data-auto="taskbar.color"></label>
         <label class="row">Color <input type="color" data-own="taskbar.color"></label>
-        <label class="slide"><span>Color strength <output class="num"></output></span><input type="range" min="0" max="100" step="5" data-key="taskbar.opacity" data-unit="%"></label>
+        <div data-if="taskbar.style glass"><label class="slide"><span>Color strength <output class="num"></output></span><input type="range" min="0" max="100" step="5" data-key="taskbar.opacity" data-unit="%"></label></div>
         <div data-if="taskbar.style blur clear">
         <label class="slide"><span>Space around it <output class="num"></output></span><input type="range" min="0" max="16" data-key="taskbar.margin" data-unit=" px" data-zero="None"></label>
-        <label class="slide"><span>Corners <output class="num"></output></span><input type="range" min="0" max="24" data-key="taskbar.radius" data-unit=" px" data-zero="Square"></label>
+        <label class="slide"><span>Corners <output class="num"></output></span><input type="range" min="0" max="30" data-key="taskbar.radius" data-unit=" px" data-zero="Square"></label>
         </div>
         <label class="row">Default style behind maximized windows <input type="checkbox" data-key="taskbar.solid"></label>
       </div>
@@ -297,13 +297,21 @@ input[type=color]::-webkit-color-swatch { border: 1px solid var(--line); border-
     <section class="card">
       <h2>App windows</h2>
       <label class="row">Colored borders <input type="checkbox" data-key="windows.borders"></label>
-      <label class="row">Colored title bars <input type="checkbox" data-key="windows.titles"></label>
+      <label class="row">Title bars <select data-key="windows.titles"><option value="off">Windows default</option><option value="color">Colored</option><option value="glass">Liquid glass</option></select></label>
       <label class="row">Color from the wallpaper <input type="checkbox" data-auto="windows.color"></label>
       <label class="row">Color <input type="color" data-own="windows.color"></label>
       <label class="row">Corners <select data-key="windows.corners"><option value="default">Windows default</option><option value="round">Round</option><option value="small">Slightly round</option><option value="square">Square</option></select></label>
       <label class="slide"><span>Opacity of windows not in use <output class="num"></output></span><input type="range" min="40" max="100" step="5" data-key="windows.fade" data-unit="%"></label>
-      <label class="row">Windows pour into the taskbar when minimized <input type="checkbox" data-key="windows.minimize"></label>
+      <label class="row">Animate minimize, restore and maximize <input type="checkbox" data-key="windows.animate"></label>
+      <label class="slide"><span>Animation speed <output class="num"></output></span><input type="range" min="40" max="200" step="10" data-key="windows.speed" data-unit="%"></label>
       <p class="hint">Apps that draw their own title bar keep its color. Apps running as administrator stay as they are.</p>
+    </section>
+    <section class="card" id="glasscard">
+      <h2>Glass on the desktop</h2>
+      <label class="slide"><span>Frost <output class="num"></output></span><input type="range" min="0" max="100" step="5" data-key="glass.frost" data-unit="%" data-zero="Clear"></label>
+      <label class="slide"><span>Bend <output class="num"></output></span><input type="range" min="0" max="100" step="5" data-key="glass.bend" data-unit="%" data-zero="Flat"></label>
+      <label class="slide"><span>Tint <output class="num"></output></span><input type="range" min="0" max="90" step="5" data-key="glass.tint" data-unit="%" data-zero="None"></label>
+      <p class="hint">For the taskbar and title bars set to liquid glass. It bends what is really behind them.</p>
     </section>
     <section class="card">
       <h2>Match the wallpaper</h2>
@@ -458,9 +466,9 @@ input[type=color]::-webkit-color-swatch { border: 1px solid var(--line); border-
   <div class="step" hidden>
     <h2>Dress up Windows</h2><p>All of it is off until you turn it on, and turning it off brings back what you had</p>
     <div class="card">
-      <label class="row">Taskbar <select data-key="taskbar.style"><option value="off">Windows default</option><option value="clear">Clear</option><option value="blur">Blur</option><option value="tint">Tint</option></select></label>
+      <label class="row">Taskbar <select data-key="taskbar.style"><option value="off">Windows default</option><option value="clear">Clear</option><option value="blur">Blur</option><option value="tint">Tint</option><option value="glass">Liquid glass</option></select></label>
       <label class="row">Colored window borders <input type="checkbox" data-key="windows.borders"></label>
-      <label class="row">Windows pour into the taskbar when minimized <input type="checkbox" data-key="windows.minimize"></label>
+      <label class="row">Animate minimize, restore and maximize <input type="checkbox" data-key="windows.animate"></label>
       <label class="row">Accent color from the wallpaper <input type="checkbox" data-key="windows.accent"></label>
       <label class="row">Wallpaper on the lock screen <input type="checkbox" data-key="windows.lock"></label>
       <label class="row">Keyboard and PC lights, through OpenRGB <input type="checkbox" data-key="general.lights"></label>
@@ -1063,7 +1071,15 @@ for (const input of $$('[data-key]')) {
     // Looks follow the slider right away.
     if (section === 'look') { state.config.look[key] = value(); drawLook(); }
   };
-  input.onchange = () => send({ do: 'change', section, key, value: value() });
+  input.onchange = () => {
+    send({ do: 'change', section, key, value: value() });
+    // Glass is all about its edge, so it starts as a floating bar.
+    const bar = state.config.taskbar;
+    if (input.dataset.key === 'taskbar.style' && value() === 'glass' && !bar.margin && !bar.radius) {
+      send({ do: 'change', section, key: 'margin', value: 5 });
+      send({ do: 'change', section, key: 'radius', value: 22 });
+    }
+  };
 }
 
 /* Shortcuts: click one, then press the keys. */

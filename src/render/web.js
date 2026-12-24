@@ -11,7 +11,8 @@
     if (paused) return;
     const step = 1000 / fps;
     if (now - last >= step - 1.5) {
-      last = now - ((now - last) % step);
+      // Keeps the beat; an early frame must not bring the next one early too.
+      last = Math.max(last + step, now - step);
       const due = [...queue.values()];
       queue.clear();
       for (const f of due) { try { f(now); } catch (e) { reportError(e); } }

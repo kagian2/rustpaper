@@ -64,6 +64,18 @@ pub fn power_source() -> PowerSource {
     }
 }
 
+/// The window in use. Tests name one with `RUSTPAPER_FRONT`, as they cannot
+/// and should not take the keyboard from the user.
+pub fn front() -> HWND {
+    static NAMED: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("RUSTPAPER_FRONT").ok());
+    unsafe {
+        match &*NAMED {
+            Some(n) => FindWindowW(None, &windows_core::HSTRING::from(n)).unwrap_or_default(),
+            None => GetForegroundWindow(),
+        }
+    }
+}
+
 pub fn class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };

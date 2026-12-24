@@ -344,6 +344,13 @@ impl Wallpaper for Clip {
         Ok(())
     }
 
+    fn next(&self) -> Option<std::time::Instant> {
+        match &self.player {
+            Player::Windows(v) => v.next(),
+            _ => None,
+        }
+    }
+
     fn ready(&self) -> bool {
         // mpv does not say; the caller has a time limit.
         matches!(&self.player, Player::Windows(v) if v.ready())
