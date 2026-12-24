@@ -349,7 +349,7 @@ impl Video {
             }
             return Ok(false);
         };
-        if new.first().is_none_or(|first| at + 0.001 < first) {
+        if !new.runs() && new.first().is_none_or(|first| at + 0.001 < first) {
             return Ok(false);
         }
         r.play(self.id, None);
@@ -632,6 +632,41 @@ mod tests {
                 (cpu() - before) / secs * 100.0, (b.0 - a.0) as f64 / secs, (b.1 - a.1) as f64 / secs, b.2 - a.2, b.3 * 1000.0
             );
         }
+    }
+
+    /// Two screens with the short film `RP_FILM` both go over to one copy.
+    #[test]
+    #[ignore]
+    fn two_screens_share_a_copy() {
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        let film = PathBuf::from(std::env::var("RP_FILM").unwrap());
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap() };
+        let gpu = Gpu::new().unwrap();
+        fit::configure(true);
+        let mut all: Vec<Video> = [(1920, 1080), (2560, 1440)].map(|size: (u32, u32)| {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0), windows_core::w!("STATIC"), None, WS_POPUP, 0, 0, size.0 as i32, size.1 as i32, None, None, None, None,
+                )
+            };
+            Video::new(&gpu, hwnd.unwrap(), size, &film, Fit::Cover).unwrap()
+        }).into();
+        let run = |all: &mut Vec<Video>, secs: u64| {
+            let began = Instant::now();
+            while began.elapsed() < Duration::from_secs(secs) {
+                for v in all.iter_mut() {
+                    v.frame(&gpu, &Frame { time: 0.0, fps: 30, cursor: None, audio: &crate::audio::SILENCE }).unwrap();
+                }
+                std::thread::sleep(ASK);
+            }
+        };
+        run(&mut all, 1);
+        std::thread::spawn(fit::make_all).join().unwrap();
+        run(&mut all, 14);
+        let Film::Reel(a, _) = &all[0].film else { panic!("no reel") };
+        assert!(matches!(&all[1].film, Film::Reel(b, _) if Rc::ptr_eq(a, b)));
+        assert!(all.iter().all(|v| v.file != film && v.file == all[0].file && v.shown > 0));
+        println!("{} uneven of {}", all[0].pace.uneven + all[1].pace.uneven, all[0].pace.count + all[1].pace.count);
     }
 
     /// The same picture of `RP_FILM` from the media engine, from the reel and

@@ -320,6 +320,11 @@ impl Reel {
         at - if at >= i.round { i.round } else { i.before }
     }
 
+    /// Another screen shows it already.
+    pub fn runs(&self) -> bool {
+        self.count.get() > 0
+    }
+
     /// The time the file gives its first picture.
     pub fn start(&self) -> f64 {
         self.inbox.lock().unwrap().start
@@ -352,6 +357,7 @@ impl Reel {
         let playing = self.playing.borrow().values().any(|p| *p);
         let first = self.count.get() == 0;
         if !playing && !first {
+            self.dry.set(None);
             self.next.set(Some(now + Duration::from_millis(100)));
             return Ok(self.count.get());
         }

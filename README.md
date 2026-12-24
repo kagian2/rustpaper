@@ -9,6 +9,7 @@ Live wallpapers for Windows that stay off your GPU. A 5 MB program, written in R
 - **Covered means stopped.** Each monitor is checked on its own. When windows hide the desktop, that wallpaper stops drawing completely, even if it takes several windows side by side to cover it.
 - **Shaders get a budget.** RustPaper times every shader on the GPU. If one would use more than 10% (you choose the number), it lowers its own resolution, then its frame rate.
 - **Video stays on the GPU.** Frames are decoded by the video engine and go straight to the screen.
+- **Films get to fit your screen.** Once, while you are away, RustPaper makes a copy of the 4K film that is playing with exactly the pixels your monitor has. It looks the same and takes far less to decode. The original stays, the copies get 3 GB at most, and a switch in the settings turns it off.
 - **One file, one decoder.** The same video on two monitors is decoded once, and a video hidden for 20 seconds gives its decoder memory back to your game.
 - **Games come first.** It asks Windows for the lowest GPU priority and pauses for fullscreen apps, a locked PC or a sleeping display.
 - **Still images are drawn once.** After that they cost nothing.
