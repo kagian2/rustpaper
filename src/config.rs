@@ -30,6 +30,7 @@ pub struct Config {
     pub island: Island,
     pub picker: Picker,
     pub taskbar: Taskbar,
+    pub dock: Dock,
     pub switcher: Switcher,
     pub start: Start,
     pub windows: Windows,
@@ -179,7 +180,7 @@ pub enum Bar {
     Blur,
     /// Liquid glass; see [`Glass`].
     Glass,
-    /// A dark bar that floats above the edge.
+    /// Our own instead: a small pill of large icons, see [`struct@Dock`].
     Dock,
 }
 
@@ -254,6 +255,47 @@ pub struct Taskbar {
     pub music: bool,
 }
 
+/// Our own bar of apps, for [`Bar::Dock`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Dock {
+    /// Of the icons, in units of 1/96 inch.
+    pub size: u32,
+    /// How large the one under the mouse gets, in percent.
+    pub grow: u32,
+    pub hide: Hide,
+    pub tray: Tray,
+    /// Programs that are always there, the way `icons.rs` names them. Empty
+    /// is the same as on Windows' taskbar.
+    pub pins: Vec<String>,
+}
+
+impl Default for Dock {
+    fn default() -> Self {
+        Self { size: 52, grow: 145, hide: Hide::Edge, tray: Tray::Corner, pins: Vec::new() }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Hide {
+    /// It comes when the mouse is at the edge of the screen.
+    #[default]
+    Edge,
+    /// It is there until a window needs the room.
+    Covered,
+}
+
+/// The second, small pill: sound, network, small icons and the time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tray {
+    #[default]
+    Corner,
+    Beside,
+    Off,
+}
+
 /// Our own Alt+Tab.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -312,7 +354,7 @@ pub struct Windows {
     /// Windows move into the taskbar and out of it, and glide when maximized.
     pub animate: bool,
     pub motion: Flow,
-    /// How fast, in percent.
+    /// How fast everything of ours moves, in percent.
     pub speed: u32,
     /// Windows' accent color and lock screen follow the wallpaper.
     pub accent: bool,

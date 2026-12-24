@@ -69,10 +69,12 @@ The wallpapers come from [MotionBGs](https://motionbgs.com). Your PC downloads t
 
 All of this is off until you turn it on, and turning it off brings back what you had.
 
-- **Taskbar** (Windows 11): clear, blurred, tinted, liquid glass or a dark dock that floats above the edge, with a color you choose or one from the wallpaper. It can also show the song that is playing: click to pause, scroll for the next one.
-- **App windows**: colored borders, colored or glass title bars, corner shape and see-through windows that are not in use. Windows shrink or pour into the taskbar when minimized, at the speed you choose and the full refresh rate of the screen. File Explorer can be see-through. Programs that run as administrator keep the animations of Windows.
-- **Alt+Tab**: live pictures of all windows in one panel, the last used first, also above borderless games. Minimized windows show their last picture. A short tap switches at once. The arrow keys and the mouse choose too, and Delete closes a window.
-- **Start menu**: a clock, the date and twelve programs, on the Windows key. Type to find any other, Enter starts it, a right click pins it. A taskbar that hides itself stays in sight while the menu is open. The Start button still opens the one of Windows.
+- **Taskbar** (Windows 11): clear, blurred, tinted or liquid glass, with a color you choose or one from the wallpaper. It can also show the song that is playing: click to pause, scroll for the next one.
+- **Dock**, instead of the taskbar: a pill in the middle that is just as wide as its large icons, which grow under the mouse. Tray icons, network, sound and the time have a small pill of their own. It starts with the programs you pinned in Windows. Drag to reorder, middle click for another window, right click for the rest. It hides until the mouse reaches the edge, or until nothing covers it.
+- **App windows**: colored borders, colored or glass title bars, corner shape and see-through windows that are not in use. Windows shrink or pour into the taskbar when minimized, at the full refresh rate of the screen. File Explorer can be see-through. Programs that run as administrator keep the animations of Windows.
+- **Alt+Tab**: live pictures of all windows in one panel on the main monitor, the last used first, also above borderless games. Tab and the arrow keys choose, a click goes straight to a window, and Delete closes one. A short tap switches at once.
+- **Start menu**: a clock, the date and twelve programs, on the Windows key and the main monitor. Type to find any other; Enter starts it, Ctrl+Shift+Enter as administrator. Middle click pins, right click opens the folder, runs as administrator or uninstalls. Your name has account settings, lock, switch user and sign out. Hold Shift for a restart into recovery. The Start button still opens the one of Windows.
+- **One speed for every animation**, from half to three times as fast. Keys work at once, also while something still moves.
 - **Glass**: the taskbar frosts and magnifies what is really behind it, live, and you choose how much. Title bars get the frosted glass of Windows, which costs the graphics card next to nothing. Title bars that an app draws itself, as Chrome, Discord and Explorer do, stay as they are.
 - **Accent color and lock screen** follow the wallpaper.
 - **Keyboard and PC lights** follow it too, through [OpenRGB](https://openrgb.org) with its server turned on.
@@ -98,7 +100,7 @@ Also included: a different wallpaper per monitor or one across all of them, soun
 - Wallpaper Engine **scene** and application wallpapers. Scenes use a private format and are a large part of its Workshop.
 - Clicks and keyboard in web wallpapers. Mouse movement works.
 - Browsing the Steam Workshop, a wallpaper editor, and rules per app.
-- Styling the Start menu.
+- Styling Windows' own Start menu.
 - Blur on a floating taskbar. Windows blurs the whole bar or nothing. Liquid glass can float.
 
 ## Command line
@@ -145,7 +147,7 @@ cargo build --release --workspace
 cargo test --workspace
 ```
 
-`src/engine.rs` is the render loop, `src/governor.rs` decides who may draw, `src/render/` has one file per kind of wallpaper, and `src/platform/desktop.rs` gets windows behind the icons. `src/shell.rs` looks after windows and colors, `src/genie.rs` animates them, `src/glass.rs` makes the glass, `src/switcher.rs`, `src/start.rs` and `src/strip.rs` are Alt+Tab, the Start menu and the song on the taskbar, `src/tap.rs` listens for their keys, and `taskbar/` is the library that runs in Explorer.
+`src/engine.rs` is the render loop, `src/governor.rs` decides who may draw, `src/render/` has one file per kind of wallpaper, and `src/platform/desktop.rs` gets windows behind the icons. `src/shell.rs` looks after windows and colors, `src/genie.rs` animates them, `src/glass.rs` makes the glass, `src/switcher.rs`, `src/start.rs`, `src/dock.rs` and `src/strip.rs` are Alt+Tab, the Start menu, the dock and the song on the taskbar, `src/tray.rs` collects the tray icons for the dock, `src/tap.rs` listens for their keys, and `taskbar/` is the library that runs in Explorer.
 
 ## License
 

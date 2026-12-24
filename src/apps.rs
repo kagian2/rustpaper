@@ -152,6 +152,47 @@ fn open(what: &str, with: &str) -> Result<()> {
     Ok(())
 }
 
+/// Uninstall any program, by its name and id in the Start menu. Where we do
+/// not know how, Windows shows its own list.
+pub fn remove(name: &str, id: &str) {
+    let (name, id) = (name.to_string(), id.to_string());
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let result = (|| {
+            // Only Store apps have a `!` in there.
+            if let Some((family, _)) = id.trim_start_matches("shell:AppsFolder\\").split_once('!') {
+                let all = PackageManager::new()?.FindPackagesByUserSecurityIdPackageFamilyName(&HSTRING::new(), &HSTRING::from(family))?;
+                let package = all.into_iter().next().context("no such package")?.Id()?.FullName()?;
+                let done = PackageManager::new()?.RemovePackageAsync(&package)?.join()?;
+                let e = done.ExtendedErrorCode()?;
+                ensure!(e.is_ok(), "{}", e.message());
+                return Ok(());
+            }
+            let all = uninstallers();
+            let command = known(&all, &name).context("no uninstaller by that name")?;
+            let (exe, args) = split(command).context("an odd uninstaller")?;
+            open(exe, args)
+        })();
+        if let Err(e) = result {
+            log::info!("uninstalling {name}: {e:#}");
+            let _ = open("ms-settings:appsfeatures", "");
+        }
+    });
+}
+
+/// The uninstaller of a program: under its very name, or with a version after.
+fn known<'a>(all: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    let name = name.to_lowercase();
+    let versioned = |n: &str| {
+        let rest = n.to_lowercase().strip_prefix(&name)?.trim_start().trim_start_matches(['(', 'v']).chars().next()?;
+        rest.is_ascii_digit().then_some(())
+    };
+    let exact = all.iter().find(|e| e.0.to_lowercase() == name);
+    exact.or_else(|| all.iter().find(|e| versioned(&e.0).is_some())).map(|e| e.1.as_str())
+}
+
 /// Uninstall one of them, in the background. Wallpapers in `ours` that live in
 /// its folders move out first.
 pub fn uninstall(id: &str, ours: Vec<String>) {
@@ -243,6 +284,12 @@ pub fn translucent_runs() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_right_uninstaller() {
+        let all = [("Steamless Tool", "a"), ("OBS Studio 32", "b"), ("Steam", "c")].map(|(a, b)| (a.to_string(), b.to_string()));
+        assert_eq!((known(&all, "steam"), known(&all, "OBS Studio"), known(&all, "Steaml")), (Some("c"), Some("b"), None));
+    }
 
     #[test]
     fn splits_uninstall_commands() {

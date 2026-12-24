@@ -5,7 +5,7 @@
 //! windows; here only the panel behind them is drawn, while something moves.
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     collections::HashMap,
     sync::{
         LazyLock, Mutex, Once,
@@ -164,6 +164,17 @@ fn order(there: &[(isize, bool)], recent: &[isize]) -> Vec<isize> {
 
 /// Windows one can switch to, the last used first.
 fn windows() -> Vec<HWND> {
+    let all: Vec<(isize, bool)> = shown().into_iter().map(|h| (h.0 as isize, unsafe { odd(h) })).collect();
+    RECENT.with_borrow(|r| order(&all, r)).into_iter().map(|h| HWND(h as _)).collect()
+}
+
+/// Its place among other windows says nothing about when it was used.
+unsafe fn odd(h: HWND) -> bool {
+    unsafe { IsIconic(h).as_bool() || GetWindowLongPtrW(h, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 }
+}
+
+/// Every window with a place on the taskbar, from front to back.
+pub fn shown() -> Vec<HWND> {
     unsafe extern "system" fn each(hwnd: HWND, out: LPARAM) -> BOOL {
         unsafe {
             if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) == 0 {
@@ -179,31 +190,26 @@ fn windows() -> Vec<HWND> {
                 && (ex.contains(WS_EX_APPWINDOW) || !owned && !ex.contains(WS_EX_NOACTIVATE))
                 && !matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd");
             if wanted {
-                let odd = IsIconic(hwnd).as_bool() || ex.contains(WS_EX_TOPMOST);
-                (*(out.0 as *mut Vec<(isize, bool)>)).push((hwnd.0 as isize, odd));
+                (*(out.0 as *mut Vec<HWND>)).push(hwnd);
             }
         }
         true.into()
     }
-    let mut all = Vec::<(isize, bool)>::new();
+    let mut all = Vec::<HWND>::new();
     unsafe {
         let _ = EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize));
     }
-    RECENT.with_borrow(|r| order(&all, r)).into_iter().map(|h| HWND(h as _)).collect()
+    all
 }
 
-/// The monitor being used. The desktop reaches over all of them, and what is
-/// minimized is on none, so then it is the one with the mouse.
+/// Always the main monitor, wherever the window in use is. Only tests may show
+/// it elsewhere, beside the window they brought.
 fn screen(front: HWND) -> HMONITOR {
     unsafe {
-        let mut r = RECT::default();
-        let _ = GetWindowRect(front, &mut r);
-        let there = IsWindowVisible(front).as_bool() && !IsIconic(front).as_bool() && r.right > r.left && r.bottom > r.top;
-        if there && !matches!(class_name(front).as_str(), "Progman" | "WorkerW") {
-            return MonitorFromWindow(front, MONITOR_DEFAULTTONEAREST);
+        if cfg!(test) || platform::tested() {
+            return MonitorFromWindow(front, MONITOR_DEFAULTTOPRIMARY);
         }
-        let (x, y) = platform::cursor().unwrap_or_default();
-        MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTOPRIMARY)
+        MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY)
     }
 }
 
@@ -339,16 +345,10 @@ struct Shown {
     seen: Spring,
 }
 
-#[derive(Default)]
-struct Mouse {
-    moved: Option<(f32, f32)>,
-    clicked: bool,
-    wheel: i32,
-}
-
 thread_local! {
-    /// What the mouse did since this was last looked at.
-    static MOUSE: RefCell<Mouse> = RefCell::default();
+    /// Where the mouse clicked since this was last looked at. It only ever
+    /// takes a window; the keys alone move the light.
+    static CLICK: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
 }
 
 fn title(h: HWND) -> String {
@@ -406,9 +406,7 @@ impl Shown {
                     let clip = make3.CreateRectangleClip().ok()?;
                     round(&clip, wide, tall, 8.0 * scale / k).ok()?;
                     holder.SetClip(&clip).ok()?;
-                    if IsIconic(*window).as_bool() {
-                        holder.cast::<IDCompositionVisual3>().ok()?.SetOpacity2(0.6).ok()?;
-                    }
+
                     holder.AddVisual(&live.visual, true, None).ok()?;
                     layer.root.AddVisual(&holder, true, &layer.back).ok()?;
                     Some(live)
@@ -652,9 +650,7 @@ fn session(
     let mut stale = true;
     let mut last = Instant::now();
     let mut moving = true;
-    MOUSE.take();
-    // Where the mouse happens to be when it opens is no choice.
-    let mut still = platform::cursor();
+    CLICK.take();
     // A button may be down from before, in a game.
     let mut pressed = true;
     loop {
@@ -687,20 +683,10 @@ fn session(
             }
             moving = true;
         }
-        let mouse = MOUSE.take();
-        // Fine wheels send parts of a step.
-        MOUSE.with_borrow_mut(|m| m.wheel = mouse.wheel % 120);
+        let click = CLICK.take();
         if let Some(s) = shown.as_ref().filter(|_| visible && !stale) {
-            let turns = (mouse.wheel / 120) as i64;
-            if turns != 0 {
-                at = (at - turns).rem_euclid(all.len() as i64);
-                moving = true;
-            }
-            let over = mouse.moved.filter(|_| mouse.clicked || platform::cursor() != still).and_then(|m| s.under(m));
-            if let Some(i) = over {
-                moving |= at != i as i64;
-                at = i as i64;
-                done |= mouse.clicked;
+            if let Some(i) = click.and_then(|c| s.under(c)) {
+                return all.get(i).copied();
             }
             // A click beside the panel. Only a hook would tell at once, and
             // that would slow down the mouse everywhere.
@@ -745,7 +731,6 @@ fn session(
                 log::debug!("switcher: {} windows, ready after {:?}", all.len(), began.elapsed());
             }
             stale = false;
-            still = platform::cursor();
             moving = true;
             last = Instant::now();
             // Keys that came meanwhile.
@@ -768,7 +753,6 @@ fn session(
             raise(hwnd);
             log::debug!("switcher: there after {:?}", began.elapsed());
             visible = true;
-            still = platform::cursor();
             last = Instant::now();
         }
         moving |= s.load_icons();
@@ -820,9 +804,7 @@ fn belongs(window: HWND, to: HWND) -> bool {
 extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let point = || ((lp.0 & 0xffff) as i16 as f32, (lp.0 >> 16 & 0xffff) as i16 as f32);
     match msg {
-        WM_MOUSEMOVE => MOUSE.with_borrow_mut(|m| m.moved = Some(point())),
-        WM_LBUTTONUP => MOUSE.with_borrow_mut(|m| (m.moved, m.clicked) = (Some(point()), true)),
-        WM_MOUSEWHEEL => MOUSE.with_borrow_mut(|m| m.wheel += (wp.0 >> 16) as i16 as i32),
+        WM_LBUTTONUP => CLICK.set(Some(point())),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }

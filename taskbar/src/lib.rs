@@ -31,7 +31,7 @@ use xaml::*;
 const CLASS: GUID = GUID::from_u128(0x7d1c9a52_4f0e_4b7b_9b0e_5f2a6c1d8e10);
 /// Raise the number with every change to this library: Explorer keeps the old
 /// one until it restarts, and the new one works beside it.
-const WINDOW: PCWSTR = w!("RustPaperTaskbar10");
+const WINDOW: PCWSTR = w!("RustPaperTaskbar11");
 
 /// Properties changed by the last style, and the first refusal: step and code.
 static DONE: AtomicU64 = AtomicU64::new(0);
@@ -58,7 +58,7 @@ pub unsafe extern "system" fn enter(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
     unsafe {
         if code >= 0 && lp.0 != 0 {
             let m = &*(lp.0 as *const CWPSTRUCT);
-            if m.message == RegisterWindowMessageW(w!("RustPaperTaskbarEnter10")) && !ENTERED.swap(true, SeqCst) {
+            if m.message == RegisterWindowMessageW(w!("RustPaperTaskbarEnter11")) && !ENTERED.swap(true, SeqCst) {
                 std::thread::spawn(|| {
                     if connect().is_none() {
                         ENTERED.store(false, SeqCst);
@@ -169,7 +169,7 @@ fn service_() -> Option<IVisualTreeService2> {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Style {
-    /// `clear`, `tint` or `blur`.
+    /// `clear`, `tint`, `blur`, or `gone` when RustPaper shows its own.
     mode: String,
     /// `#AARRGGBB`.
     color: String,
@@ -183,7 +183,7 @@ impl Style {
         let mut parts = text.split(';');
         let (mode, color) = (parts.next()?.to_string(), parts.next()?.to_string());
         let hex = color.strip_prefix('#')?;
-        if !matches!(mode.as_str(), "clear" | "tint" | "blur") || hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !matches!(mode.as_str(), "clear" | "tint" | "blur" | "gone") || hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
         let mut number = || parts.next()?.parse::<u32>().ok().map(|n| n.min(40));
@@ -379,6 +379,9 @@ fn blur(style: Option<&Style>) {
 
 fn dress(shape: &mut Shape, style: &Style) -> usize {
     let Some(s) = service_() else { return 0 };
+    if style.mode == "gone" {
+        return undress(shape);
+    }
     let panel = shape.panel;
     let mut put = |name, value| set(&s, shape, name, value).is_some() as usize;
     if !panel {
@@ -419,6 +422,10 @@ fn restyle(new: Option<Style>) -> usize {
     }) else {
         return 0;
     };
+    let gone = |s: &Option<Style>| s.as_ref().is_some_and(|s| s.mode == "gone");
+    if gone(&before) && !gone(&new) {
+        back();
+    }
     if blurs(&new) || blurs(&before) {
         blur(new.as_ref().filter(|s| s.mode == "blur"));
     }
@@ -434,6 +441,22 @@ fn restyle(new: Option<Style>) -> usize {
         }
     });
     done
+}
+
+/// Show the taskbar again that RustPaper hid.
+fn back() {
+    unsafe {
+        // RustPaper has a window of that name too; only Explorer's counts.
+        let mut last = None;
+        while let Ok(bar) = FindWindowExW(None, last, w!("Shell_TrayWnd"), None) {
+            let mut process = 0;
+            GetWindowThreadProcessId(bar, Some(&mut process));
+            if process == windows::Win32::System::Threading::GetCurrentProcessId() {
+                let _ = ShowWindowAsync(bar, SW_SHOWNOACTIVATE);
+            }
+            last = Some(bar);
+        }
+    }
 }
 
 /// Where RustPaper sends the style.

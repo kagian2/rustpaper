@@ -212,6 +212,43 @@ pub fn exclusive_game() -> bool {
     unsafe { matches!(SHQueryUserNotificationState(), Ok(QUNS_RUNNING_D3D_FULL_SCREEN)) }
 }
 
+/// Windows' own taskbar on the main monitor. Ours takes its name while it
+/// shows the dock, see `tray.rs`.
+pub fn taskbar() -> Option<HWND> {
+    let mut last = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, last, w!("Shell_TrayWnd"), None) } {
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(h, Some(&mut process)) };
+        if process != std::process::id() {
+            return Some(h);
+        }
+        last = Some(h);
+    }
+    None
+}
+
+/// Whether what one sees on a monitor is something that fills all of it, like
+/// a game. Maximized windows do not count.
+pub fn filled(monitor: RECT) -> bool {
+    unsafe extern "system" fn each(hwnd: HWND, out: LPARAM) -> BOOL {
+        unsafe {
+            let (m, found) = &mut *(out.0 as *mut (Rect, bool));
+            let Some(r) = opaque_rect(hwnd) else { return true.into() };
+            let (x, y) = ((m.l + m.r) / 2, (m.t + m.b) / 2);
+            if !(r.l..r.r).contains(&x) || !(r.t..r.b).contains(&y) {
+                return true.into();
+            }
+            *found = r.contains(*m) && !IsZoomed(hwnd).as_bool();
+            false.into()
+        }
+    }
+    let mut look = (Rect::from(monitor), false);
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut look as *mut _ as isize));
+    }
+    look.1
+}
+
 /// The weather and news button sits at the left end of the taskbar.
 pub fn widgets_left() -> bool {
     advanced(w!("TaskbarDa"), 1) != 0

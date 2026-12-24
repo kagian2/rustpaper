@@ -67,7 +67,7 @@ struct Bar {
 
 fn bar() -> Option<Bar> {
     unsafe {
-        let window = FindWindowW(w!("Shell_TrayWnd"), None).ok()?;
+        let window = platform::taskbar()?;
         let mut r = RECT::default();
         GetWindowRect(window, &mut r).ok()?;
         // Explorer takes it from the top while something fills the screen; ours

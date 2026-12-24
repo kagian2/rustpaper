@@ -5,7 +5,10 @@
 
 use std::{
     cell::RefCell,
-    sync::{Mutex, Once},
+    sync::{
+        Mutex, Once,
+        atomic::{AtomicU32, Ordering::SeqCst},
+    },
     time::{Duration, Instant},
 };
 
@@ -58,6 +61,18 @@ fn config() -> config::Island {
     CONFIG.lock().unwrap().clone().unwrap_or_default()
 }
 
+/// How fast everything of ours moves, in percent.
+static PACE: AtomicU32 = AtomicU32::new(100);
+
+pub fn set_pace(percent: u32) {
+    PACE.store(percent.clamp(50, 400), SeqCst);
+}
+
+/// 1 is as fast as usual.
+pub fn pace() -> f32 {
+    PACE.load(SeqCst) as f32 / 100.0
+}
+
 /// A value on a spring: quick, with a touch of overshoot.
 #[derive(Clone, Copy)]
 pub struct Spring {
@@ -72,11 +87,15 @@ impl Spring {
     }
 
     pub fn step(&mut self, seconds: f32) {
+        self.advance(seconds * pace());
+    }
+
+    fn advance(&mut self, seconds: f32) {
         // Small steps stay stable at any frame rate.
         let n = (seconds / 0.004).ceil().max(1.0);
         for _ in 0..n as u32 {
             let dt = seconds / n;
-            self.speed += ((self.to - self.at) * 330.0 - self.speed * 29.0) * dt;
+            self.speed += ((self.to - self.at) * 560.0 - self.speed * 39.0) * dt;
             self.at += self.speed * dt;
         }
         if (self.to - self.at).abs() < 0.002 && self.speed.abs() < 0.02 {

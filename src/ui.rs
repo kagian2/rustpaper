@@ -319,6 +319,15 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
     }
 }
 
+/// Have the settings window opened, from any thread.
+pub fn ask_settings() {
+    unsafe {
+        if let Ok(w) = FindWindowW(CONTROL_CLASS, None) {
+            let _ = PostMessageW(Some(w), WM_TRAY, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
+        }
+    }
+}
+
 unsafe fn menu(hwnd: HWND) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };

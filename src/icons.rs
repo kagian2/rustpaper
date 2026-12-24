@@ -4,7 +4,10 @@ use anyhow::{Result, ensure};
 use windows::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    Storage::EnhancedStorage::PKEY_AppUserModel_ID,
+    Storage::{
+        EnhancedStorage::{PKEY_AppUserModel_ID, PKEY_Link_TargetParsingPath},
+        Packaging::Appx::GetApplicationUserModelId,
+    },
     System::{Com::{StructuredStorage::PropVariantToStringAlloc, *}, Threading::*},
     UI::{
         Shell::{PropertiesSystem::*, *},
@@ -22,6 +25,18 @@ pub struct Icon {
 
 /// The icon of a file, or of `shell:AppsFolder\<id>`. Takes a while.
 pub fn load(of: &str, size: i32) -> Result<Icon> {
+    let icon = read(of, size)?;
+    // Better a little soft than tiny in a box.
+    if size > 48 && framed(&icon) { read(of, 48) } else { Ok(icon) }
+}
+
+/// Windows puts icons that are too small for a size into a faint frame.
+fn framed(i: &Icon) -> bool {
+    let alpha = |x: u32, y: u32| i.px[((y * i.w + x) * 4 + 3) as usize];
+    i.w > 16 && i.h > 16 && (0x10..0x60).contains(&alpha(i.w / 2, 0)) && alpha(i.w / 2, 3) == 0 && (0x10..0x60).contains(&alpha(0, i.h / 2)) && alpha(3, i.h / 2) == 0
+}
+
+fn read(of: &str, size: i32) -> Result<Icon> {
     unsafe {
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(of), None)?;
         // Without scaling up, Windows puts small icons into a frame.
@@ -72,22 +87,68 @@ fn multiply(px: &mut [u8]) {
 
 /// What to give to [`load`] for the program behind a window.
 pub fn source(window: HWND) -> Option<String> {
-    unsafe {
-        let id = || -> windows_core::Result<String> {
+    let id = id(window);
+    // Only Store apps have a `!` in there, others may use an id that leads nowhere.
+    if id.contains('!') {
+        return Some(format!("shell:AppsFolder\\{id}"));
+    }
+    program(window)
+}
+
+/// What a window says it belongs to, which is often nothing.
+fn id(window: HWND) -> String {
+    let read = || -> windows_core::Result<String> {
+        unsafe {
             let store: IPropertyStore = SHGetPropertyStoreForWindow(window)?;
             let value = store.GetValue(&PKEY_AppUserModel_ID)?;
             let text = PropVariantToStringAlloc(&value)?;
             let id = text.to_string().unwrap_or_default();
             CoTaskMemFree(Some(text.0 as _));
             Ok(id)
-        };
-        let id = id().unwrap_or_default();
-        // Only Store apps have a `!` in there, others may use an id that leads nowhere.
-        if id.contains('!') {
-            return Some(format!("shell:AppsFolder\\{id}"));
         }
-        program(window)
+    };
+    read().unwrap_or_default()
+}
+
+/// Whose window it is: the name Windows has for the program, if it has one,
+/// and its path.
+pub fn identity(window: HWND) -> (String, String) {
+    let mut name = id(window);
+    if name.is_empty() {
+        // Newer programs of Windows, like Notepad, only have it as a whole.
+        unsafe {
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            if let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let (mut text, mut n) = ([0u16; 256], 256);
+                if GetApplicationUserModelId(process, &mut n, Some(PWSTR(text.as_mut_ptr()))).is_ok() {
+                    name = String::from_utf16_lossy(&text[..(n as usize).saturating_sub(1)]);
+                }
+                let _ = CloseHandle(process);
+            }
+        }
     }
+    (name, program(window).unwrap_or_default())
+}
+
+/// Without the empty edge that some icons have and others do not, so that all
+/// look equally large. Stays a square.
+pub fn trim(icon: Icon) -> Icon {
+    let (w, h) = (icon.w as usize, icon.h as usize);
+    let seen = |x: usize, y: usize| icon.px[(y * w + x) * 4 + 3] > 16;
+    let rows: Vec<usize> = (0..h).filter(|y| (0..w).any(|x| seen(x, *y))).collect();
+    let columns: Vec<usize> = (0..w).filter(|x| (0..h).any(|y| seen(*x, y))).collect();
+    let (Some(t), Some(b), Some(l), Some(r)) = (rows.first(), rows.last(), columns.first(), columns.last()) else { return icon };
+    let size = (b - t).max(r - l) + 1;
+    // Small ones are meant to be; nothing gets more than this larger.
+    let size = size.max(w.min(h) * 3 / 4);
+    if size >= w.min(h) {
+        return icon;
+    }
+    let left = ((l + r + 1).saturating_sub(size) / 2).min(w - size);
+    let top = ((t + b + 1).saturating_sub(size) / 2).min(h - size);
+    let px = (top..top + size).flat_map(|y| icon.px[(y * w + left) * 4..(y * w + left + size) * 4].iter().copied()).collect();
+    Icon { px, w: size as u32, h: size as u32 }
 }
 
 /// The path of the program behind a window.
@@ -145,13 +206,55 @@ fn is_program(name: &str, id: &str) -> bool {
         && ![".chm", ".txt", ".html", ".htm", ".url", ".pdf", ".rtf"].iter().any(|e| i.ends_with(e))
 }
 
-pub fn launch(what: &str) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
-    let r = unsafe { ShellExecuteW(None, windows_core::w!("open"), &HSTRING::from(what), None, None, SW_SHOWNORMAL) };
-    if r.0 as usize <= 32 {
-        log::warn!("could not start {what}: {}", r.0 as usize);
+/// Start a program, or open what else Windows knows. On a thread of its own,
+/// as Windows may take long, or ask the user first.
+pub fn launch(what: &str) {
+    start(what, "", windows_core::w!("open"));
+}
+
+/// The same as administrator; Windows asks for that.
+pub fn launch_as_admin(what: &str) {
+    start(what, "", windows_core::w!("runas"));
+}
+
+pub fn start(what: &str, with: &str, how: windows_core::PCWSTR) {
+    use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL};
+    // While we are in front, so the new program may be too.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
+    let (what, with, how) = (what.to_string(), with.to_string(), how.0 as usize);
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let how = windows_core::PCWSTR(how as _);
+        let r = ShellExecuteW(None, how, &HSTRING::from(&what), &HSTRING::from(&with), None, SW_SHOWNORMAL).0 as usize;
+        // 5 is the user saying no.
+        if r <= 32 && r != 5 {
+            log::warn!("could not start {what}: {r}");
+        }
+    });
+}
+
+/// The file behind an entry of the Start menu. Store apps have none.
+pub fn target(of: &str) -> Option<String> {
+    unsafe {
+        let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(of), None).ok()?;
+        let text = item.GetString(&PKEY_Link_TargetParsingPath).ok()?;
+        let path = text.to_string().ok();
+        CoTaskMemFree(Some(text.0 as _));
+        path.filter(|p| !p.is_empty())
     }
-    r.0 as usize > 32
+}
+
+/// Show the file in its folder.
+pub fn reveal(file: &str) {
+    let file = file.to_string();
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let item = ILCreateFromPathW(&HSTRING::from(&file));
+        if !item.is_null() {
+            let _ = SHOpenFolderAndSelectItems(item, None, 0);
+            ILFree(Some(item));
+        }
+    });
 }
 
 #[cfg(test)]
@@ -163,6 +266,17 @@ mod tests {
         assert!(is_program("Steam", "Valve.Steam.Client"));
         assert!(!is_program("Uninstall Steam", "x") && !is_program("7-Zip Help", "{6D80}\\7-Zip\\7-zip.chm"));
         assert!(!is_program("Visit us", "https://example.org"));
+    }
+
+    #[test]
+    fn empty_edges_go() {
+        let mut px = vec![0u8; 100 * 100 * 4];
+        for (x, y) in (10..90).flat_map(|x| (12..88).map(move |y| (x, y))) {
+            px[(y * 100 + x) * 4 + 3] = 255;
+        }
+        let i = trim(Icon { px, w: 100, h: 100 });
+        assert_eq!((i.w, i.h, i.px.len(), i.px[3], i.px[2 * 80 * 4 + 3]), (80, 80, 80 * 80 * 4, 0, 255));
+        assert_eq!(trim(Icon { px: vec![255; 16], w: 2, h: 2 }).w, 2);
     }
 
     #[test]

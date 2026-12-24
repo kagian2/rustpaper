@@ -20,7 +20,7 @@ use crate::{
     geom::{Rect, visible_fraction},
     governor::{self, PauseReason, RenderDecision, SystemState},
     gpu::Gpu,
-    extras, island, library, picker, start, strip, switcher, tap,
+    dock, extras, island, library, picker, start, strip, switcher, tap,
     platform::{self, Monitor, desktop::Desktop},
     render::{self, Frame, Wallpaper, web::Browser},
     shop,
@@ -272,6 +272,7 @@ pub fn run(config: Config) -> Result<()> {
     e.share();
     let result = e.main_loop();
     start::leave();
+    dock::leave();
     shell::leave();
     e.screens.clear();
     if let Some(d) = &e.desktop {
@@ -669,6 +670,8 @@ impl Engine {
         ui::set_keys(&self.config.keys);
         picker::configure(Some(self.config.motion.hold), None);
         island::configure(&self.config.island);
+        island::set_pace(self.config.windows.speed);
+        dock::configure(&self.config.taskbar, &self.config.dock, self.config.island.hours24);
         strip::configure(self.config.taskbar.music);
         switcher::configure(&self.config.switcher);
         start::configure(&self.config.start, self.config.island.hours24);

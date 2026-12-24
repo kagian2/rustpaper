@@ -19,7 +19,7 @@ use windows::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-use crate::{platform, start, switcher};
+use crate::{genie, platform, shell, start, switcher};
 
 static TAB: AtomicBool = AtomicBool::new(false);
 static START: AtomicBool = AtomicBool::new(false);
@@ -104,6 +104,7 @@ pub fn activate(window: HWND) {
     unsafe {
         nothing();
         if IsIconic(window).as_bool() {
+            genie::veil(window);
             let _ = ShowWindowAsync(window, SW_RESTORE);
         }
         // A window that waits for its dialog cannot take the keyboard.
@@ -167,6 +168,10 @@ unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 // Holding it repeats.
                 if !held(vk) {
                     ALONE.store(true, SeqCst);
+                    if START.load(SeqCst) {
+                        start::soon();
+                    }
+                    shell::key_down();
                 }
             } else if ALONE.swap(false, SeqCst) && START.load(SeqCst) && !step_aside() {
                 nothing();

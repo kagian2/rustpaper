@@ -25,7 +25,7 @@ use windows_core::{BOOL, Interface, w};
 use crate::{config::Flow, glass::{Dwm, Picture, unseen}};
 
 /// Seconds.
-const LENGTH: f32 = 0.36;
+const LENGTH: f32 = 0.3;
 /// Width of what arrives at the taskbar.
 const NECK: f32 = 44.0;
 
@@ -317,6 +317,27 @@ pub fn ready(window: HWND) {
     }
 }
 
+/// This window is about to come back, on our own word. Hidden from the start
+/// it cannot flash up in full before it rises.
+pub fn veil(window: HWND) {
+    unsafe {
+        if IsIconic(window).as_bool() && !moving(window.0 as isize) && !GetPropW(window, READY).is_invalid() && GetPropW(window, HIDDEN).is_invalid() {
+            if SetPropW(window, HIDDEN, Some(HANDLE(Before::Solid.pack() as _))).is_ok() {
+                let _ = SetLayeredWindowAttributes(window, COLORREF(0), 0, LWA_ALPHA);
+            }
+        }
+    }
+}
+
+/// It did not come back after all.
+pub fn unveil(window: HWND) {
+    unsafe {
+        if IsIconic(window).as_bool() && stray(window) {
+            Before::Solid.restore(window, true);
+        }
+    }
+}
+
 impl Drop for Hidden {
     fn drop(&mut self) {
         unsafe { self.before.restore(self.window, self.ready) };
@@ -410,8 +431,56 @@ pub fn normal_place(window: HWND) -> Option<Place> {
     (seen.right - seen.left > 40 && seen.bottom - seen.top > 40).then_some(Place { seen, all: seen, border: (0, 0) })
 }
 
-/// A part of the picture, what moves it, and how far down it belongs.
-type Strip = (Picture, IDCompositionVisual2, IDCompositionMatrixTransform, f32);
+/// A part of the picture, and what moves it.
+struct Strip {
+    _picture: Picture,
+    holder: IDCompositionVisual2,
+    matrix: Matrix,
+    /// Where it begins and ends in the window.
+    rows: (f32, f32),
+}
+
+enum Matrix {
+    Flat(IDCompositionMatrixTransform),
+    /// Narrower at one end, so many of them make one smooth outline.
+    Tapered(IDCompositionMatrixTransform3D),
+}
+
+impl Matrix {
+    /// What there is to move: row and column of each.
+    fn elements(&self) -> &'static [(i32, i32)] {
+        match self {
+            Self::Flat(_) => &[(0, 0), (1, 1), (2, 0), (2, 1)],
+            Self::Tapered(_) => &[(0, 0), (1, 0), (3, 0), (1, 1), (3, 1), (1, 3)],
+        }
+    }
+
+    unsafe fn set(&self, (row, column): (i32, i32), to: f32) -> windows_core::Result<()> {
+        unsafe {
+            match self {
+                Self::Flat(m) => m.SetMatrixElement2(row, column, to),
+                Self::Tapered(m) => m.SetMatrixElement2(row, column, to),
+            }
+        }
+    }
+
+    unsafe fn animate(&self, (row, column): (i32, i32), with: &IDCompositionAnimation) -> windows_core::Result<()> {
+        unsafe {
+            match self {
+                Self::Flat(m) => m.SetMatrixElement(row, column, with),
+                Self::Tapered(m) => m.SetMatrixElement(row, column, with),
+            }
+        }
+    }
+}
+
+/// The matrix, in the order of [`Matrix::elements`], that puts a rectangle of
+/// `w` by `h` between two lines: each has a left end, a right end and a height.
+fn taper(w: f32, h: f32, a: (f32, f32, f32), b: (f32, f32, f32)) -> [f32; 6] {
+    // How much further away its lower end is, as if it leaned back.
+    let far = (a.1 - a.0) / (b.1 - b.0).max(0.01);
+    [(a.1 - a.0) / w, (b.0 * far - a.0) / h, a.0, (b.2 * far - a.2) / h, a.2, (far - 1.0) / h]
+}
 
 /// The clear window one animation moves in.
 struct Stage {
@@ -632,7 +701,7 @@ impl Shop {
             let (w, h) = (to.right - to.left, to.bottom - to.top);
             let pours = motion == Flow::Genie && !matches!(what, Move::Glide(_));
             // More strips are a finer curve, but each is work for the compositor.
-            let count = if pours { (h / 30).clamp(10, 26) } else { 1 };
+            let count = if pours { (h / 36).clamp(12, 30) } else { 1 };
             for i in 0..count {
                 let (y0, y1) = (h * i / count, h * (i + 1) / count);
                 // They overlap a little, or lines show between them.
@@ -641,9 +710,17 @@ impl Shop {
                 let holder = self.dev.CreateVisual()?;
                 holder.AddVisual(&p.visual, true, None)?;
                 act.stage.root.AddVisual(&holder, false, None)?;
-                let matrix = self.dev.CreateMatrixTransform()?;
-                holder.SetTransform(&matrix)?;
-                act.strips.push((p, holder, matrix, y0 as f32));
+                let matrix = if pours {
+                    let m = self.dev.CreateMatrixTransform3D()?;
+                    holder.SetEffect(&m)?;
+                    holder.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
+                    Matrix::Tapered(m)
+                } else {
+                    let m = self.dev.CreateMatrixTransform()?;
+                    holder.SetTransform(&m)?;
+                    Matrix::Flat(m)
+                };
+                act.strips.push(Strip { _picture: p, holder, matrix, rows: (y0 as f32, y1 as f32) });
             }
             let local = |r: RECT| [r.left - m.left, r.top - m.top, r.right - m.left, r.bottom - m.top].map(|v| v as f32);
             let (from, to) = (local(from), local(to));
@@ -653,40 +730,42 @@ impl Shop {
             let length = LENGTH / speed * (1.0 - first);
             let part = |t: f32| first + (1.0 - first) * t;
             // Scale and place of a strip at any time from 0 to 1.
-            let path = |y: f32, t: f32| -> [f32; 4] {
+            let path = |rows: (f32, f32), t: f32| -> [f32; 6] {
                 let t = part(t);
                 if pours {
-                    let (l, r, at) = row(y, sunk(what, motion, t), from, point);
-                    return [(r - l) / w, 1.0, l, at];
+                    let line = |y| row(y, sunk(what, motion, t), from, point);
+                    return taper(w, rows.1 - rows.0, line(rows.0), line(rows.1));
                 }
                 let [l, top, r, b] = match what {
                     Move::Glide(_) => glide(t, from, to),
                     _ => shrink(sunk(what, motion, t), from, point),
                 };
-                [(r - l) / w, (b - top) / h, l, top]
+                [(r - l) / w, (b - top) / h, l, top, 0.0, 0.0]
             };
             let fades = !pours && !matches!(what, Move::Glide(_));
             let seen = |t: f32| 1.0 - smooth((sunk(what, motion, part(t)) - 0.3) / 0.7);
-            for (_, holder, matrix, y) in act.strips.iter() {
-                let at = path(*y, 0.0);
-                for (k, (row, column)) in ELEMENTS.into_iter().enumerate() {
-                    matrix.SetMatrixElement2(row, column, at[k])?;
+            for s in &act.strips {
+                let at = path(s.rows, 0.0);
+                for (k, e) in s.matrix.elements().iter().enumerate() {
+                    s.matrix.set(*e, at[k])?;
                 }
                 if fades {
-                    holder.cast::<IDCompositionVisual3>()?.SetOpacity2(seen(0.0))?;
+                    s.holder.cast::<IDCompositionVisual3>()?.SetOpacity2(seen(0.0))?;
                 }
             }
             self.dev.Commit()?;
-            let _ = SetWindowPos(over, Some(HWND_TOPMOST), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            // What has reached the end of its way is no longer seen.
+            let end = if pours { m.top + point.1 as i32 } else { m.bottom };
+            let _ = SetWindowPos(over, Some(HWND_TOPMOST), m.left, m.top, m.right - m.left, end - m.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
             if act.hidden.is_none() {
                 act.hidden = Hidden::new(window).ok();
             }
-            for (_, holder, matrix, y) in act.strips.iter() {
-                for (k, (row, column)) in ELEMENTS.into_iter().enumerate() {
-                    matrix.SetMatrixElement(row, column, &self.curve(length, |t| path(*y, t)[k])?)?;
+            for s in &act.strips {
+                for (k, e) in s.matrix.elements().iter().enumerate() {
+                    s.matrix.animate(*e, &self.curve(length, |t| path(s.rows, t)[k])?)?;
                 }
                 if fades {
-                    holder.cast::<IDCompositionVisual3>()?.SetOpacity(&self.curve(length, seen)?)?;
+                    s.holder.cast::<IDCompositionVisual3>()?.SetOpacity(&self.curve(length, seen)?)?;
                 }
             }
             self.dev.Commit()?;
@@ -721,8 +800,6 @@ impl Shop {
     }
 }
 
-/// Of a matrix: how wide, how tall, how far right, how far down.
-const ELEMENTS: [(i32, i32); 4] = [(0, 0), (1, 1), (2, 0), (2, 1)];
 
 /// Quick at once, then a long soft end.
 fn arrive(t: f32) -> f32 {
@@ -783,6 +860,20 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tapered_strips_meet_their_corners() {
+        let (a, b) = ((100.0, 900.0, 300.0), (350.0, 420.0, 340.0));
+        let m = taper(800.0, 36.0, a, b);
+        let put = |x: f32, y: f32| {
+            let far = y * m[5] + 1.0;
+            ((x * m[0] + y * m[1] + m[2]) / far, (y * m[3] + m[4]) / far)
+        };
+        for ((x, y), want) in [((0.0, 0.0), (100.0, 300.0)), ((800.0, 0.0), (900.0, 300.0)), ((0.0, 36.0), (350.0, 340.0)), ((800.0, 36.0), (420.0, 340.0))] {
+            let got = put(x, y);
+            assert!((got.0 - want.0).abs() < 0.1 && (got.1 - want.1).abs() < 0.1, "{got:?} not {want:?}");
+        }
+    }
 
     #[test]
     fn rows_start_in_place_and_end_in_the_taskbar() {

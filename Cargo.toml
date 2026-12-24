@@ -3,7 +3,7 @@ members = ["taskbar"]
 
 [package]
 name = "rustpaper"
-version = "0.11.0"
+version = "0.12.0"
 edition = "2024"
 description = "A live wallpaper engine for Windows that stays off your GPU."
 license = "MIT"
@@ -30,6 +30,7 @@ features = [
     "Foundation_Numerics",
     "Management_Deployment",
     "Media_Control",
+    "Networking_Connectivity",
     "Storage_Streams",
     "System_UserProfile",
     "Win32_Foundation",
@@ -45,12 +46,14 @@ features = [
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
     "Win32_Media_MediaFoundation",
     "Win32_Networking_WinHttp",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Storage_EnhancedStorage",
     "Win32_Storage_FileSystem",
+    "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",

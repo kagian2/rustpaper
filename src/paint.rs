@@ -2,7 +2,7 @@
 //! and pictures with Direct2D, into a window that is clear where nothing is.
 
 use anyhow::{Context, Result};
-use crate::island::Spring;
+use crate::island::{Spring, pace};
 use windows::Win32::{
     Foundation::*,
     Graphics::{
@@ -83,7 +83,11 @@ impl Layer {
     /// Fades and rises with `s`, 0 is gone and `down` pixels lower, 1 is
     /// there. The compositor does it alone; returns how many seconds it takes.
     pub fn rise(&self, mut s: Spring, down: f32) -> Result<f32> {
-        const STEP: f32 = 1.0 / 60.0;
+        const STEP: f32 = 1.0 / 120.0;
+        // Clear to see long before it stands still.
+        const SOON: f32 = 1.8;
+        // Its speed is per second of its own time.
+        let pace = pace();
         let mut long = 0.0;
         unsafe {
             let (fade, slide) = (self.dev.CreateAnimation()?, self.dev.CreateAnimation()?);
@@ -94,9 +98,12 @@ impl Layer {
             while !s.still() && long < 2.0 {
                 let was = s;
                 s.step(STEP);
-                add(&slide, long, (1.0 - was.at) * down, -was.speed * down, (1.0 - s.at) * down, -s.speed * down)?;
+                add(&slide, long, (1.0 - was.at) * down, -was.speed * pace * down, (1.0 - s.at) * down, -s.speed * pace * down)?;
                 // It swings past the end a little, which fading must not.
-                let [(p, v), (q, u)] = [was, s].map(|s| if (0.0..1.0).contains(&s.at) { (s.at, s.speed) } else { (s.at.clamp(0.0, 1.0), 0.0) });
+                let [(p, v), (q, u)] = [was, s].map(|s| {
+                    let a = s.at * SOON;
+                    if (0.0..1.0).contains(&a) { (a, s.speed * pace * SOON) } else { (a.clamp(0.0, 1.0), 0.0) }
+                });
                 add(&fade, long, p, v, q, u)?;
                 long += STEP;
             }
@@ -293,6 +300,15 @@ impl Canvas {
             )?;
             Ok(target.CreateBitmapBrush(&bitmap, None, None)?)
         }
+    }
+
+    /// A picture to be drawn at changing sizes, from BGRA pixels.
+    pub fn bitmap(&self, px: &[u8], w: u32, h: u32) -> Result<ID2D1Bitmap> {
+        Ok(unsafe { self.picture(px, w, h)?.GetBitmap()? })
+    }
+
+    pub fn show(&self, b: &ID2D1Bitmap, r: D2D_RECT_F, alpha: f32) {
+        unsafe { self.dc.DrawBitmap(b, Some(&r), alpha, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
     }
 
     pub fn brush(&self, c: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
