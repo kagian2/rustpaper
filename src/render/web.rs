@@ -1,6 +1,10 @@
 //! Web wallpapers in WebView2 (the Edge engine that ships with Windows).
 
-use std::{cell::Cell, rc::Rc};
+use std::{
+    cell::Cell,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 
 use anyhow::{Context, Result, anyhow};
 use webview2_com::{Microsoft::Web::WebView2::Win32::*, *};
@@ -11,7 +15,9 @@ use super::{Frame, Wallpaper};
 use crate::{
     config::{Adjust, Config, local_dir},
     gpu::Gpu,
-    source::{Media, Props, lively_values},
+    media,
+    source::{Media, Props, lively_value, lively_values},
+    system,
 };
 
 /// Starts the browser engine the first time a page needs it.
@@ -110,7 +116,7 @@ pub fn lock_down(view: &ICoreWebView2) -> Result<()> {
 }
 
 impl Browser {
-    pub fn open(&mut self, hwnd: HWND, size: (u32, u32), media: &Media) -> Result<Web> {
+    pub fn open(&mut self, hwnd: HWND, size: (u32, u32), from: &Media) -> Result<Web> {
         let env = match &self.env {
             Some(e) => e.clone(),
             None => self.env.insert(environment("browser")?).clone(),
@@ -121,9 +127,14 @@ impl Browser {
             view: unsafe { controller.CoreWebView2()? },
             controller,
             wants_audio: Rc::default(),
+            wants_track: Rc::default(),
+            wants_system: Rc::default(),
+            sent_track: None,
+            sent_system: Instant::now(),
             crashed: Rc::default(),
             loaded: Rc::default(),
             arrived: false,
+            engine: matches!(from, Media::Page { props: Props::WallpaperEngine(_), .. }),
             sent_fps: 0,
             cursor: None,
             style: Default::default(),
@@ -135,7 +146,7 @@ impl Browser {
             )?;
             web.controller.SetBounds(RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 })?;
             lock_down(view)?;
-            let props = match media {
+            let props = match from {
                 Media::Page { props: Props::Lively(p), .. } => {
                     serde_json::json!({ "lively": lively_values(p) })
                 }
@@ -147,13 +158,14 @@ impl Browser {
             view.AddScriptToExecuteOnDocumentCreated(&HSTRING::from(script), &added)?;
 
             let wants = web.wants_audio.clone();
+            let (track, system) = (web.wants_track.clone(), web.wants_system.clone());
             let loaded = web.loaded.clone();
-            on_message(view, move |m| {
-                if m == "audio" {
-                    wants.set(true);
-                } else if m == "loaded" {
-                    loaded.set(true);
-                }
+            on_message(view, move |m| match m.as_str() {
+                "audio" => wants.set(true),
+                "track" => track.set(true),
+                "system" => system.set(true),
+                "loaded" => loaded.set(true),
+                _ => {}
             })?;
             let crashed = web.crashed.clone();
             let mut token = 0;
@@ -165,7 +177,7 @@ impl Browser {
                 &mut token,
             )?;
 
-            let url = match media {
+            let url = match from {
                 Media::Page { root, file, .. } => {
                     view.cast::<ICoreWebView2_3>()?.SetVirtualHostNameToFolderMapping(
                         w!("wallpaper.rustpaper"),
@@ -198,10 +210,17 @@ pub struct Web {
     controller: ICoreWebView2Controller,
     view: ICoreWebView2,
     wants_audio: Rc<Cell<bool>>,
+    wants_track: Rc<Cell<bool>>,
+    wants_system: Rc<Cell<bool>>,
+    /// The song the page knows about: its title, artist and cover.
+    sent_track: Option<Option<(String, String, u32)>>,
+    sent_system: Instant,
     crashed: Rc<Cell<bool>>,
     /// A page has just arrived and knows nothing yet.
     loaded: Rc<Cell<bool>>,
     arrived: bool,
+    /// Made for Wallpaper Engine rather than Lively.
+    engine: bool,
     sent_fps: u32,
     cursor: Option<(i32, i32)>,
     /// CSS filter and transform.
@@ -214,6 +233,25 @@ impl Web {
             let _ = self.view.PostWebMessageAsJson(&HSTRING::from(json.to_string()));
         }
     }
+}
+
+/// A cover as text, the way pages take it.
+fn picture(cover: &image::RgbaImage) -> Option<String> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    cover.write_to(&mut png, image::ImageFormat::Png).ok()?;
+    Some(base64(png.get_ref()))
+}
+
+fn base64(bytes: &[u8]) -> String {
+    const SIGNS: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for c in bytes.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..4 {
+            out.push(if i <= c.len() { SIGNS[(n >> (18 - 6 * i) & 63) as usize] as char } else { '=' });
+        }
+    }
+    out
 }
 
 impl Wallpaper for Web {
@@ -231,6 +269,27 @@ impl Wallpaper for Web {
         self.sent_fps -= 1;
         if self.wants_audio.get() {
             self.send(serde_json::json!({ "audio": f.audio.as_slice() }));
+        }
+        if self.wants_track.get() {
+            media::watch(media::WALLPAPER, true);
+            let now = media::now();
+            let id = now.as_ref().map(|t| (t.title.clone(), t.artist.clone(), t.cover_id));
+            if self.sent_track.as_ref() != Some(&id) {
+                self.sent_track = Some(id);
+                let track = now.map(|t| {
+                    serde_json::json!({
+                        "Title": t.title, "Artist": t.artist, "AlbumArtist": t.artist, "AlbumTitle": "",
+                        "Thumbnail": t.cover.as_ref().and_then(|c| picture(c)),
+                    })
+                });
+                self.send(serde_json::json!({ "track": track }));
+            }
+        }
+        if self.wants_system.get() && self.sent_system.elapsed() >= Duration::from_secs(1) {
+            self.sent_system = Instant::now();
+            if let Some(l) = system::load() {
+                self.send(serde_json::json!({ "system": l }));
+            }
         }
         if let Some((x, y)) = f.cursor
             && self.cursor != f.cursor
@@ -288,6 +347,16 @@ impl Wallpaper for Web {
         Ok(())
     }
 
+    fn property(&mut self, name: &str, definition: &serde_json::Value) {
+        // Wallpaper Engine pages get the whole definition, as they do there.
+        let value = match definition.get("folder") {
+            Some(_) => lively_value(definition, &definition["value"]),
+            None if self.engine => definition.clone(),
+            None => definition["value"].clone(),
+        };
+        self.send(serde_json::json!({ "property": [name, value] }));
+    }
+
     fn ready(&self) -> bool {
         self.arrived
     }
@@ -305,8 +374,20 @@ impl Wallpaper for Web {
 
 impl Drop for Web {
     fn drop(&mut self) {
+        if self.wants_track.get() {
+            media::watch(media::WALLPAPER, false);
+        }
         unsafe {
             let _ = self.controller.Close();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn base64_like_everyone_else() {
+        let all = ["", "f", "fo", "foo", "foob"].map(|t| super::base64(t.as_bytes()));
+        assert_eq!(all, ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]);
     }
 }

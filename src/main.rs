@@ -2,24 +2,34 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod apps;
 mod audio;
 mod cmd;
+mod colors;
 mod config;
 mod engine;
+mod extras;
+mod genie;
 mod geom;
 mod governor;
 mod gpu;
 mod island;
 mod keys;
 mod library;
+mod lights;
 mod logger;
 mod media;
+mod paint;
+mod picker;
 mod platform;
 mod render;
+mod shell;
 mod shop;
 mod source;
+mod system;
 mod thumbs;
 mod ui;
+mod update;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::{
@@ -75,27 +85,33 @@ fn start(args: &[String]) -> Result<()> {
     let borrowed: Vec<&str> = words.iter().map(String::as_str).collect();
     let command = cmd::parse(&borrowed);
     let settings = borrowed == ["settings"];
-    if !words.is_empty() && command.is_none() && !settings {
+    let pick = matches!(borrowed[..], ["pick"] | ["pick", "next" | "previous" | "take" | "close"]);
+    if !words.is_empty() && command.is_none() && !settings && !pick {
         bail!("unknown command\n\n{}", cmd::HELP);
     }
 
     unsafe {
-        let _mutex = CreateMutexW(None, false, w!("RustPaper.SingleInstance"))?;
+        let mutex = CreateMutexW(None, false, w!("RustPaper.SingleInstance"))?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return forward(&if words.is_empty() { vec!["settings".into()] } else { words });
         }
-        if command == Some(cmd::Cmd::Quit) {
+        if pick || command == Some(cmd::Cmd::Quit) {
             return Ok(());
         }
         log::info!("RustPaper {}", env!("CARGO_PKG_VERSION"));
-        let first_run = !config::Config::path().exists();
+        update::tidy();
         let config = config::Config::load_or_reset();
-        ui::start(first_run || settings);
+        // The first steps are part of the settings window.
+        ui::start(!config.general.welcomed || settings);
         if let Some(c) = command {
             cmd::send(c);
         }
         let result = engine::run(config);
         ui::remove_tray();
+        if update::AGAIN.load(std::sync::atomic::Ordering::SeqCst) {
+            let _ = CloseHandle(mutex);
+            std::process::Command::new(std::env::current_exe()?).arg("settings").spawn()?;
+        }
         result
     }
 }

@@ -44,6 +44,51 @@ impl Media {
     }
 }
 
+impl Item {
+    /// Put the user's values in place of the defaults.
+    pub fn with(mut self, values: Option<&Map<String, Value>>) -> Self {
+        if let Media::Page { props: Props::Lively(p) | Props::WallpaperEngine(p), .. } = &mut self.media {
+            for (name, value) in values.into_iter().flatten() {
+                if let Some(old) = p.get_mut(name).and_then(|d| d.get_mut("value")) {
+                    *old = value.clone();
+                }
+            }
+        }
+        self
+    }
+
+    /// What the page lets people change, for the settings window.
+    pub fn choices(&self) -> Value {
+        let Media::Page { root, props: Props::Lively(p) | Props::WallpaperEngine(p), .. } = &self.media else {
+            return Value::Null;
+        };
+        let mut p = p.clone();
+        for d in p.as_object_mut().into_iter().flat_map(|o| o.values_mut()) {
+            // Files to choose from, by name.
+            if d["type"] == "folderDropdown"
+                && let Some(folder) = d["folder"].as_str().filter(|f| !f.contains("..") && !f.contains(':'))
+            {
+                let filter = d["filter"].as_str().unwrap_or("*").to_lowercase();
+                let ends: Vec<&str> = filter.split('|').map(|f| f.trim_start_matches('*')).collect();
+                let files = std::fs::read_dir(root.join(folder)).into_iter().flatten().flatten();
+                let mut names: Vec<String> = files.filter_map(|f| f.file_name().into_string().ok()).collect();
+                names.retain(|n| ends.iter().any(|e| n.to_lowercase().ends_with(e)));
+                names.sort();
+                d["files"] = names.into();
+            }
+        }
+        p
+    }
+}
+
+/// One changed value, the way a Lively page wants it.
+pub fn lively_value(definition: &Value, value: &Value) -> Value {
+    match (definition["type"].as_str(), definition["folder"].as_str(), value.as_str()) {
+        (Some("folderDropdown"), Some(f), Some(v)) => format!("{f}/{v}").into(),
+        _ => value.clone(),
+    }
+}
+
 pub fn resolve(source: &str) -> Result<Item> {
     if source.starts_with("https://") || source.starts_with("http://") {
         let title = source.split('/').nth(2).unwrap_or(source).to_string();
@@ -192,17 +237,31 @@ pub fn lively_values(props: &Value) -> Map<String, Value> {
     out
 }
 
+/// Where Lively keeps wallpapers: installed by itself, and from the Store.
+pub fn lively_folders() -> Vec<PathBuf> {
+    let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) else { return Vec::new() };
+    let mut all = vec![local.join(r"Lively Wallpaper\Library\wallpapers")];
+    for p in std::fs::read_dir(local.join("Packages")).into_iter().flatten().flatten() {
+        if p.file_name().to_string_lossy().contains("LivelyWallpaper") {
+            all.push(p.path().join(r"LocalCache\Local\Lively Wallpaper\Library\wallpapers"));
+        }
+    }
+    all
+}
+
+pub fn engine_folders() -> Vec<PathBuf> {
+    let Some(steam) = crate::platform::steam_path() else { return Vec::new() };
+    vec![
+        steam.join(r"steamapps\workshop\content\431960"),
+        steam.join(r"steamapps\common\wallpaper_engine\projects\myprojects"),
+    ]
+}
+
 /// Wallpapers from installed Lively and Wallpaper Engine libraries.
 /// Returns what can be played and how many cannot.
 pub fn scan_installed() -> (Vec<String>, usize) {
-    let mut roots = Vec::new();
-    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
-        roots.push(PathBuf::from(local).join(r"Lively Wallpaper\Library\wallpapers"));
-    }
-    if let Some(steam) = crate::platform::steam_path() {
-        roots.push(steam.join(r"steamapps\workshop\content\431960"));
-        roots.push(steam.join(r"steamapps\common\wallpaper_engine\projects\myprojects"));
-    }
+    let mut roots = lively_folders();
+    roots.extend(engine_folders());
     let (mut found, mut skipped) = (Vec::new(), 0);
     for dir in roots.iter().filter_map(|r| std::fs::read_dir(r).ok()).flatten().flatten() {
         let path = dir.path();

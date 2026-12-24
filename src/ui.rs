@@ -4,7 +4,7 @@
 //! never freezes the wallpaper.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     sync::{
         Mutex,
         atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst},
@@ -27,9 +27,9 @@ use windows_core::{HSTRING, Interface, PCWSTR, w};
 
 use crate::{
     cmd::{self, Cmd},
-    config::{Hold, Keys},
-    keys,
-    platform::{self, wide},
+    config::Keys,
+    keys, picker,
+    platform::wide,
     render::web,
     shop,
     thumbs,
@@ -41,16 +41,14 @@ const WM_STATE: u32 = WM_APP + 2;
 const WM_SHOP: u32 = WM_APP + 3;
 const WM_KEYS: u32 = WM_APP + 4;
 const TIMER_REPORT: usize = 1;
-const TIMER_HOLD: usize = 2;
 
 static CONTROL: AtomicIsize = AtomicIsize::new(0);
 static OPEN: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<String> = Mutex::new(String::new());
 static SHOP_TAG: Mutex<String> = Mutex::new(String::new());
-static KEYS: Mutex<Option<(Keys, Hold)>> = Mutex::new(None);
+static KEYS: Mutex<Option<Keys>> = Mutex::new(None);
 static TAKEN: Mutex<Vec<&str>> = Mutex::new(Vec::new());
-static DESKTOP_SEEN: AtomicBool = AtomicBool::new(false);
 static AWAY: AtomicBool = AtomicBool::new(false);
 
 struct Settings {
@@ -62,8 +60,6 @@ struct Settings {
 thread_local! {
     static SETTINGS: RefCell<Option<Settings>> = const { RefCell::new(None) };
     static IN_USE: RefCell<Option<Keys>> = const { RefCell::new(None) };
-    static WHEEL: Cell<Option<HHOOK>> = const { Cell::new(None) };
-    static SCROLLED: Cell<(u32, i32)> = const { Cell::new((0, 0)) };
     static TASKBAR_CREATED: u32 = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 }
 
@@ -86,8 +82,8 @@ pub fn away() -> bool {
     AWAY.load(SeqCst)
 }
 
-pub fn set_keys(k: &Keys, hold: Hold) {
-    let new = Some((k.clone(), hold));
+pub fn set_keys(k: &Keys) {
+    let new = Some(k.clone());
     let mut now = KEYS.lock().unwrap();
     if *now != new {
         *now = new;
@@ -100,32 +96,17 @@ pub fn taken_keys() -> Vec<&'static str> {
     TAKEN.lock().unwrap().clone()
 }
 
-pub fn set_desktop_seen(on: bool) {
-    if DESKTOP_SEEN.swap(on, SeqCst) != on {
-        tell(WM_KEYS);
-    }
-}
-
 fn tell(message: u32) {
     unsafe {
         let _ = PostMessageW(Some(control()), message, WPARAM(0), LPARAM(0));
     }
 }
 
-/// Take the shortcuts, and watch for the held key while there is a desktop to
-/// scroll on. Looking now and then costs less than listening to every key.
+/// Take the shortcuts.
 fn use_keys(hwnd: HWND) {
-    let Some((k, hold)) = KEYS.lock().unwrap().clone() else { return };
+    let Some(k) = KEYS.lock().unwrap().clone() else { return };
     if IN_USE.replace(Some(k.clone())).as_ref() != Some(&k) {
         register(hwnd, &k);
-    }
-    unsafe {
-        if hold != Hold::Off && DESKTOP_SEEN.load(SeqCst) {
-            SetTimer(Some(hwnd), TIMER_HOLD, 40, None);
-        } else {
-            let _ = KillTimer(Some(hwnd), TIMER_HOLD);
-            watch_wheel(false);
-        }
     }
 }
 
@@ -145,60 +126,8 @@ fn register(hwnd: HWND, k: &Keys) {
     *TAKEN.lock().unwrap() = taken;
 }
 
-fn list(k: &Keys) -> [(&'static str, &str); 5] {
-    [("next", &k.next), ("previous", &k.previous), ("pause", &k.pause), ("mute", &k.mute), ("favorite", &k.favorite)]
-}
-
-fn held() -> bool {
-    let vk = match KEYS.lock().unwrap().as_ref().map(|k| k.1) {
-        Some(Hold::Alt) => VK_MENU,
-        Some(Hold::Ctrl) => VK_CONTROL,
-        Some(Hold::Shift) => VK_SHIFT,
-        Some(Hold::Win) => VK_LWIN,
-        _ => return false,
-    };
-    unsafe { GetAsyncKeyState(vk.0 as i32) < 0 }
-}
-
-/// Only while the key is down, so the mouse is never slowed otherwise.
-fn watch_wheel(on: bool) {
-    unsafe {
-        match (on, WHEEL.get()) {
-            (true, None) => WHEEL.set(SetWindowsHookExW(WH_MOUSE_LL, Some(wheel), None, 0).ok()),
-            (false, Some(h)) => {
-                let _ = UnhookWindowsHookEx(h);
-                WHEEL.set(None);
-            }
-            _ => {}
-        }
-    }
-}
-
-unsafe extern "system" fn wheel(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    unsafe {
-        if code == HC_ACTION as i32
-            && wp.0 as u32 == WM_MOUSEWHEEL
-            && held()
-            && let Some(at) = platform::cursor_on_desktop()
-        {
-            let info = &*(lp.0 as *const MSLLHOOKSTRUCT);
-            let turned = (info.mouseData >> 16) as i16 as i32;
-            let (last, sum) = SCROLLED.get();
-            // Touchpads send many small turns.
-            let sum = if sum.signum() == -turned.signum() { turned } else { sum + turned };
-            if sum.abs() >= 120 && info.time.wrapping_sub(last) > 140 {
-                SCROLLED.set((info.time, 0));
-                cmd::send(Cmd::Step { back: sum > 0, at: Some(at) });
-                // An unused key, so letting go opens no menu.
-                keybd_event(0xE8, 0, KEYBD_EVENT_FLAGS(0), 0);
-                keybd_event(0xE8, 0, KEYEVENTF_KEYUP, 0);
-            } else {
-                SCROLLED.set((last, sum.clamp(-120, 120)));
-            }
-            return LRESULT(1);
-        }
-        CallNextHookEx(None, code, wp, lp)
-    }
+fn list(k: &Keys) -> [(&'static str, &str); 6] {
+    [("next", &k.next), ("previous", &k.previous), ("pause", &k.pause), ("mute", &k.mute), ("favorite", &k.favorite), ("pick", &k.pick)]
 }
 
 /// Give the settings window new contents. Callable from any thread.
@@ -327,7 +256,6 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     log::error!("shop: {e:#}");
                 }
             }
-            WM_TIMER if wp.0 == TIMER_HOLD => watch_wheel(held() && platform::cursor_on_desktop().is_some()),
             WM_TIMER => cmd::send(Cmd::Report),
             WM_KEYS => use_keys(hwnd),
             WM_HOTKEY => match wp.0 {
@@ -336,6 +264,7 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 2 => cmd::send(Cmd::Pause(None)),
                 3 => cmd::send(Cmd::Mute),
                 4 => cmd::send(Cmd::Like),
+                5 => picker::command("open"),
                 _ => {}
             },
             WM_COPYDATA => {
@@ -349,6 +278,7 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     None if words == ["settings"] => {
                         let _ = PostMessageW(Some(hwnd), WM_TRAY, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
                     }
+                    None if words[0] == "pick" => picker::command(words.get(1).unwrap_or(&"open")),
                     None => return LRESULT(0),
                 }
                 return LRESULT(1);
@@ -497,6 +427,15 @@ fn from_page(message: &str) -> Result<()> {
             adjust: serde_json::from_value(m["adjust"].clone()).context("bad adjustment")?,
             save: m["save"] == true,
         },
+        "property" => Cmd::Property {
+            source: text("source")?,
+            change: m["name"].as_str().map(|n| (n.to_string(), m["value"].clone())).filter(|c| !c.1.is_null()),
+            save: m["save"] == true,
+        },
+        "extras" => Cmd::Extras,
+        "uninstall" => Cmd::Uninstall(text("app")?),
+        "update" => Cmd::Update,
+        "restart" => Cmd::Restart,
         "favorite" => Cmd::Favorite(text("source")?, m["on"] == true),
         "reset" => Cmd::Reset,
         "folder" => {

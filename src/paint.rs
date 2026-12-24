@@ -1,0 +1,229 @@
+//! Drawing for the windows RustPaper puts on top of the desktop: shapes, text
+//! and pictures with Direct2D, into a window that is clear where nothing is.
+
+use anyhow::{Context, Result};
+use windows::Win32::{
+    Foundation::*,
+    Graphics::{
+        Direct2D::{Common::*, *},
+        Direct3D::*,
+        Direct3D11::*,
+        DirectComposition::*,
+        DirectWrite::*,
+        Dxgi::{Common::*, *},
+    },
+};
+use windows_core::{Interface, w};
+use windows_numerics::{Matrix3x2, Vector2};
+
+pub struct Canvas {
+    d3d: ID3D11Device,
+    pub dc: ID2D1DeviceContext,
+    d2d: ID2D1Factory1,
+    write: IDWriteFactory,
+    _dcomp: IDCompositionDevice,
+    _target: IDCompositionTarget,
+    swap: IDXGISwapChain1,
+    pub scale: f32,
+}
+
+const PIXELS: D2D1_PIXEL_FORMAT =
+    D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
+pub const WHITE: D2D1_COLOR_F = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+
+pub fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
+    D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
+}
+
+pub fn faded(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F { a: c.a * a.clamp(0.0, 1.0), ..c }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum Align {
+    Left,
+    Center,
+    Right,
+}
+
+impl Canvas {
+    /// Covers all of `hwnd`, which is `w` by `h` pixels.
+    pub fn new(hwnd: HWND, (w, h): (u32, u32), scale: f32) -> Result<Self> {
+        unsafe {
+            let mut d3d = None;
+            D3D11CreateDevice(
+                None,
+                D3D_DRIVER_TYPE_HARDWARE,
+                HMODULE::default(),
+                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut d3d),
+                None,
+                None,
+            )?;
+            let d3d = d3d.context("no graphics device")?;
+            let dxgi: IDXGIDevice = d3d.cast()?;
+            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
+            let swap = factory.CreateSwapChainForComposition(
+                &d3d,
+                &DXGI_SWAP_CHAIN_DESC1 {
+                    Width: w,
+                    Height: h,
+                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+                    BufferCount: 2,
+                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
+                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
+                    ..Default::default()
+                },
+                None,
+            )?;
+            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
+            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
+            let visual = dcomp.CreateVisual()?;
+            visual.SetContent(&swap)?;
+            target.SetRoot(&visual)?;
+            dcomp.Commit()?;
+            let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
+            let dc = d2d.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
+            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
+            let write = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
+            Ok(Self { d3d, dc, d2d, write, _dcomp: dcomp, _target: target, swap, scale })
+        }
+    }
+
+    /// Whether the graphics driver restarted, so everything here is void.
+    pub fn lost(&self) -> bool {
+        unsafe { self.d3d.GetDeviceRemovedReason().is_err() }
+    }
+
+    /// Draw one frame, in units of 1/96 inch, and wait for the screen.
+    pub fn frame(&self, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        unsafe {
+            let surface: IDXGISurface = self.swap.GetBuffer(0)?;
+            let target = self.dc.CreateBitmapFromDxgiSurface(
+                &surface,
+                Some(&D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: PIXELS,
+                    dpiX: 96.0,
+                    dpiY: 96.0,
+                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
+                    ..Default::default()
+                }),
+            )?;
+            self.dc.SetTarget(&target);
+            self.dc.BeginDraw();
+            self.dc.SetTransform(&self.base());
+            self.dc.Clear(None);
+            let drawn = draw();
+            self.dc.SetTarget(None);
+            self.dc.EndDraw(None, None)?;
+            drawn?;
+            self.swap.Present(1, DXGI_PRESENT(0)).ok()?;
+        }
+        Ok(())
+    }
+
+    /// What was drawn last, to look at in tests.
+    #[cfg(test)]
+    pub fn snapshot(&self) -> Result<image::RgbaImage> {
+        unsafe {
+            // The last frame moved to the back of a two-buffer chain is buffer 1.
+            let shown: ID3D11Texture2D = self.swap.GetBuffer(1)?;
+            let mut d = D3D11_TEXTURE2D_DESC::default();
+            shown.GetDesc(&mut d);
+            (d.Usage, d.BindFlags, d.MiscFlags) = (D3D11_USAGE_STAGING, 0, 0);
+            d.CPUAccessFlags = D3D11_CPU_ACCESS_READ.0 as u32;
+            let mut copy = None;
+            self.d3d.CreateTexture2D(&d, None, Some(&mut copy))?;
+            let (copy, context) = (copy.context("no texture")?, self.d3d.GetImmediateContext()?);
+            context.CopyResource(&copy, &shown);
+            let mut m = D3D11_MAPPED_SUBRESOURCE::default();
+            context.Map(&copy, 0, D3D11_MAP_READ, 0, Some(&mut m))?;
+            let out = image::RgbaImage::from_fn(d.Width, d.Height, |x, y| {
+                let p = std::slice::from_raw_parts((m.pData as *const u8).add((y * m.RowPitch + x * 4) as usize), 4);
+                // On a mid grey, where the desktop would be.
+                let on = |v: u8| v.saturating_add(((255 - p[3]) as u32 * 110 / 255) as u8);
+                image::Rgba([on(p[2]), on(p[1]), on(p[0]), 255])
+            });
+            context.Unmap(&copy, 0);
+            Ok(out)
+        }
+    }
+
+    pub fn base(&self) -> Matrix3x2 {
+        Matrix3x2 { M11: self.scale, M12: 0.0, M21: 0.0, M22: self.scale, M31: 0.0, M32: 0.0 }
+    }
+
+    /// A brush that paints with a picture, from BGRA pixels.
+    pub fn picture(&self, px: &[u8], w: u32, h: u32) -> Result<ID2D1BitmapBrush> {
+        anyhow::ensure!(px.len() == (w * h * 4) as usize, "bad picture size");
+        unsafe {
+            let target: &ID2D1RenderTarget = &self.dc;
+            let bitmap = target.CreateBitmap(
+                D2D_SIZE_U { width: w, height: h },
+                Some(px.as_ptr() as _),
+                w * 4,
+                &D2D1_BITMAP_PROPERTIES { pixelFormat: PIXELS, dpiX: 96.0, dpiY: 96.0 },
+            )?;
+            Ok(target.CreateBitmapBrush(&bitmap, None, None)?)
+        }
+    }
+
+    pub fn brush(&self, c: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
+        Ok(unsafe { self.dc.CreateSolidColorBrush(&c, None)? })
+    }
+
+    pub fn pill(&self, r: D2D_RECT_F, radius: f32, c: D2D1_COLOR_F) -> Result<()> {
+        unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &self.brush(c)?) };
+        Ok(())
+    }
+
+    pub fn text(&self, text: &str, size: f32, bold: bool, align: Align, r: D2D_RECT_F, c: D2D1_COLOR_F) -> Result<()> {
+        unsafe {
+            let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+            let f = self.write.CreateTextFormat(
+                w!("Segoe UI Variable Display"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""),
+            )?;
+            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            f.SetTextAlignment(match align {
+                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
+                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
+                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
+            })?;
+            let cut = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
+            f.SetTrimming(&cut, &self.write.CreateEllipsisTrimmingSign(&f)?)?;
+            let text: Vec<u16> = text.encode_utf16().collect();
+            let brush = self.brush(c)?;
+            self.dc.DrawText(
+                &text, &f, &r, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL,
+            );
+        }
+        Ok(())
+    }
+
+    /// A triangle with soft corners, pointing right, or left for `size` < 0.
+    pub fn arrow(&self, x: f32, y: f32, size: f32, c: D2D1_COLOR_F) -> Result<()> {
+        unsafe {
+            let shape = self.d2d.CreatePathGeometry()?;
+            let sink = shape.Open()?;
+            let (h, v) = (size * 0.5, size.abs() * 0.56);
+            sink.BeginFigure(Vector2 { X: x - h, Y: y - v }, D2D1_FIGURE_BEGIN_FILLED);
+            sink.AddLine(Vector2 { X: x + h, Y: y });
+            sink.AddLine(Vector2 { X: x - h, Y: y + v });
+            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
+            sink.Close()?;
+            let b = self.brush(c)?;
+            let round = self.d2d.CreateStrokeStyle(
+                &D2D1_STROKE_STYLE_PROPERTIES1 { lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() },
+                None,
+            )?;
+            self.dc.FillGeometry(&shape, &b, None);
+            self.dc.DrawGeometry(&shape, &b, 2.5, &round);
+        }
+        Ok(())
+    }
+}

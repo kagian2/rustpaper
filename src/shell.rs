@@ -1,0 +1,683 @@
+//! The rest of the desktop: taskbar, borders and corners of app windows,
+//! Windows' accent color and the lock screen.
+//!
+//! One thread does all of it, so nothing here can hold up a wallpaper. What
+//! was there before is kept in `windows-before.json` and comes back when a
+//! setting is turned off.
+
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{
+        Mutex,
+        atomic::{AtomicU32, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Deserialize, Serialize};
+use windows::{
+    Storage::StorageFile,
+    System::UserProfile::LockScreen,
+    Win32::{
+        Foundation::*,
+        Graphics::Dwm::*,
+        System::{Com::*, DataExchange::COPYDATASTRUCT, LibraryLoader::*, Threading::GetCurrentThreadId},
+        UI::{Accessibility::*, WindowsAndMessaging::*},
+    },
+};
+use windows_core::{BOOL, HSTRING, PCSTR, PCWSTR, s, w};
+
+use crate::{
+    colors::{self, Rgb},
+    config::{self, Bar, Corners, local_dir},
+    genie,
+    platform::{self, class_name},
+};
+
+/// What the desktop should look like.
+#[derive(Clone, PartialEq)]
+pub struct Wish {
+    pub taskbar: config::Taskbar,
+    pub windows: config::Windows,
+    /// Taken from the wallpaper on the main monitor.
+    pub color: Option<Rgb>,
+    /// A still of it.
+    pub picture: Option<PathBuf>,
+}
+
+static WISH: Mutex<Option<Wish>> = Mutex::new(None);
+static THREAD: AtomicU32 = AtomicU32::new(0);
+const WM_WISH: u32 = WM_APP + 20;
+const WM_LEAVE: u32 = WM_APP + 21;
+/// Something about a window changed: wParam is the window, lParam the event.
+const WM_WINDOW: u32 = WM_APP + 22;
+
+pub fn wish(new: Wish) {
+    static START: std::sync::Once = std::sync::Once::new();
+    let mut now = WISH.lock().unwrap();
+    if now.as_ref() == Some(&new) {
+        return;
+    }
+    *now = Some(new);
+    drop(now);
+    START.call_once(|| {
+        std::thread::spawn(run);
+    });
+    unsafe {
+        let _ = PostThreadMessageW(THREAD.load(SeqCst), WM_WISH, WPARAM(0), LPARAM(0));
+    }
+}
+
+/// Put the taskbar and all windows back. Waits for it, but not forever.
+pub fn leave() {
+    let id = THREAD.load(SeqCst);
+    if id != 0 && unsafe { PostThreadMessageW(id, WM_LEAVE, WPARAM(0), LPARAM(0)) }.is_ok() {
+        let until = Instant::now() + Duration::from_secs(2);
+        while THREAD.load(SeqCst) != 0 && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+/// How Windows looked before RustPaper changed it.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct Before {
+    accent: Option<(u32, u32)>,
+    lock: Option<String>,
+}
+
+fn before_path() -> PathBuf {
+    local_dir().join("windows-before.json")
+}
+
+impl Before {
+    fn load() -> Self {
+        std::fs::read_to_string(before_path()).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default()
+    }
+
+    fn save(&self) {
+        if let Err(e) = serde_json::to_string(self).map_err(Into::into).and_then(|t| std::fs::write(before_path(), t)) {
+            log::warn!("remembering how Windows looked: {e}");
+        }
+    }
+}
+
+/// An app window we changed.
+#[derive(Default)]
+struct Touched {
+    /// Border, corners and title bar as last set.
+    set: (u32, i32, u32),
+    /// Percent; moves to its goal in small steps.
+    clear: f32,
+    ours: bool,
+    /// Windows' own minimize animation is off.
+    still: bool,
+    /// Where it is, and where on the taskbar the user clicked for it.
+    place: Option<RECT>,
+    button: Option<i32>,
+}
+
+struct Shell {
+    wish: Wish,
+    before: Before,
+    windows: HashMap<isize, Touched>,
+    front: isize,
+    taskbar: Option<String>,
+    accent: Option<Rgb>,
+    lock: Option<PathBuf>,
+}
+
+fn run() {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let mut msg = MSG::default();
+        // Makes the message queue before anyone posts to it.
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+        THREAD.store(GetCurrentThreadId(), SeqCst);
+        let hook = |from, to| SetWinEventHook(from, to, None, Some(event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
+        let _hooks = [
+            hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
+            hook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
+            hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
+            hook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+        ];
+        let Some(wish) = WISH.lock().unwrap().clone() else { return };
+        let mut s = Shell {
+            wish,
+            before: Before::load(),
+            windows: HashMap::new(),
+            front: GetForegroundWindow().0 as isize,
+            taskbar: None,
+            accent: None,
+            lock: None,
+        };
+        s.all();
+        let mut checked = Instant::now();
+        loop {
+            let moving = s.fade();
+            let wait = if moving { 10 } else if s.wish.taskbar.style != Bar::Off || s.wish.windows.minimize { 500 } else { u32::MAX };
+            MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                match msg.message {
+                    WM_WISH => {
+                        if let Some(w) = WISH.lock().unwrap().clone() {
+                            s.wish = w;
+                        }
+                        s.all();
+                    }
+                    WM_LEAVE => {
+                        s.undo_windows();
+                        let _ = tell_taskbar("off");
+                        THREAD.store(0, SeqCst);
+                        return;
+                    }
+                    WM_WINDOW => s.window(msg.wParam.0 as isize, msg.lParam.0 as u32),
+                    _ => {
+                        DispatchMessageW(&msg);
+                    }
+                }
+            }
+            if checked.elapsed() > Duration::from_millis(400) {
+                checked = Instant::now();
+                s.taskbar();
+                s.place(s.front);
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if object == OBJID_WINDOW.0 && child == 0 && !hwnd.is_invalid() {
+        unsafe {
+            let _ = PostThreadMessageW(GetCurrentThreadId(), WM_WINDOW, WPARAM(hwnd.0 as usize), LPARAM(event as isize));
+        }
+    }
+}
+
+/// Whether this is a window of an app, with a frame around it.
+fn is_app(hwnd: HWND) -> bool {
+    unsafe {
+        let style = WINDOW_STYLE(GetWindowLongPtrW(hwnd, GWL_STYLE) as u32);
+        let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);
+        if !IsWindowVisible(hwnd).as_bool()
+            || style.contains(WS_CHILD)
+            || !(style.contains(WS_CAPTION) || style.contains(WS_THICKFRAME))
+            || ex.contains(WS_EX_TOOLWINDOW)
+            || GetAncestor(hwnd, GA_ROOT) != hwnd
+        {
+            return false;
+        }
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+        let shell = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd", "XamlExplorerHostIslandWindow"];
+        cloaked == 0 && !shell.contains(&class_name(hwnd).as_str())
+    }
+}
+
+/// Where along a taskbar the cursor is, if it is on one.
+fn on_taskbar() -> Option<i32> {
+    let (x, y) = platform::cursor()?;
+    let under = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+    matches!(class_name(under).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd").then_some(x)
+}
+
+fn put(hwnd: HWND, what: DWMWINDOWATTRIBUTE, value: u32) {
+    // Refused for programs that run as administrator.
+    unsafe {
+        let _ = DwmSetWindowAttribute(hwnd, what, &value as *const _ as _, 4);
+    }
+}
+
+/// Blend two colors, `t` of the second.
+fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
+    std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t) as u8)
+}
+
+impl Shell {
+    fn all(&mut self) {
+        self.each_window();
+        self.taskbar();
+        if let Err(e) = self.accent() {
+            log::warn!("accent color: {e:#}");
+        }
+        if let Err(e) = self.lock_screen() {
+            log::warn!("lock screen: {e:#}");
+        }
+    }
+
+    fn color(&self, setting: &str) -> Rgb {
+        colors::parse(setting).or(self.wish.color).unwrap_or([200, 200, 205])
+    }
+
+    fn each_window(&mut self) {
+        unsafe extern "system" fn each(hwnd: HWND, out: LPARAM) -> BOOL {
+            unsafe { (*(out.0 as *mut Vec<isize>)).push(hwnd.0 as isize) };
+            true.into()
+        }
+        let w = &self.wish.windows;
+        if !w.borders && !w.titles && w.corners == Corners::Default && w.fade >= 100 && !w.minimize {
+            return self.undo_windows();
+        }
+        let mut found = Vec::<isize>::new();
+        unsafe {
+            let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize));
+        }
+        for h in found {
+            self.dress(h);
+        }
+    }
+
+    fn window(&mut self, h: isize, event: u32) {
+        match event {
+            EVENT_OBJECT_DESTROY => drop(self.windows.remove(&h)),
+            EVENT_SYSTEM_MINIMIZESTART => self.minimize(h),
+            EVENT_SYSTEM_MINIMIZEEND => self.dress(h),
+            EVENT_SYSTEM_FOREGROUND => {
+                let old = std::mem::replace(&mut self.front, h);
+                self.dress(old);
+                self.dress(h);
+                self.place(h);
+                if let (Some(x), Some(t)) = (on_taskbar(), self.windows.get_mut(&h)) {
+                    t.button = Some(x);
+                }
+            }
+            _ => self.dress(h),
+        }
+    }
+
+    /// Give one window its border, corners and title bar.
+    fn dress(&mut self, h: isize) {
+        let hwnd = HWND(h as _);
+        let w = self.wish.windows.clone();
+        let wanted = w.borders || w.titles || w.corners != Corners::Default || w.fade < 100 || w.minimize;
+        if !wanted || !is_app(hwnd) {
+            return;
+        }
+        let color = self.color(&w.color);
+        let front = h == self.front;
+        let border = match (w.borders, front) {
+            (false, _) => DWMWA_COLOR_DEFAULT,
+            (true, true) => colors::bgr(color),
+            (true, false) => colors::bgr(mix(color, [52, 52, 56], 0.8)),
+        };
+        let corners = match w.corners {
+            Corners::Default => DWMWCP_DEFAULT,
+            Corners::Round => DWMWCP_ROUND,
+            Corners::Small => DWMWCP_ROUNDSMALL,
+            Corners::Square => DWMWCP_DONOTROUND,
+        };
+        let title = if w.titles { colors::bgr(mix(color, [18, 18, 20], if front { 0.72 } else { 0.86 })) } else { DWMWA_COLOR_DEFAULT };
+        let new = (border, corners.0, title);
+        let t = self.windows.entry(h).or_insert(Touched {
+            clear: 100.0,
+            set: (DWMWA_COLOR_DEFAULT, 0, DWMWA_COLOR_DEFAULT),
+            ..Default::default()
+        });
+        let iconic = unsafe { IsIconic(hwnd) }.as_bool();
+        if t.still != (w.minimize && !iconic) {
+            t.still = !t.still;
+            put(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, t.still as u32);
+        }
+        let old = std::mem::replace(&mut t.set, new);
+        if old.0 != new.0 {
+            put(hwnd, DWMWA_BORDER_COLOR, new.0);
+        }
+        if old.1 != new.1 {
+            put(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, new.1 as u32);
+        }
+        if old.2 != new.2 {
+            put(hwnd, DWMWA_CAPTION_COLOR, new.2);
+        }
+        if t.place.is_none() {
+            self.place(h);
+        }
+    }
+
+    /// Remember where a window is; once it minimizes, that is gone.
+    fn place(&mut self, h: isize) {
+        let hwnd = HWND(h as _);
+        if let Some(t) = self.windows.get_mut(&h).filter(|_| self.wish.windows.minimize) {
+            let mut r = RECT::default();
+            unsafe {
+                if !IsIconic(hwnd).as_bool() && GetWindowRect(hwnd, &mut r).is_ok() {
+                    t.place = Some(r);
+                }
+            }
+        }
+    }
+
+    fn minimize(&mut self, h: isize) {
+        let hwnd = HWND(h as _);
+        let mut animate = BOOL(1);
+        unsafe {
+            let _ = SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut animate as *mut _ as _), Default::default());
+        }
+        let Some(t) = self.windows.get_mut(&h).filter(|t| t.still) else { return };
+        // Coming back uses Windows' own animation.
+        t.still = false;
+        put(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 0);
+        let Some(from) = t.place.filter(|r| r.right - r.left > 40 && r.bottom - r.top > 40) else { return };
+        if !animate.as_bool() || !self.wish.windows.minimize {
+            return;
+        }
+        let screen = platform::monitor_at((from.left + from.right) / 2, (from.top + from.bottom) / 2);
+        let clicked = on_taskbar().or(t.button).filter(|x| (screen.left..screen.right).contains(x));
+        t.button = clicked;
+        // Otherwise about where the icons are.
+        let x = clicked.unwrap_or(screen.left + (screen.right - screen.left) * if platform::icons_left() { 20 } else { 50 } / 100);
+        genie::pour(h, from, (x, screen.bottom));
+    }
+
+    /// Move windows towards how see-through they should be. True while any does.
+    fn fade(&mut self) -> bool {
+        let idle = self.wish.windows.fade.clamp(30, 100) as f32;
+        let mut moving = false;
+        for (h, t) in &mut self.windows {
+            let to = if *h == self.front { 100.0 } else { idle };
+            if t.clear == to {
+                continue;
+            }
+            t.clear += (to - t.clear).clamp(-3.0, 3.0);
+            moving |= t.clear != to;
+            unsafe { see_through(HWND(*h as _), t) };
+        }
+        moving
+    }
+
+    fn undo_windows(&mut self) {
+        for (h, mut t) in self.windows.drain() {
+            let hwnd = HWND(h as _);
+            if t.set.0 != DWMWA_COLOR_DEFAULT {
+                put(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT);
+            }
+            if t.set.1 != 0 {
+                put(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, 0);
+            }
+            if t.set.2 != DWMWA_COLOR_DEFAULT {
+                put(hwnd, DWMWA_CAPTION_COLOR, DWMWA_COLOR_DEFAULT);
+            }
+            if t.still {
+                put(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 0);
+            }
+            t.clear = 100.0;
+            unsafe { see_through(hwnd, &mut t) };
+        }
+    }
+
+    fn taskbar(&mut self) {
+        let t = &self.wish.taskbar;
+        let solid = t.solid && platform::maximized_on_main();
+        let style = if t.style == Bar::Off || solid { "off".to_string() } else { self.style() };
+        // A new Explorer knows nothing yet; its window is another one.
+        let known = taskbar_window().map(|w| format!("{:?} {style}", w.0));
+        if (known.is_some() && known == self.taskbar) || (style == "off" && known.is_none()) {
+            return;
+        }
+        match tell_taskbar(&style) {
+            Ok(_) => self.taskbar = taskbar_window().map(|w| format!("{:?} {style}", w.0)),
+            Err(e) => {
+                if self.taskbar.as_deref() != Some("failed") {
+                    log::warn!("taskbar: {e:#}");
+                }
+                self.taskbar = Some("failed".into());
+                // Not again until something changes; Explorer may not like it.
+                self.wish.taskbar.style = Bar::Off;
+            }
+        }
+    }
+
+    fn style(&self) -> String {
+        let t = &self.wish.taskbar;
+        let [r, g, b] = match t.color.as_str() {
+            "auto" => mix(self.color("auto"), [16, 16, 19], 0.6),
+            c => self.color(c),
+        };
+        let alpha = t.opacity.min(100) * 255 / 100;
+        let mode = match t.style {
+            Bar::Clear => "clear",
+            Bar::Blur => "blur",
+            _ => "tint",
+        };
+        // Windows blurs the whole bar or nothing.
+        let (margin, radius) = if t.style == Bar::Blur { (0, 0) } else { (t.margin, t.radius) };
+        format!("{mode};#{alpha:02X}{r:02X}{g:02X}{b:02X};{margin};{radius}")
+    }
+
+    fn accent(&mut self) -> Result<()> {
+        if !self.wish.windows.accent {
+            self.accent = None;
+            if let Some((start, accent)) = self.before.accent.take() {
+                set_accent(start, accent)?;
+                self.before.save();
+            }
+            return Ok(());
+        }
+        let Some(color) = self.wish.color.filter(|c| self.accent != Some(*c)) else { return Ok(()) };
+        if self.before.accent.is_none() {
+            self.before.accent = Some(get_accent()?);
+            self.before.save();
+        }
+        self.accent = Some(color);
+        // White text sits on it, so not too light.
+        let c = 0xff00_0000 | colors::bgr(mix(color, [0, 0, 0], 0.22));
+        set_accent(c, c)
+    }
+
+    fn lock_screen(&mut self) -> Result<()> {
+        let set = |file: &str| -> Result<()> {
+            let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(file))?.join()?;
+            LockScreen::SetImageFileAsync(&file)?.join()?;
+            Ok(())
+        };
+        if !self.wish.windows.lock {
+            self.lock = None;
+            if let Some(old) = self.before.lock.take() {
+                self.before.save();
+                if !old.is_empty() {
+                    set(&old)?;
+                }
+            }
+            return Ok(());
+        }
+        let Some(picture) = self.wish.picture.clone().filter(|p| self.lock.as_ref() != Some(p)) else { return Ok(()) };
+        if self.before.lock.is_none() {
+            let old = LockScreen::OriginalImageFile().and_then(|u| u.RawUri());
+            let old = old.map(|p| local_path(&p.to_string_lossy())).unwrap_or_default();
+            // Empty means there is nothing to go back to, as with Spotlight.
+            self.before.lock = Some(if std::path::Path::new(&old).is_file() { old } else { String::new() });
+            self.before.save();
+        }
+        self.lock = Some(picture.clone());
+        set(&picture.to_string_lossy())
+    }
+}
+
+/// The path in a `file:///` address, or the text itself.
+fn local_path(uri: &str) -> String {
+    let Some(rest) = uri.strip_prefix("file:///") else { return uri.into() };
+    let (mut out, mut i, b) = (Vec::new(), 0, rest.as_bytes());
+    while i < b.len() {
+        let code = rest.get(i + 1..i + 3).and_then(|h| u8::from_str_radix(h, 16).ok());
+        match (b[i], code) {
+            (b'%', Some(c)) => {
+                out.push(c);
+                i += 3;
+            }
+            (c, _) => {
+                out.push(if c == b'/' { b'\\' } else { c });
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+unsafe fn see_through(hwnd: HWND, t: &mut Touched) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let layered = ex as u32 & WS_EX_LAYERED.0 != 0;
+        if t.clear >= 100.0 {
+            if t.ours && layered {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+                SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+            }
+            t.ours = false;
+            return;
+        }
+        // Windows that already do this by themselves are left alone.
+        if layered && !t.ours {
+            return;
+        }
+        if !layered {
+            SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+            t.ours = true;
+        }
+        let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), (t.clear * 2.55) as u8, LWA_ALPHA);
+    }
+}
+
+/// Our library inside Explorer; the number is its version.
+const BAR: PCWSTR = w!("RustPaperTaskbar10");
+
+/// Where it listens.
+fn taskbar_window() -> Option<HWND> {
+    unsafe { FindWindowExW(Some(HWND_MESSAGE), None, BAR, None).ok() }
+}
+
+fn tell_taskbar(style: &str) -> Result<usize> {
+    if taskbar_window().is_none() {
+        if style == "off" {
+            return Ok(0);
+        }
+        enter_explorer()?;
+    }
+    // One for every thread of Explorer that draws a taskbar.
+    let (mut last, mut changed) = (None, 0);
+    unsafe {
+        let me = FindWindowW(crate::ui::CONTROL_CLASS, None).unwrap_or_default();
+        while let Ok(w) = FindWindowExW(Some(HWND_MESSAGE), last, BAR, None) {
+            let d = COPYDATASTRUCT { dwData: 0, cbData: style.len() as u32, lpData: style.as_ptr() as _ };
+            let data = LPARAM(&d as *const _ as isize);
+            SendMessageTimeoutW(w, WM_COPYDATA, WPARAM(me.0 as usize), data, SMTO_ABORTIFHUNG, 1000, None);
+            // It puts the style on right after it got it.
+            let ask = |m| {
+                let mut answer = 0;
+                SendMessageTimeoutW(w, m, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 1000, Some(&mut answer));
+                answer
+            };
+            std::thread::sleep(Duration::from_millis(30));
+            changed += ask(WM_APP + 1);
+            let refused = ask(WM_APP + 2);
+            if refused != 0 {
+                log::warn!("taskbar: step {} was refused with {:#010x}", refused >> 32, refused as u32);
+            }
+            last = Some(w);
+        }
+    }
+    log::debug!("taskbar: {style}, {changed} properties");
+    ensure!(last.is_some(), "the taskbar did not answer");
+    Ok(changed)
+}
+
+/// Get our library loaded into Explorer's taskbar thread.
+fn enter_explorer() -> Result<()> {
+    unsafe {
+        let bar = FindWindowW(w!("Shell_TrayWnd"), None).context("there is no taskbar")?;
+        let content = FindWindowExW(Some(bar), None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None);
+        ensure!(content.is_ok(), "only the Windows 11 taskbar can be changed");
+        let from = std::env::current_exe()?.with_file_name("rustpaper_taskbar.dll");
+        let bytes = std::fs::read(&from).with_context(|| format!("{} is missing", from.display()))?;
+        // Explorer keeps the file open, so it uses a copy: updates stay possible.
+        let mark = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3));
+        let copy = local_dir().join(format!("taskbar-{mark:016x}.dll"));
+        if std::fs::metadata(&copy).map_or(true, |m| m.len() != bytes.len() as u64) {
+            std::fs::write(&copy, bytes)?;
+        }
+        let library = LoadLibraryW(&HSTRING::from(copy.as_os_str()))?;
+        let result = (|| {
+            let enter = GetProcAddress(library, s!("enter")).context("a damaged library")?;
+            let enter: unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT = std::mem::transmute(enter);
+            let thread = GetWindowThreadProcessId(bar, None);
+            let hook = SetWindowsHookExW(WH_CALLWNDPROC, Some(enter), Some(library.into()), thread)?;
+            let message = RegisterWindowMessageW(w!("RustPaperTaskbarEnter10"));
+            SendMessageTimeoutW(bar, message, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 2000, None);
+            let _ = UnhookWindowsHookEx(hook);
+            for _ in 0..100 {
+                if taskbar_window().is_some() {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            bail!("this version of Windows did not let RustPaper in")
+        })();
+        let _ = FreeLibrary(library);
+        result
+    }
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct Preference {
+    start: u32,
+    accent: u32,
+}
+
+/// Windows' own function behind the color page of its settings; it has no name.
+fn uxtheme(number: usize) -> Result<unsafe extern "system" fn(*mut Preference, BOOL) -> i32> {
+    unsafe {
+        let m = LoadLibraryExW(w!("uxtheme.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32)?;
+        let f = GetProcAddress(m, PCSTR(number as *const u8)).context("this Windows has no way to set its color")?;
+        Ok(std::mem::transmute::<unsafe extern "system" fn() -> isize, unsafe extern "system" fn(*mut Preference, BOOL) -> i32>(f))
+    }
+}
+
+fn get_accent() -> Result<(u32, u32)> {
+    let mut p = Preference::default();
+    let r = unsafe { uxtheme(120)?(&mut p, false.into()) };
+    ensure!(r >= 0, "error {r:#x}");
+    Ok((p.start, p.accent))
+}
+
+fn set_accent(start: u32, accent: u32) -> Result<()> {
+    let r = unsafe { uxtheme(122)?(&mut Preference { start, accent }, true.into()) };
+    ensure!(r >= 0, "error {r:#x}");
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Only looks; `cargo test accent_reads -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn accent_reads() {
+        let (start, accent) = get_accent().unwrap();
+        println!("start {start:08x} accent {accent:08x}");
+    }
+
+    /// Changes the real taskbar until the next call: `RP_BAR='blur;#80102030;0;0' ...`
+    #[test]
+    #[ignore]
+    fn dress_the_taskbar() {
+        let start = Instant::now();
+        let r = tell_taskbar(&std::env::var("RP_BAR").unwrap());
+        let ask = |m| unsafe { SendMessageW(taskbar_window().unwrap_or_default(), m, None, None).0 };
+        println!("refused {:#x}", ask(WM_APP + 2));
+        println!("{r:?} in {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn mixes_colors() {
+        assert_eq!(mix([0, 100, 200], [100, 0, 200], 0.5), [50, 50, 200]);
+    }
+
+    #[test]
+    fn reads_file_addresses() {
+        assert_eq!(local_path("file:///C:/My%20Pictures/a.jpg"), r"C:\My Pictures\a.jpg");
+        assert_eq!(local_path(r"C:\100%.jpg"), r"C:\100%.jpg");
+    }
+}

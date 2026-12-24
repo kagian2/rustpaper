@@ -28,6 +28,10 @@ pub enum Cmd {
     Next,
     /// One monitor's next or previous wallpaper: the one at this point, or all.
     Step { back: bool, at: Option<(i32, i32)> },
+    /// Open the picker for the monitor at this point.
+    Pick((i32, i32)),
+    /// What was picked. `covered`: the picker hides the change from view.
+    Take { source: String, monitor: String, back: bool, covered: bool },
     Mute,
     /// Add what is on screen to the favorites, or take it out.
     Like,
@@ -36,7 +40,20 @@ pub enum Cmd {
     Look,
     /// Change how one wallpaper looks; `None` puts it back.
     Adjust { source: String, adjust: Option<Adjust>, save: bool },
+    /// One of the settings a web wallpaper brings itself; `None` resets all.
+    Property { source: String, change: Option<(String, serde_json::Value)>, save: bool },
+    /// Get the interactive wallpapers.
+    Extras,
     Favorite(String, bool),
+    /// Take another wallpaper program off this PC.
+    Uninstall(String),
+    /// Wallpapers that have a new place: old and new.
+    Moved(Vec<(String, String)>),
+    Notice(String),
+    /// Look for a new version now.
+    Update,
+    /// Quit and start again.
+    Restart,
     /// All settings back to how they came. Wallpapers stay.
     Reset,
     /// The first wallpapers are here.
@@ -73,6 +90,8 @@ RustPaper: live wallpapers that stay off your GPU
   rustpaper                             start, or open settings if running
   rustpaper set <wallpaper> [monitor]   monitor is a number, 1 for DISPLAY1
   rustpaper pause | resume | next | previous | reload | settings | quit
+  rustpaper pick [next|previous|take|close]
+                                        open the picker, or steer it
   rustpaper snapshot <shader> <out.png> render one frame to a file
 
 <wallpaper> is an image, GIF, video, .html or .glsl file, a web address, a

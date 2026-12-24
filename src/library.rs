@@ -78,6 +78,9 @@ pub fn tidy(config: &mut Config) -> bool {
     let old = old_dir();
     let gone = |s: &String| s.starts_with("builtin:") || Path::new(s).starts_with(&old);
     let w = &mut config.wallpaper;
+    if std::mem::take(&mut w.rotate_favorites) {
+        w.playing = "*".into();
+    }
     let before = (w.library.len(), w.monitors.len(), w.default.clone());
     w.library.retain(|s| !gone(s));
     w.monitors.retain(|_, s| !gone(s));
@@ -318,6 +321,23 @@ pub fn get(host: PCWSTR, path: &str, mut each: impl FnMut(&[u8]) -> Result<()>) 
             each(chunk)?;
         }
     }
+}
+
+/// Fetch a zip file from GitHub and unpack it into the folder `to`.
+pub fn unpack(url: &str, sha256: &str, to: &Path, mut each: impl FnMut(u64)) -> Result<()> {
+    let zip = to.join("download.zip");
+    let mut f = File::create(&zip)?;
+    let hash = get(GITHUB, url, |chunk| {
+        each(chunk.len() as u64);
+        Ok(f.write_all(chunk)?)
+    })?;
+    drop(f);
+    ensure!(hash == sha256, "the download was damaged");
+    // Part of Windows since 10; by full path, so nothing else can pose as it.
+    let tar = PathBuf::from(std::env::var_os("SystemRoot").context("no SystemRoot")?).join(r"System32\tar.exe");
+    let done = crate::render::mpv::quiet(&tar).arg("-xf").arg(&zip).arg("-C").arg(to).status()?;
+    ensure!(done.success(), "the archive could not be unpacked");
+    Ok(std::fs::remove_file(zip)?)
 }
 
 struct Sha256(BCRYPT_HASH_HANDLE);

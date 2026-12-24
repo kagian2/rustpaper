@@ -24,9 +24,24 @@ use crate::{
     source::{Item, Media},
 };
 
-const SMALL: (u32, u32) = (480, 270);
-/// Behind the glass theme.
-const BIG: (u32, u32) = (1280, 720);
+#[derive(Clone, Copy, PartialEq)]
+pub enum Size {
+    Small,
+    /// Behind the glass theme and in the picker.
+    Big,
+    /// For the lock screen.
+    Full,
+}
+
+impl Size {
+    fn about(self) -> (&'static str, (u32, u32)) {
+        match self {
+            Size::Small => ("", (480, 270)),
+            Size::Big => ("-big", (1280, 720)),
+            Size::Full => ("-full", (2560, 1440)),
+        }
+    }
+}
 
 pub struct Missing {
     path: PathBuf,
@@ -41,19 +56,19 @@ pub fn dir() -> PathBuf {
 }
 
 /// File name of a finished thumbnail. Otherwise queues it in `missing`.
-pub fn lookup(source: &str, item: &Item, big: bool, missing: &mut Vec<Missing>) -> Option<String> {
+pub fn lookup(source: &str, item: &Item, size: Size, missing: &mut Vec<Missing>) -> Option<String> {
     let mut h = DefaultHasher::new();
     source.hash(&mut h);
     if let Media::Shader(code) = &item.media {
         code.hash(&mut h);
     }
-    let name = format!("{:016x}{}.jpg", h.finish(), if big { "-big" } else { "" });
+    let name = format!("{:016x}{}.jpg", h.finish(), size.about().0);
     let path = dir().join(&name);
     match std::fs::metadata(&path) {
         // An empty file marks something that has no preview.
         Ok(m) => (m.len() > 0).then_some(name),
         Err(_) => {
-            missing.push(Missing { path, item: item.clone(), size: if big { BIG } else { SMALL } });
+            missing.push(Missing { path, item: item.clone(), size: size.about().1 });
             None
         }
     }

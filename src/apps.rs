@@ -1,0 +1,278 @@
+//! The programs RustPaper takes over from, and taking them off this PC when
+//! their owner asks for it.
+
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Serialize;
+use windows::{
+    ApplicationModel::Package,
+    Management::Deployment::PackageManager,
+    Win32::{
+        Foundation::ERROR_SUCCESS,
+        System::{Com::*, Registry::*},
+        UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+    },
+};
+use windows_core::{HSTRING, PCWSTR, PWSTR, w};
+
+use crate::{
+    cmd::{self, Cmd},
+    platform::wide,
+    shop,
+};
+
+/// How a program leaves.
+#[derive(Clone)]
+enum Way {
+    /// Its own uninstaller.
+    Run(String),
+    Steam,
+    /// The full name of a Store package.
+    Store(String),
+}
+
+#[derive(Clone, Serialize)]
+pub struct App {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// `asked` once its uninstaller is on its way.
+    pub asked: bool,
+    #[serde(skip)]
+    way: Way,
+}
+
+/// Name here, display name of its uninstaller, name of its Store package.
+const KNOWN: [(&str, &str, &str, &str); 3] = [
+    ("lively", "Lively Wallpaper", "Lively Wallpaper", "rocksdanister.LivelyWallpaper"),
+    ("engine", "Wallpaper Engine", "Wallpaper Engine", ""),
+    ("translucent", "TranslucentTB", "TranslucentTB", "TranslucentTB"),
+];
+
+static FOUND: Mutex<(Vec<App>, Option<Instant>)> = Mutex::new((Vec::new(), None));
+static ASKED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+
+/// What is installed, as of a few seconds ago. The first call knows nothing.
+pub fn installed() -> Vec<App> {
+    static LOOKING: AtomicBool = AtomicBool::new(false);
+    let found = FOUND.lock().unwrap();
+    if found.1.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) && !LOOKING.swap(true, SeqCst) {
+        std::thread::spawn(|| {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let apps = look();
+            *FOUND.lock().unwrap() = (apps, Some(Instant::now()));
+            LOOKING.store(false, SeqCst);
+        });
+    }
+    let asked = ASKED.lock().unwrap();
+    found.0.iter().cloned().map(|a| App { asked: asked.contains(&a.id), ..a }).collect()
+}
+
+fn look() -> Vec<App> {
+    let entries = uninstallers();
+    let packages = packages().unwrap_or_default();
+    let find = |&(id, name, shown, package): &(&'static str, &'static str, &str, &str)| {
+        let store = packages.iter().find(|p| !package.is_empty() && p.0.ends_with(package)).map(|p| Way::Store(p.1.clone()));
+        let way = store.or_else(|| {
+            let e = entries.iter().find(|e| e.0.starts_with(shown))?;
+            Some(if id == "engine" && e.1.contains("steam://") { Way::Steam } else { Way::Run(e.1.clone()) })
+        })?;
+        Some(App { id, name, asked: false, way })
+    };
+    KNOWN.iter().filter_map(find).collect()
+}
+
+/// Display name and uninstall command of every classic program.
+fn uninstallers() -> Vec<(String, String)> {
+    let mut all = Vec::new();
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        for view in [KEY_WOW64_64KEY, KEY_WOW64_32KEY] {
+            unsafe {
+                let mut key = HKEY::default();
+                let path = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall");
+                if RegOpenKeyExW(root, path, None, KEY_READ | view, &mut key) != ERROR_SUCCESS {
+                    continue;
+                }
+                for i in 0.. {
+                    let (mut name, mut n) = ([0u16; 256], 256);
+                    if RegEnumKeyExW(key, i, Some(PWSTR(name.as_mut_ptr())), &mut n, None, None, None, None) != ERROR_SUCCESS {
+                        break;
+                    }
+                    let value = |v: PCWSTR| {
+                        let mut buf = [0u16; 1024];
+                        let mut size = size_of_val(&buf) as u32;
+                        let r = RegGetValueW(key, PCWSTR(name.as_ptr()), v, RRF_RT_REG_SZ, None, Some(buf.as_mut_ptr() as _), Some(&mut size));
+                        let end = buf.iter().position(|&c| c == 0)?;
+                        (r == ERROR_SUCCESS).then(|| String::from_utf16_lossy(&buf[..end]))
+                    };
+                    if let (Some(n), Some(u)) = (value(w!("DisplayName")), value(w!("UninstallString"))) {
+                        all.push((n, u));
+                    }
+                }
+                let _ = RegCloseKey(key);
+            }
+        }
+    }
+    all
+}
+
+/// Name and full name of this user's Store apps.
+fn packages() -> Result<Vec<(String, String)>> {
+    let name = |p: Package| {
+        let id = p.Id()?;
+        windows_core::Result::Ok((id.Name()?.to_string_lossy(), id.FullName()?.to_string_lossy()))
+    };
+    // An empty user means whoever runs this, and needs no administrator.
+    let all = PackageManager::new()?.FindPackagesByUserSecurityId(&HSTRING::new())?;
+    Ok(all.into_iter().filter_map(|p| name(p).ok()).collect())
+}
+
+/// Program and arguments of an uninstall command.
+fn split(command: &str) -> Option<(&str, &str)> {
+    if let Some(rest) = command.trim().strip_prefix('"') {
+        return rest.split_once('"').map(|(a, b)| (a, b.trim()));
+    }
+    // Without quotes the path may still have spaces in it.
+    let end = command.to_ascii_lowercase().find(".exe")? + 4;
+    Some((command[..end].trim(), command.get(end..)?.trim()))
+}
+
+fn open(what: &str, with: &str) -> Result<()> {
+    let r = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(what), &HSTRING::from(with), None, SW_SHOWNORMAL) };
+    ensure!(r.0 as usize > 32, "Windows could not open {what}");
+    Ok(())
+}
+
+/// Uninstall one of them, in the background. Wallpapers in `ours` that live in
+/// its folders move out first.
+pub fn uninstall(id: &str, ours: Vec<String>) {
+    let app = FOUND.lock().unwrap().0.iter().find(|a| a.id == id).cloned();
+    let Some(app) = app else { return };
+    ASKED.lock().unwrap().push(app.id);
+    std::thread::spawn(move || {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+        let result = rescue(&app, ours).and_then(|()| match &app.way {
+            Way::Run(command) => {
+                let (exe, args) = split(command).context("its uninstaller is missing")?;
+                ensure!(Path::new(exe).is_file(), "its uninstaller is missing");
+                open(exe, args)
+            }
+            Way::Steam => open("steam://uninstall/431960", ""),
+            Way::Store(package) => {
+                let done = PackageManager::new()?.RemovePackageAsync(&HSTRING::from(package))?.join()?;
+                let e = done.ExtendedErrorCode()?;
+                if e.is_err() {
+                    bail!("{}", e.message());
+                }
+                Ok(())
+            }
+        });
+        if let Err(e) = result {
+            log::error!("uninstalling {}: {e:#}", app.name);
+            cmd::send(Cmd::Notice(format!("{} is still installed: {e:#}", app.name)));
+        }
+        ASKED.lock().unwrap().retain(|a| *a != app.id);
+        FOUND.lock().unwrap().1 = None;
+        cmd::send(Cmd::Report);
+    });
+}
+
+/// Where a program keeps wallpapers.
+fn homes(id: &str) -> Vec<PathBuf> {
+    match id {
+        "lively" => crate::source::lively_folders(),
+        "engine" => crate::source::engine_folders(),
+        _ => Vec::new(),
+    }
+}
+
+/// Copy the wallpapers we play out of a program's folders.
+fn rescue(app: &App, ours: Vec<String>) -> Result<()> {
+    let homes = homes(app.id);
+    let to = shop::dir().join(app.id);
+    let mut moved = Vec::new();
+    for source in ours {
+        let path = Path::new(&source);
+        let Some(home) = homes.iter().find(|h| path.starts_with(h)) else { continue };
+        let name = path.strip_prefix(home)?;
+        let new = to.join(name);
+        copy(path, &new).with_context(|| format!("{} could not be copied", path.display()))?;
+        moved.push((source, new.to_string_lossy().into_owned()));
+    }
+    if !moved.is_empty() {
+        cmd::send(Cmd::Moved(moved));
+    }
+    Ok(())
+}
+
+fn copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    if from.is_file() {
+        if let Some(up) = to.parent() {
+            std::fs::create_dir_all(up)?;
+        }
+        return std::fs::copy(from, to).map(drop);
+    }
+    std::fs::create_dir_all(to)?;
+    for f in std::fs::read_dir(from)? {
+        let f = f?;
+        // Links could lead anywhere.
+        if !f.file_type()?.is_symlink() {
+            copy(&f.path(), &to.join(f.file_name()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Whether TranslucentTB is styling the taskbar right now, as we would.
+pub fn translucent_runs() -> bool {
+    let name = wide("TTB_WorkerWindow");
+    unsafe { windows::Win32::UI::WindowsAndMessaging::FindWindowW(PCWSTR(name.as_ptr()), None).is_ok() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_uninstall_commands() {
+        assert_eq!(split(r#""C:\A b\u.exe" /X"#), Some((r"C:\A b\u.exe", "/X")));
+        assert_eq!(split(r"C:\A b\u.EXE /X"), Some((r"C:\A b\u.EXE", "/X")));
+        assert_eq!(split("nothing"), None);
+    }
+
+    #[test]
+    fn copies_folders() {
+        let t = std::env::temp_dir().join(format!("rustpaper-copy-{}", std::process::id()));
+        std::fs::create_dir_all(t.join(r"a\b")).unwrap();
+        std::fs::write(t.join(r"a\b\c.txt"), "x").unwrap();
+        copy(&t.join("a"), &t.join(r"z\a")).unwrap();
+        assert_eq!(std::fs::read(t.join(r"z\a\b\c.txt")).unwrap(), b"x");
+        std::fs::remove_dir_all(t).unwrap();
+    }
+
+    /// Only looks: `cargo test lists_apps -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn lists_apps() {
+        for a in look() {
+            let way = match &a.way {
+                Way::Run(c) => format!("runs {:?}", split(c)),
+                Way::Steam => "asks Steam".into(),
+                Way::Store(p) => format!("removes {p}"),
+            };
+            println!("found {}: {way}", a.name);
+        }
+        println!("found TranslucentTB at work: {}", translucent_runs());
+    }
+}

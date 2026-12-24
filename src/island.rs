@@ -9,35 +9,31 @@ use std::{
     time::{Duration, Instant},
 };
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use windows::Win32::{
     Foundation::*,
     Graphics::{
         Direct2D::{Common::*, *},
-        Direct3D::*,
-        Direct3D11::*,
-        DirectComposition::*,
-        DirectWrite::*,
-        Dxgi::{Common::*, *},
         Gdi::*,
     },
     System::{Com::*, LibraryLoader::GetModuleHandleW, SystemInformation::GetLocalTime},
     UI::{Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
-use windows_core::{HSTRING, Interface, w};
-use windows_numerics::{Matrix3x2, Vector2};
+use windows_core::{HSTRING, w};
+use windows_numerics::Matrix3x2;
 
 use crate::{
     audio,
     config::{self, Show},
     geom::Rect,
     media::{self, Button, Track},
+    paint::{Align, Canvas, WHITE, faded, rect},
     platform, ui,
 };
 
 /// The window, in units of 1/96 inch before scaling. The pill moves inside it.
 const W: f32 = 440.0;
-const H: f32 = 220.0;
+const H: f32 = 252.0;
 const LOOK: Duration = Duration::from_millis(250);
 /// How long a new song stays in sight when windows are in the way.
 const PEEK: Duration = Duration::from_secs(4);
@@ -64,18 +60,18 @@ fn config() -> config::Island {
 
 /// A value on a spring: quick, with a touch of overshoot.
 #[derive(Clone, Copy)]
-struct Spring {
-    at: f32,
-    to: f32,
-    speed: f32,
+pub struct Spring {
+    pub at: f32,
+    pub to: f32,
+    pub speed: f32,
 }
 
 impl Spring {
-    fn new(at: f32) -> Self {
+    pub fn new(at: f32) -> Self {
         Self { at, to: at, speed: 0.0 }
     }
 
-    fn step(&mut self, seconds: f32) {
+    pub fn step(&mut self, seconds: f32) {
         // Small steps stay stable at any frame rate.
         let n = (seconds / 0.004).ceil().max(1.0);
         for _ in 0..n as u32 {
@@ -105,136 +101,19 @@ thread_local! {
 }
 
 struct Paint {
-    d3d: ID3D11Device,
-    dc: ID2D1DeviceContext,
-    d2d: ID2D1Factory1,
-    write: IDWriteFactory,
-    _dcomp: IDCompositionDevice,
-    _target: IDCompositionTarget,
-    swap: IDXGISwapChain1,
-    scale: f32,
+    canvas: Canvas,
     cover: Option<(u32, ID2D1BitmapBrush, D2D1_COLOR_F)>,
 }
 
-const WHITE: D2D1_COLOR_F = D2D1_COLOR_F { r: 1.0, g: 1.0, b: 1.0, a: 1.0 };
+impl std::ops::Deref for Paint {
+    type Target = Canvas;
 
-fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
-    D2D_RECT_F { left: x, top: y, right: x + w, bottom: y + h }
-}
-
-fn faded(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F { a: c.a * a.clamp(0.0, 1.0), ..c }
-}
-
-#[derive(Clone, Copy, PartialEq)]
-enum Align {
-    Left,
-    Center,
-    Right,
+    fn deref(&self) -> &Canvas {
+        &self.canvas
+    }
 }
 
 impl Paint {
-    fn new(hwnd: HWND, scale: f32) -> Result<Self> {
-        unsafe {
-            let mut d3d = None;
-            D3D11CreateDevice(
-                None,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
-                None,
-                D3D11_SDK_VERSION,
-                Some(&mut d3d),
-                None,
-                None,
-            )?;
-            let d3d = d3d.context("no graphics device")?;
-            let dxgi: IDXGIDevice = d3d.cast()?;
-            let factory: IDXGIFactory2 = dxgi.GetAdapter()?.GetParent()?;
-            let swap = factory.CreateSwapChainForComposition(
-                &d3d,
-                &DXGI_SWAP_CHAIN_DESC1 {
-                    Width: (W * scale).ceil() as u32,
-                    Height: (H * scale).ceil() as u32,
-                    Format: DXGI_FORMAT_B8G8R8A8_UNORM,
-                    SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
-                    BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
-                    BufferCount: 2,
-                    SwapEffect: DXGI_SWAP_EFFECT_FLIP_SEQUENTIAL,
-                    AlphaMode: DXGI_ALPHA_MODE_PREMULTIPLIED,
-                    ..Default::default()
-                },
-                None,
-            )?;
-            let dcomp: IDCompositionDevice = DCompositionCreateDevice(&dxgi)?;
-            let target = dcomp.CreateTargetForHwnd(hwnd, true)?;
-            let visual = dcomp.CreateVisual()?;
-            visual.SetContent(&swap)?;
-            target.SetRoot(&visual)?;
-            dcomp.Commit()?;
-            let d2d: ID2D1Factory1 = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-            let dc = d2d.CreateDevice(&dxgi)?.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
-            dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
-            let write = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)?;
-            Ok(Self { d3d, dc, d2d, write, _dcomp: dcomp, _target: target, swap, scale, cover: None })
-        }
-    }
-
-    fn brush(&self, c: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
-        Ok(unsafe { self.dc.CreateSolidColorBrush(&c, None)? })
-    }
-
-    fn pill(&self, r: D2D_RECT_F, radius: f32, c: D2D1_COLOR_F) -> Result<()> {
-        unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &self.brush(c)?) };
-        Ok(())
-    }
-
-    fn text(&self, text: &str, size: f32, bold: bool, align: Align, r: D2D_RECT_F, c: D2D1_COLOR_F) -> Result<()> {
-        unsafe {
-            let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
-            let f = self.write.CreateTextFormat(
-                w!("Segoe UI Variable Display"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""),
-            )?;
-            f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
-            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
-            f.SetTextAlignment(match align {
-                Align::Left => DWRITE_TEXT_ALIGNMENT_LEADING,
-                Align::Center => DWRITE_TEXT_ALIGNMENT_CENTER,
-                Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
-            })?;
-            let cut = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
-            f.SetTrimming(&cut, &self.write.CreateEllipsisTrimmingSign(&f)?)?;
-            let text: Vec<u16> = text.encode_utf16().collect();
-            let brush = self.brush(c)?;
-            self.dc.DrawText(
-                &text, &f, &r, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL,
-            );
-        }
-        Ok(())
-    }
-
-    /// A triangle with soft corners, pointing right, or left for `size` < 0.
-    fn arrow(&self, x: f32, y: f32, size: f32, c: D2D1_COLOR_F) -> Result<()> {
-        unsafe {
-            let shape = self.d2d.CreatePathGeometry()?;
-            let sink = shape.Open()?;
-            let (h, v) = (size * 0.5, size.abs() * 0.56);
-            sink.BeginFigure(Vector2 { X: x - h, Y: y - v }, D2D1_FIGURE_BEGIN_FILLED);
-            sink.AddLine(Vector2 { X: x + h, Y: y });
-            sink.AddLine(Vector2 { X: x - h, Y: y + v });
-            sink.EndFigure(D2D1_FIGURE_END_CLOSED);
-            sink.Close()?;
-            let b = self.brush(c)?;
-            let round = self.d2d.CreateStrokeStyle(
-                &D2D1_STROKE_STYLE_PROPERTIES1 { lineJoin: D2D1_LINE_JOIN_ROUND, ..Default::default() },
-                None,
-            )?;
-            self.dc.FillGeometry(&shape, &b, None);
-            self.dc.DrawGeometry(&shape, &b, 2.5, &round);
-        }
-        Ok(())
-    }
-
     fn load_cover(&mut self, t: Option<&Track>) -> Result<()> {
         let Some((id, image)) = t.and_then(|t| Some((t.cover_id, t.cover.as_ref()?))) else {
             self.cover = None;
@@ -264,18 +143,7 @@ impl Paint {
             let mix = (0.45 - light) / (1.0 - light);
             c = c.map(|v| v + (1.0 - v) * mix);
         }
-        unsafe {
-            let format = D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED };
-            let target: &ID2D1RenderTarget = &self.dc;
-            let bitmap = target.CreateBitmap(
-                D2D_SIZE_U { width: w, height: h },
-                Some(px.as_ptr() as _),
-                w * 4,
-                &D2D1_BITMAP_PROPERTIES { pixelFormat: format, dpiX: 96.0, dpiY: 96.0 },
-            )?;
-            let brush = target.CreateBitmapBrush(&bitmap, None, None)?;
-            self.cover = Some((id, brush, D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: 1.0 }));
-        }
+        self.cover = Some((id, self.picture(&px, w, h)?, D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: 1.0 }));
         Ok(())
     }
 
@@ -360,12 +228,12 @@ impl Island {
             let (w, h) = ((W * scale).ceil() as i32, (H * scale).ceil() as i32);
             let (x, y) = (m.rect.l + (m.rect.w() - w) / 2, m.rect.t);
             let area = Rect::new(x, y, x + w, y + h);
-            let lost = self.paint.as_ref().is_some_and(|p| p.d3d.GetDeviceRemovedReason().is_err());
+            let lost = self.paint.as_ref().is_some_and(|p| p.lost());
             if area != self.area || self.paint.is_none() || lost {
                 self.area = area;
                 self.paint = None;
                 SetWindowPos(self.hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE)?;
-                self.paint = Some(Paint::new(self.hwnd, scale)?);
+                self.paint = Some(Paint { canvas: Canvas::new(self.hwnd, (w as u32, h as u32), scale)?, cover: None });
                 self.region = Default::default();
             }
         }
@@ -379,7 +247,7 @@ impl Island {
         let c = self.config.clone();
         let monitors: Vec<Rect> = platform::monitors().iter().map(|m| m.rect).collect();
         let quiet = !c.on || ui::away() || platform::fullscreen_app(&monitors);
-        media::watch(c.on && c.music);
+        media::watch(media::ISLAND, c.on && c.music);
         let new = if c.music { media::now() } else { None };
         let song = |t: &Option<Track>| t.as_ref().map(|t| (t.title.clone(), t.artist.clone()));
         let mut changed = song(&new) != song(&self.track)
@@ -404,7 +272,7 @@ impl Island {
             self.peek = Some(Instant::now() - PEEK + Duration::from_millis(900));
         }
         let peeking = self.peek.is_some_and(|p| p.elapsed() < PEEK);
-        let content = c.clock || self.track.is_some();
+        let content = c.clock || c.date || self.track.is_some();
         self.shown.to = if !quiet && content && (free || peeking) { 1.0 } else { 0.0 };
         Ok(changed)
     }
@@ -414,12 +282,18 @@ impl Island {
         self.open.to = over as u8 as f32;
         let c = &self.config;
         (self.w.to, self.h.to) = match (over, &self.track) {
-            (true, Some(_)) => (400.0, 176.0),
+            (true, Some(_)) => (400.0, if c.clock || c.date { 206.0 } else { 176.0 }),
             (true, None) => (260.0, 112.0),
-            (false, Some(_)) if c.clock => (196.0, 36.0),
-            (false, Some(_)) => (96.0, 36.0),
-            (false, None) if c.date => (190.0, 36.0),
-            (false, None) => (92.0, 36.0),
+            // The cover and the bars take 84 of it.
+            (false, t) => {
+                let words = match (c.clock, c.date) {
+                    (true, true) => 146.0,
+                    (true, false) => 62.0,
+                    (false, true) => 92.0,
+                    (false, false) => 0.0,
+                };
+                (words + if t.is_some() { 96.0 } else { 36.0 }, 36.0)
+            }
         };
     }
 
@@ -469,28 +343,7 @@ impl Island {
     fn draw(&mut self, p: &mut Paint) -> Result<()> {
         p.load_cover(self.track.as_ref())?;
         let r = self.pill();
-        unsafe {
-            let surface: IDXGISurface = p.swap.GetBuffer(0)?;
-            let target = p.dc.CreateBitmapFromDxgiSurface(
-                &surface,
-                Some(&D2D1_BITMAP_PROPERTIES1 {
-                    pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM, alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
-                    dpiX: 96.0,
-                    dpiY: 96.0,
-                    bitmapOptions: D2D1_BITMAP_OPTIONS_TARGET | D2D1_BITMAP_OPTIONS_CANNOT_DRAW,
-                    ..Default::default()
-                }),
-            )?;
-            p.dc.SetTarget(&target);
-            p.dc.BeginDraw();
-            p.dc.SetTransform(&Matrix3x2 { M11: p.scale, M12: 0.0, M21: 0.0, M22: p.scale, M31: 0.0, M32: 0.0 });
-            p.dc.Clear(None);
-            let drawn = self.contents(p, r);
-            p.dc.SetTarget(None);
-            p.dc.EndDraw(None, None)?;
-            drawn?;
-            p.swap.Present(1, DXGI_PRESENT(0)).ok()?;
-        }
+        p.frame(|| self.contents(p, r))?;
         // Clicks beside the pill belong to whatever is below. The part above
         // it, up to the screen's edge, counts as the pill.
         let s = p.scale;
@@ -527,18 +380,21 @@ impl Island {
         let (day, month) = (DAYS[today.wDayOfWeek as usize % 7], MONTHS[(today.wMonth as usize + 11) % 12]);
         let dim = D2D1_COLOR_F { r: 0.68, g: 0.68, b: 0.7, a: 1.0 };
         if small > 0.0 {
+            let date = format!("{} {} {}", &day[..3], today.wDay, &month[..3]);
+            // Time on the left and date on the right, between cover and bars.
+            let (mut from, mut to) = (x + 18.0, x + w - 18.0);
             if self.track.is_some() {
                 p.draw_cover(x + 7.0, y + 6.0, 24.0, 7.0, small)?;
-                if c.clock {
-                    p.text(&time, 14.0, true, Align::Center, rect(x, y, w, 36.0), faded(WHITE, small))?;
-                }
                 p.bars(x + w - 37.0, y + 18.0, &self.levels, 18.0, small)?;
-            } else if c.date {
-                let date = format!("{} {} {}", &day[..3], today.wDay, &month[..3]);
-                p.text(&time, 14.0, true, Align::Left, rect(x + 18.0, y, 70.0, 36.0), faded(WHITE, small))?;
-                p.text(&date, 13.0, false, Align::Right, rect(x + w - 118.0, y, 100.0, 36.0), faded(dim, small))?;
-            } else {
-                p.text(&time, 14.0, true, Align::Center, rect(x, y, w, 36.0), faded(WHITE, small))?;
+                (from, to) = (x + 43.0, x + w - 49.0);
+            }
+            let r = rect(from, y, (to - from).max(1.0), 36.0);
+            let (time_at, date_at) = if c.clock && c.date { (Align::Left, Align::Right) } else { (Align::Center, Align::Center) };
+            if c.clock {
+                p.text(&time, 14.0, true, time_at, r, faded(WHITE, small))?;
+            }
+            if c.date {
+                p.text(&date, 13.0, false, date_at, r, faded(dim, small))?;
             }
         }
         if large > 0.0 {
@@ -577,6 +433,14 @@ impl Island {
                         }
                     }
                 }
+                let date = format!("{day}, {} {month}", today.wDay);
+                let line = match (c.clock, c.date) {
+                    (true, true) => format!("{time}   {date}"),
+                    (true, false) => time,
+                    (false, true) => date,
+                    (false, false) => String::new(),
+                };
+                p.text(&line, 13.0, false, Align::Center, rect(x + 20.0, y + 172.0, w - 40.0, 20.0), dim)?;
             } else {
                 p.text(&time, 44.0, true, Align::Center, rect(x, y + 14.0, w, 54.0), white)?;
                 let date = format!("{day}, {} {month}", today.wDay);

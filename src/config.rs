@@ -28,6 +28,51 @@ pub struct Config {
     pub motion: Motion,
     pub keys: Keys,
     pub island: Island,
+    pub picker: Picker,
+    pub taskbar: Taskbar,
+    pub windows: Windows,
+    pub general: General,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct General {
+    /// The first steps have been shown.
+    pub welcomed: bool,
+    /// Fetch new versions by itself.
+    pub update: bool,
+    /// Keyboard and other lights follow the wallpaper, through OpenRGB.
+    pub lights: bool,
+}
+
+impl Default for General {
+    fn default() -> Self {
+        Self { welcomed: false, update: true, lights: false }
+    }
+}
+
+/// From this time of day on, play this list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Slot {
+    /// `HH:MM`
+    pub at: String,
+    pub list: String,
+}
+
+impl Slot {
+    /// Minutes since midnight.
+    pub fn minute(&self) -> Option<u32> {
+        let (h, m) = self.at.split_once(':')?;
+        let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
+        (h < 24 && m < 60).then_some(h * 60 + m)
+    }
+}
+
+/// The entry that holds at this minute; yesterday's last one before the first.
+pub fn slot_at(slots: &[Slot], now: u32) -> Option<&Slot> {
+    let timed = || slots.iter().filter_map(|s| Some((s.minute()?, s)));
+    let due = timed().filter(|s| s.0 <= now).max_by_key(|s| s.0);
+    due.or_else(|| timed().max_by_key(|s| s.0)).map(|s| s.1)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -99,6 +144,104 @@ impl Default for Motion {
     }
 }
 
+/// The row of wallpapers while scrolling on the desktop.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Picker {
+    /// Percent.
+    pub size: u32,
+    /// Degrees the cards lean, 0 to 25.
+    pub slant: u32,
+    /// How dark the desktop gets, 0 to 90.
+    pub dim: u32,
+    pub names: bool,
+    /// The chosen card grows until it is the wallpaper.
+    pub zoom: bool,
+}
+
+impl Default for Picker {
+    fn default() -> Self {
+        Self { size: 100, slant: 10, dim: 55, names: true, zoom: true }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Bar {
+    /// The way Windows draws it.
+    #[default]
+    Off,
+    Clear,
+    Tint,
+    Blur,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Taskbar {
+    pub style: Bar,
+    /// `#rrggbb`, or `auto` to take it from the wallpaper.
+    pub color: String,
+    /// Percent.
+    pub opacity: u32,
+    /// Space around it in pixels, so it floats, and how round it is.
+    pub margin: u32,
+    pub radius: u32,
+    /// The Windows look while a maximized window is on the main monitor.
+    pub solid: bool,
+}
+
+impl Default for Taskbar {
+    fn default() -> Self {
+        Self { style: Bar::Off, color: "auto".into(), opacity: 45, margin: 0, radius: 0, solid: false }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Corners {
+    #[default]
+    Default,
+    Round,
+    Small,
+    Square,
+}
+
+/// App windows and the colors of Windows itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Windows {
+    /// A colored line around windows, brightest on the one in use.
+    pub borders: bool,
+    /// Title bars in the same color, where the app lets Windows draw them.
+    pub titles: bool,
+    /// `#rrggbb`, or `auto` to take it from the wallpaper.
+    pub color: String,
+    pub corners: Corners,
+    /// How solid windows are while another one is in use, in percent.
+    pub fade: u32,
+    /// Minimized windows pour into the taskbar.
+    pub minimize: bool,
+    /// Windows' accent color and lock screen follow the wallpaper.
+    pub accent: bool,
+    pub lock: bool,
+}
+
+impl Default for Windows {
+    fn default() -> Self {
+        Self {
+            borders: false,
+            titles: false,
+            color: "auto".into(),
+            corners: Corners::Default,
+            fade: 100,
+            minimize: false,
+            accent: false,
+            lock: false,
+        }
+    }
+}
+
 /// Shortcuts that work everywhere, like `Ctrl+Alt+Right`. Empty is off.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -108,6 +251,8 @@ pub struct Keys {
     pub pause: String,
     pub mute: String,
     pub favorite: String,
+    /// Open the picker.
+    pub pick: String,
 }
 
 impl Default for Keys {
@@ -118,6 +263,7 @@ impl Default for Keys {
             pause: "Ctrl+Win+Alt+P".into(),
             mute: "Ctrl+Win+Alt+U".into(),
             favorite: "Ctrl+Win+Alt+F".into(),
+            pick: "Ctrl+Win+Alt+W".into(),
         }
     }
 }
@@ -226,16 +372,24 @@ pub struct Wallpaper {
     pub volume: u32,
     /// Move to the next library item this often. 0 is off.
     pub rotate_minutes: u32,
-    /// In random order, and only the favorites if there are any.
     pub shuffle: bool,
+    /// What `playing` was up to 0.7: only the favorites.
+    #[serde(skip_serializing)]
     pub rotate_favorites: bool,
     /// Files, folders and addresses the user added.
     pub library: Vec<String>,
     pub favorites: Vec<String>,
+    /// Named selections, which one switching goes through (`*` for the
+    /// favorites, empty for everything), and when that changes by itself.
+    pub playlists: BTreeMap<String, Vec<String>>,
+    pub playing: String,
+    pub schedule: Vec<Slot>,
     /// The first wallpapers have been fetched.
     pub started: bool,
     pub monitors: BTreeMap<String, String>,
     pub adjust: BTreeMap<String, Adjust>,
+    /// Changed values of the settings a web wallpaper brings itself.
+    pub props: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -265,7 +419,11 @@ impl Default for Wallpaper {
             shuffle: false,
             rotate_favorites: false,
             favorites: Vec::new(),
+            playlists: BTreeMap::new(),
+            playing: String::new(),
+            schedule: Vec::new(),
             adjust: BTreeMap::new(),
+            props: BTreeMap::new(),
             library: Vec::new(),
             monitors: BTreeMap::new(),
         }
@@ -385,5 +543,14 @@ mod tests {
         let c: Config = toml::from_str(old).unwrap();
         assert_eq!(c.performance.max_fps, 60);
         assert_eq!(c.wallpaper.default, "");
+    }
+
+    #[test]
+    fn schedules_wrap_around_midnight() {
+        let slot = |at: &str, list: &str| Slot { at: at.into(), list: list.into() };
+        let day = [slot("19:30", "night"), slot("07:00", "day"), slot("25:00", "bad")];
+        let at = |m| slot_at(&day, m).map(|s| s.list.as_str());
+        assert_eq!((at(0), at(420), at(1169), at(1170)), (Some("night"), Some("day"), Some("day"), Some("night")));
+        assert_eq!(slot_at(&[], 5), None);
     }
 }

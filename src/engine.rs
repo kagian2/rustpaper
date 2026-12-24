@@ -8,23 +8,26 @@ use serde_json::json;
 use windows::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::{Com::*, Threading::*},
+    System::{Com::*, SystemInformation::GetLocalTime, Threading::*},
     UI::WindowsAndMessaging::*,
 };
 
 use crate::{
     audio,
     cmd::{self, Cmd},
-    config::{Adjust, Config, Theme, Transition},
+    apps, colors,
+    config::{Adjust, Config, Slot, Theme, Transition, slot_at},
     geom::{Rect, visible_fraction},
     governor::{self, PauseReason, RenderDecision, SystemState},
     gpu::Gpu,
-    island, library,
+    extras, island, library, picker,
     platform::{self, Monitor, desktop::Desktop},
     render::{self, Frame, Wallpaper, web::Browser},
     shop,
-    source::{self, Media},
-    thumbs, ui,
+    source::{self, Media, Props},
+    lights, shell,
+    thumbs::{self, Size},
+    ui, update,
 };
 
 /// How often visibility is checked when nothing prompts it sooner.
@@ -208,6 +211,12 @@ struct Engine {
     pointer: Option<(i32, i32)>,
     /// The volume to go back to after muting.
     volume: u32,
+    /// The picker hides the screen until the new wallpaper has a picture.
+    covered: bool,
+    /// The main wallpaper and its color, and a still of it for the lock screen.
+    color: Option<(String, Option<colors::Rgb>)>,
+    still: Option<std::path::PathBuf>,
+    slot: Option<Slot>,
 }
 
 pub fn run(config: Config) -> Result<()> {
@@ -247,9 +256,14 @@ pub fn run(config: Config) -> Result<()> {
         side: 1,
         pointer: None,
         volume: 50,
+        covered: false,
+        color: None,
+        still: None,
+        slot: None,
     };
     e.share();
     let result = e.main_loop();
+    shell::leave();
     e.screens.clear();
     if let Some(d) = &e.desktop {
         d.restore();
@@ -264,6 +278,10 @@ impl Engine {
             while let Some(c) = cmd::next() {
                 match c {
                     Cmd::Quit => return Ok(()),
+                    Cmd::Restart => {
+                        update::AGAIN.store(true, std::sync::atomic::Ordering::SeqCst);
+                        return Ok(());
+                    }
                     Cmd::Look => look_at = Instant::now(),
                     c => {
                         self.handle(c);
@@ -273,6 +291,7 @@ impl Engine {
             }
             let now = Instant::now();
             if now >= look_at {
+                self.schedule();
                 self.look();
                 look_at = Instant::now() + if self.locked || self.display_off { LOOK * 8 } else { LOOK };
             }
@@ -286,8 +305,53 @@ impl Engine {
                 }
                 next = next.min(Instant::now() + Duration::from_millis(6));
             }
+            if self.covered && self.screens.iter().all(|s| s.wallpaper.as_ref().is_none_or(|w| w.ready())) {
+                self.covered = false;
+                picker::arrived();
+            }
             self.wait(next);
         }
+    }
+
+    /// Everything there is to choose from, for the monitor at `at`.
+    fn deck(&self, at: (i32, i32)) -> Option<picker::Deck> {
+        let under = Rect::new(at.0, at.1, at.0 + 1, at.1 + 1);
+        let area = self.monitors.iter().map(|m| m.rect).find(|r| r.contains(under))?;
+        let s = self.screens.iter().find(|s| s.area.contains(under))?;
+        let mut missing = Vec::new();
+        let cards: Vec<picker::Card> = self
+            .playable()
+            .into_iter()
+            .filter_map(|source| {
+                let item = source::resolve(&source).ok()?;
+                let mut pictures = Vec::new();
+                for size in [Size::Big, Size::Small] {
+                    pictures.extend(thumbs::lookup(&source, &item, size, &mut missing).map(|f| thumbs::dir().join(f)));
+                }
+                Some(picker::Card { source, title: item.title, pictures })
+            })
+            .collect();
+        thumbs::generate(missing);
+        Some(picker::Deck {
+            monitor: s.id.clone(),
+            area,
+            now: cards.iter().position(|c| c.source == s.source).unwrap_or(0),
+            cards,
+            free: visible_fraction(area, &platform::opaque_windows()) > 0.9 && s.area == area,
+            look: self.config.picker.clone(),
+        })
+    }
+
+    /// What switching goes through: a playlist, the favorites or everything.
+    fn playable(&self) -> Vec<String> {
+        let w = &self.config.wallpaper;
+        let mut library = w.library.clone();
+        let chosen = if w.playing == "*" { Some(&w.favorites) } else { w.playlists.get(&w.playing) };
+        // An empty list would leave nothing to switch to.
+        if let Some(c) = chosen.filter(|c| library.iter().any(|l| c.contains(l))) {
+            library.retain(|l| c.contains(l));
+        }
+        library
     }
 
     fn wait(&self, until: Instant) {
@@ -380,7 +444,7 @@ impl Engine {
                 && s.wallpaper.as_ref().is_some_and(|w| w.wants_audio())
         });
         audio::listen(audio::WALLPAPER, audible);
-        ui::set_desktop_seen(self.screens.iter().any(|s| !hidden(s.decision)));
+        picker::configure(None, Some(self.screens.iter().any(|s| !hidden(s.decision))));
     }
 
     /// Make the open windows match the settings, touching only what changed.
@@ -439,10 +503,38 @@ impl Engine {
             }
         }
         self.configure();
+        self.dress();
+    }
+
+    /// Have the taskbar, windows and Windows itself match the main wallpaper.
+    fn dress(&mut self) {
+        let (t, w) = (&self.config.taskbar, &self.config.windows);
+        let main = self.monitors.iter().find(|m| m.primary).map(|m| m.id.as_str()).unwrap_or_default();
+        let source = self.screens.iter().find(|s| s.id == main).or(self.screens.first()).map(|s| s.source.clone());
+        let Some(source) = source.filter(|s| !s.is_empty()) else { return };
+        if self.color.as_ref().is_none_or(|c| c.0 != source || c.1.is_none()) || (w.lock && self.still.is_none()) {
+            let mut missing = Vec::new();
+            let item = source::resolve(&source).ok();
+            let mut file = |size| {
+                let name = item.as_ref().and_then(|i| thumbs::lookup(&source, i, size, &mut missing))?;
+                Some(thumbs::dir().join(name))
+            };
+            let color = file(Size::Small).and_then(|f| colors::of_file(&f));
+            self.still = if w.lock { file(Size::Full) } else { None };
+            thumbs::generate(missing);
+            self.color = Some((source, color));
+        }
+        lights::show(self.color.as_ref().and_then(|c| c.1).filter(|_| self.config.general.lights));
+        shell::wish(shell::Wish {
+            taskbar: t.clone(),
+            windows: w.clone(),
+            color: self.color.as_ref().and_then(|c| c.1),
+            picture: self.still.clone(),
+        });
     }
 
     fn open(&mut self, desktop: &Desktop, s: &mut Screen, old: Option<usize>) -> Result<()> {
-        let item = source::resolve(&s.source)?;
+        let item = source::resolve(&s.source)?.with(self.config.wallpaper.props.get(&s.source));
         s.title = item.title;
         s.has_sound = matches!(item.media, Media::Video(_) | Media::Page { .. } | Media::Url(_));
         if s.frame.is_invalid() {
@@ -558,18 +650,42 @@ impl Engine {
 
     /// Tell the other parts of the program about their settings.
     fn share(&self) {
-        ui::set_keys(&self.config.keys, self.config.motion.hold);
+        ui::set_keys(&self.config.keys);
+        picker::configure(Some(self.config.motion.hold), None);
         island::configure(&self.config.island);
+        update::keep(self.config.general.update);
+    }
+
+    /// Start the playlist whose time has come, once, so choosing another one
+    /// by hand holds until the next.
+    fn schedule(&mut self) {
+        let now = unsafe { GetLocalTime() };
+        let now = now.wHour as u32 * 60 + now.wMinute as u32;
+        let w = &self.config.wallpaper;
+        let due = slot_at(&w.schedule, now).cloned();
+        if due == self.slot {
+            return;
+        }
+        self.slot = due.clone();
+        let Some(due) = due.filter(|d| d.list != w.playing) else { return };
+        self.config.wallpaper.playing = due.list;
+        self.save();
+        self.enter_playlist();
+    }
+
+    /// Switch to the chosen playlist where something else is showing.
+    fn enter_playlist(&mut self) {
+        let list = self.playable();
+        if self.screens.iter().any(|s| !list.contains(&s.source)) && !list.is_empty() {
+            self.step(false, None);
+        }
     }
 
     /// Change the wallpaper on the monitor at `at`, or on all of them.
     fn step(&mut self, back: bool, at: Option<(i32, i32)>) {
         self.rotated = Instant::now();
         let w = &self.config.wallpaper;
-        let mut library = self.library();
-        if w.rotate_favorites && library.iter().any(|l| w.favorites.contains(l)) {
-            library.retain(|l| w.favorites.contains(l));
-        }
+        let library = self.playable();
         let shuffle = w.shuffle;
         for s in &self.screens {
             if at.is_some_and(|(x, y)| !s.area.contains(Rect::new(x, y, x + 1, y + 1))) {
@@ -615,7 +731,7 @@ impl Engine {
     }
 
     fn handle(&mut self, c: Cmd) {
-        if !matches!(c, Cmd::Report | Cmd::Downloaded(_) | Cmd::Adjust { save: false, .. }) {
+        if !matches!(c, Cmd::Report | Cmd::Downloaded(_) | Cmd::Adjust { save: false, .. } | Cmd::Property { save: false, .. }) {
             log::debug!("{c:?}");
             self.notice.clear();
         }
@@ -657,8 +773,13 @@ impl Engine {
                 if !used && (saved || library::entry(source.as_ref()).is_some()) {
                     let _ = std::fs::remove_file(&source);
                 }
+                if !used && extras::ours(source.as_ref()) {
+                    let _ = std::fs::remove_dir_all(&source);
+                }
+                self.config.wallpaper.props.remove(&source);
                 self.config.wallpaper.library.retain(|s| *s != source);
                 self.config.wallpaper.favorites.retain(|s| *s != source);
+                self.config.wallpaper.playlists.values_mut().for_each(|l| l.retain(|s| *s != source));
                 self.config.wallpaper.adjust.remove(&source);
                 self.save();
             }
@@ -679,6 +800,7 @@ impl Engine {
                 };
                 self.save();
             }
+            Cmd::Extras => extras::download(),
             Cmd::Download(true) => library::download(),
             Cmd::Download(false) => library::stop(),
             Cmd::Downloaded(files) => {
@@ -720,6 +842,27 @@ impl Engine {
                     self.save();
                 }
             }
+            Cmd::Property { source, change, save } => {
+                let all = &mut self.config.wallpaper.props;
+                match &change {
+                    Some((name, value)) => drop(all.entry(source.clone()).or_default().insert(name.clone(), value.clone())),
+                    None => drop(all.remove(&source)),
+                }
+                let item = source::resolve(&source).map(|i| i.with(all.get(&source)));
+                if let Ok(Media::Page { props: Props::Lively(p) | Props::WallpaperEngine(p), .. }) = item.map(|i| i.media) {
+                    let same = |s: &&mut Screen| s.source == source;
+                    for w in self.screens.iter_mut().filter(same).filter_map(|s| s.wallpaper.as_mut()) {
+                        for (name, definition) in p.as_object().into_iter().flatten() {
+                            if change.as_ref().is_none_or(|c| c.0 == *name) {
+                                w.property(name, definition);
+                            }
+                        }
+                    }
+                }
+                if save {
+                    self.save();
+                }
+            }
             Cmd::Favorite(source, on) => {
                 let all = &mut self.config.wallpaper.favorites;
                 all.retain(|s| *s != source);
@@ -730,9 +873,10 @@ impl Engine {
             }
             Cmd::Reset => {
                 let old = std::mem::take(&mut self.config).wallpaper;
+                self.config.general.welcomed = true;
                 let w = &mut self.config.wallpaper;
                 (w.default, w.monitors, w.library) = (old.default, old.monitors, old.library);
-                (w.favorites, w.started) = (old.favorites, old.started);
+                (w.favorites, w.started, w.playlists) = (old.favorites, old.started, old.playlists);
                 self.save();
                 self.share();
                 self.screens.clear();
@@ -745,6 +889,31 @@ impl Engine {
             Cmd::Pause(on) => self.paused = on.unwrap_or(!self.paused),
             Cmd::Next => self.step(false, None),
             Cmd::Step { back, at } => self.step(back, at),
+            Cmd::Pick(at) => match self.deck(at) {
+                Some(d) => picker::show(d),
+                None => picker::cancel(),
+            },
+            Cmd::Take { source, monitor, back, covered } => {
+                if let Some(s) = self.screens.iter().find(|s| s.id == monitor) {
+                    self.history.push((s.id.clone(), s.source.clone()));
+                }
+                self.rotated = Instant::now();
+                if monitor == "all" {
+                    self.config.wallpaper.default = source;
+                } else {
+                    self.config.wallpaper.monitors.insert(monitor, source);
+                }
+                self.save();
+                self.side = if back { -1 } else { 1 };
+                let usual = self.config.motion.transition;
+                if covered {
+                    self.config.motion.transition = Transition::None;
+                }
+                self.sync();
+                self.config.motion.transition = usual;
+                self.covered = covered;
+                self.side = 1;
+            }
             Cmd::Mute => {
                 let now = &mut self.config.wallpaper.volume;
                 if *now > 0 {
@@ -778,7 +947,37 @@ impl Engine {
             },
             Cmd::Locked(on) => self.locked = on,
             Cmd::DisplayOff(on) => self.display_off = on,
-            Cmd::Report | Cmd::Look | Cmd::Quit => {}
+            // Previews may just have become ready.
+            Cmd::Report => self.dress(),
+            Cmd::Look | Cmd::Quit | Cmd::Restart => {}
+            Cmd::Notice(text) => self.notice = text,
+            Cmd::Update => update::check_now(),
+            Cmd::Uninstall(id) => {
+                let w = &self.config.wallpaper;
+                let mut ours = w.library.clone();
+                ours.extend(w.monitors.values().cloned().chain([w.default.clone()]));
+                ours.sort();
+                ours.dedup();
+                apps::uninstall(&id, ours);
+            }
+            Cmd::Moved(all) => {
+                let w = &mut self.config.wallpaper;
+                for (old, new) in all {
+                    let lists = [&mut w.library, &mut w.favorites].into_iter().chain(w.playlists.values_mut());
+                    let shown = w.monitors.values_mut().chain([&mut w.default]);
+                    for s in lists.flatten().chain(shown).filter(|s| **s == old) {
+                        s.clone_from(&new);
+                    }
+                    if let Some(a) = w.adjust.remove(&old) {
+                        w.adjust.insert(new.clone(), a);
+                    }
+                    if let Some(p) = w.props.remove(&old) {
+                        w.props.insert(new, p);
+                    }
+                }
+                self.save();
+                self.sync();
+            }
         }
         ui::set_paused(self.paused);
         if ui::settings_open() {
@@ -792,6 +991,9 @@ impl Engine {
         self.config = serde_json::from_value(all)?;
         self.save();
         self.share();
+        if key == "playing" {
+            self.enter_playlist();
+        }
         if key == "fit" {
             self.screens.clear();
         }
@@ -807,22 +1009,23 @@ impl Engine {
             .iter()
             .map(|source| {
                 let item = source::resolve(source);
-                let thumb = item.as_ref().ok().and_then(|i| thumbs::lookup(source, i, false, &mut thumbs));
+                let thumb = item.as_ref().ok().and_then(|i| thumbs::lookup(source, i, Size::Small, &mut thumbs));
                 let ours = library::entry(source.as_ref());
-                let own = if shop::title(source.as_ref()).is_some() { "MotionBGs" } else { "Yours" };
+                let author = extras::author(source.as_ref());
+                let own = if author.is_some() { "Interactive" } else if shop::title(source.as_ref()).is_some() { "MotionBGs" } else { "Yours" };
                 json!({
                     "source": source,
                     "group": ours.map_or(own, |e| &e.category),
-                    "about": ours.map(|_| "MotionBGs"),
+                    "about": ours.map(|_| "MotionBGs".to_string()).or(author),
                     "title": item.as_ref().map_or(source.as_str(), |i| i.title.as_str()),
                     "kind": item.as_ref().map_or("Missing", |i| i.media.kind()),
                     "thumb": thumb,
                 })
             })
             .collect();
-        let mut picture = |s: &Screen, big| {
+        let mut picture = |s: &Screen, size| {
             let item = source::resolve(&s.source).ok()?;
-            thumbs::lookup(&s.source, &item, big, &mut thumbs)
+            thumbs::lookup(&s.source, &item, size, &mut thumbs)
         };
         let glass = self.config.look.theme == Theme::Glass;
         let screens: Vec<_> = self
@@ -841,8 +1044,9 @@ impl Engine {
                 };
                 let load = s.wallpaper.as_ref().and_then(|w| w.load());
                 json!({
-                    "thumb": picture(s, false),
-                    "backdrop": glass.then(|| picture(s, true)).flatten(),
+                    "thumb": picture(s, Size::Small),
+                    "choices": source::resolve(&s.source).map(|i| i.with(self.config.wallpaper.props.get(&s.source)).choices()).ok(),
+                    "backdrop": glass.then(|| picture(s, Size::Big)).flatten(),
                     "id": s.id, "title": s.title, "source": s.source,
                     "x": s.area.l, "y": s.area.t, "w": s.area.w(), "h": s.area.h(),
                     "status": status, "active": active, "failed": s.error.is_some(),
@@ -856,11 +1060,17 @@ impl Engine {
                 "screens": screens,
                 "library": library,
                 "download": library::progress(),
+                "extras": extras::progress(),
                 "config": self.config,
                 "paused": self.paused,
                 "autostart": platform::autostart(),
                 "notice": self.notice,
                 "taken": ui::taken_keys(),
+                "apps": apps::installed(),
+                "translucent": apps::translucent_runs(),
+                "lights": lights::status(),
+                "update": update::status(),
+                "color": self.color.as_ref().and_then(|c| c.1).map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")),
                 "version": env!("CARGO_PKG_VERSION"),
             })
             .to_string(),

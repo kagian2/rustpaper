@@ -47,7 +47,7 @@ svg { display: block; width: 16px; height: 16px; fill: none; stroke: currentColo
 main { display: flex; flex-direction: column; min-height: 0; }
 .bar { display: flex; align-items: center; gap: 8px; padding: 16px 24px; flex-wrap: wrap; }
 .page { flex: 1; min-height: 0; overflow-y: auto; padding: 4px 24px 24px; }
-.btn, select, input[type=search], input[type=url] {
+.btn, select, input[type=search], input[type=url], input[type=text], input[type=time] {
   height: 32px; padding: 0 12px; border-radius: var(--control); border: 1px solid var(--line);
   background: var(--raised); transition: background-color 140ms var(--ease);
 }
@@ -56,7 +56,7 @@ main { display: flex; flex-direction: column; min-height: 0; }
 .btn.main:hover { background: #fff; }
 select { padding: 0 8px; }
 option { background: #232325; }
-input[type=search], input[type=url] { user-select: text; background: var(--deep); min-width: 0; }
+input[type=search], input[type=url], input[type=text], input[type=time] { user-select: text; background: var(--deep); min-width: 0; }
 input::placeholder { color: var(--mute); }
 #find { width: 168px; }
 .tabs { display: flex; padding: 2px; margin-right: auto; border-radius: calc(var(--control) + 2px); background: var(--deep); box-shadow: inset 0 0 0 1px var(--line); }
@@ -68,10 +68,10 @@ input::placeholder { color: var(--mute); }
 #address.open { display: flex; }
 #address input { flex: 1; }
 .card { border-radius: 12px; background: var(--card); box-shadow: inset 0 0 0 1px var(--line); }
-#fetch, #shop { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 12px 16px; padding: 16px 20px; margin-bottom: 16px; }
-#fetch p, #shop p { color: var(--soft); }
+.offer { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 12px 16px; padding: 16px 20px; margin-bottom: 16px; }
+.offer p { color: var(--soft); }
 #tags { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 8px; }
-#fetch p.bad { color: var(--bad); }
+.offer p.bad { color: var(--bad); }
 progress { grid-column: 1 / -1; width: 100%; height: 4px; appearance: none; border: 0; border-radius: 2px; overflow: hidden; }
 progress::-webkit-progress-bar { background: var(--track); }
 progress::-webkit-progress-value { background: var(--accent); }
@@ -96,6 +96,7 @@ progress::-webkit-progress-value { background: var(--accent); }
 .over { position: absolute; top: 8px; display: grid; place-items: center; width: 28px; height: 28px; padding: 0; border: 0; border-radius: 8px; background: rgb(15 15 16 / .8); opacity: 0; transition: opacity 140ms var(--ease); }
 .over.drop { right: 8px; }
 .over.like { left: 8px; }
+.over.list { left: 44px; }
 .over.like[aria-pressed=true] { opacity: 1; color: var(--accent); }
 .over.like[aria-pressed=true] svg { fill: currentColor; }
 .item:hover .over, .over:focus-visible { opacity: 1; }
@@ -131,18 +132,18 @@ progress::-webkit-progress-value { background: var(--accent); }
 .row input[type=checkbox]:checked::before { transform: translateX(16px); background: #171210; }
 
 .columns { columns: 2 320px; column-gap: 16px; }
-#settings .card { break-inside: avoid; padding: 16px 20px; margin-bottom: 16px; }
-#settings h2 { margin-bottom: 8px; }
-#settings .card .btn { flex: none; }
-#themes { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 4px 0 12px; }
-#themes button { padding: 0; border: 0; background: none; text-align: left; border-radius: 10px; }
-#themes i { display: block; position: relative; height: 72px; margin-bottom: 8px; border-radius: 10px; overflow: hidden; background: #141415; box-shadow: inset 0 0 0 1px var(--line); }
-#themes i::before, #themes i::after { content: ""; position: absolute; border-radius: 6px; top: 12px; bottom: 12px; }
-#themes i::before { left: 12px; right: 40%; background: #232325; }
-#themes i::after { right: 12px; left: 66%; background: #19191b; box-shadow: inset 0 0 0 1px var(--line); }
-#themes [data-theme=glass] i { background: linear-gradient(150deg, #e9a271, #8d4f58 45%, #1f2f45 80%); }
-#themes [data-theme=glass] i::before, #themes [data-theme=glass] i::after { border-radius: 10px; background: rgb(24 22 26 / .34); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .2), inset 1px 1px 0 rgb(255 255 255 / .5); }
-#themes [aria-pressed=true] i { outline: 2px solid var(--accent); outline-offset: 2px; }
+.columns .card { break-inside: avoid; padding: 16px 20px; margin-bottom: 16px; }
+.columns h2 { margin-bottom: 8px; }
+.columns .card .btn { flex: none; }
+.themes { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin: 4px 0 12px; }
+.themes button { padding: 0; border: 0; background: none; text-align: left; border-radius: 10px; }
+.themes i { display: block; position: relative; height: 72px; margin-bottom: 8px; border-radius: 10px; overflow: hidden; background: #141415; box-shadow: inset 0 0 0 1px var(--line); }
+.themes i::before, .themes i::after { content: ""; position: absolute; border-radius: 6px; top: 12px; bottom: 12px; }
+.themes i::before { left: 12px; right: 40%; background: #232325; }
+.themes i::after { right: 12px; left: 66%; background: #19191b; box-shadow: inset 0 0 0 1px var(--line); }
+.themes [data-theme=glass] i { background: linear-gradient(150deg, #e9a271, #8d4f58 45%, #1f2f45 80%); }
+.themes [data-theme=glass] i::before, .themes [data-theme=glass] i::after { border-radius: 10px; background: rgb(24 22 26 / .34); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .2), inset 1px 1px 0 rgb(255 255 255 / .5); }
+.themes [aria-pressed=true] i { outline: 2px solid var(--accent); outline-offset: 2px; }
 #accents { display: flex; gap: 8px; }
 #accents button, #accents label { position: relative; width: 24px; height: 24px; padding: 0; border: 0; border-radius: 12px; background: var(--c); box-shadow: inset 0 0 0 1px rgb(255 255 255 / .16); cursor: pointer; }
 #accents [aria-pressed=true] { outline: 2px solid var(--text); outline-offset: 2px; }
@@ -183,6 +184,40 @@ body:not(.liquid) .rim, body:not(.liquid) .only-glass { display: none; }
 .liquid .over { border-radius: 14px; background: rgb(16 16 19 / .62); }
 @media (prefers-reduced-transparency: reduce) { .liquid .pane, .liquid #wall { background: rgb(20 20 22 / .94); } }
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+input[type=color] { width: 40px; height: 24px; padding: 0; border: 0; border-radius: 6px; background: none; cursor: pointer; }
+input[type=color]::-webkit-color-swatch-wrapper { padding: 0; }
+input[type=color]::-webkit-color-swatch { border: 1px solid var(--line); border-radius: 6px; }
+.row select, .row input[type=text] { max-width: 60%; }
+.btn:disabled { opacity: .5; cursor: default; }
+.slot { display: flex; gap: 8px; margin-bottom: 8px; }
+.slot select { flex: 1; min-width: 0; }
+#choices { margin-top: 16px; border-top: 1px solid var(--line); padding-top: 16px; }
+#choices .row { min-height: 40px; }
+#choices .name { min-width: 0; overflow-wrap: anywhere; }
+#lists { position: fixed; z-index: 5; width: 240px; padding: 12px 16px 16px; border-radius: 12px; background: #232325; box-shadow: 0 0 0 1px var(--line), 0 12px 32px rgb(0 0 0 / .4); }
+#lists form { display: flex; gap: 8px; margin-top: 8px; }
+#lists input[type=text] { flex: 1; min-width: 0; }
+
+/* First steps */
+#welcome { position: fixed; inset: 0; z-index: 4; display: grid; grid-template: minmax(0, 1fr) auto / 280px minmax(0, 1fr); background: var(--page); }
+#welcome nav { grid-row: 1 / -1; padding: 40px 32px; background: var(--deep); border-right: 1px solid var(--line); }
+#welcome h1 { font: 600 24px/32px "Segoe UI Variable Display", "Segoe UI", sans-serif; }
+#welcome ol { list-style: none; padding: 0; margin-top: 32px; }
+#welcome li { display: flex; align-items: center; gap: 12px; height: 36px; color: var(--mute); }
+#welcome li::before { content: ""; width: 8px; height: 8px; border-radius: 4px; background: var(--track); }
+#welcome li.done::before, #welcome li[aria-current]::before { background: var(--accent); }
+#welcome li[aria-current] { color: var(--text); font-weight: 600; }
+.step { padding: 40px 40px 24px; overflow-y: auto; }
+.step > * { max-width: 560px; }
+.step h2 { font-size: 20px; line-height: 28px; }
+.step > p { color: var(--soft); margin: 4px 0 24px; }
+.step .card { padding: 16px 20px; margin-bottom: 16px; }
+#welcome footer { display: flex; gap: 8px; padding: 16px 40px; border-top: 1px solid var(--line); }
+#w-back, #w-back[hidden] + #w-next { margin-left: auto; }
+.liquid #welcome { background: rgb(16 16 19 / .72); backdrop-filter: blur(48px) saturate(1.3); }
+.liquid #lists { background: #2a2a2e; }
+.keycap { display: inline-block; padding: 0 8px; border-radius: 6px; background: var(--raised); box-shadow: inset 0 0 0 1px var(--line); color: var(--text); font-size: 12px; }
 </style>
 </head>
 <body>
@@ -194,6 +229,7 @@ body:not(.liquid) .rim, body:not(.liquid) .only-glass { display: none; }
   <div class="bar">
     <div class="tabs" role="tablist">
       <button role="tab" id="tab-library" aria-controls="library" aria-selected="true">Library</button>
+      <button role="tab" id="tab-desktop" aria-controls="desktop" aria-selected="false">Desktop</button>
       <button role="tab" id="tab-settings" aria-controls="settings" aria-selected="false">Settings</button>
     </div>
     <input type="search" id="find" placeholder="Search" aria-label="Search the library">
@@ -202,11 +238,19 @@ body:not(.liquid) .rim, body:not(.liquid) .only-glass { display: none; }
   <p id="notice" role="status"></p>
 
   <div class="page" id="library" role="tabpanel" aria-labelledby="tab-library">
-    <section id="fetch" class="card" hidden>
+    <section id="fetch" class="card offer" hidden>
       <div><h2 id="fetch-title"></h2><p id="fetch-text" class="num"></p></div>
       <button class="btn" id="fetch-go"></button>
       <progress max="1" hidden aria-label="Library download"></progress>
     </section>
+    <section id="extras" class="card offer" hidden>
+      <div><h2>Interactive wallpapers</h2><p id="extras-text" class="num"></p></div>
+      <button class="btn" data-do="extras" id="extras-go">Download</button>
+    </section>
+    <div id="playlist" class="card offer" hidden>
+      <div><h2 id="playlist-name"></h2><p id="playlist-text"></p></div>
+      <div class="slot" style="margin: 0"><button class="btn" id="playlist-play">Play</button><button class="btn" id="playlist-drop">Delete</button></div>
+    </div>
     <div id="adding">
       <button class="btn main" data-tag="">Browse MotionBGs</button>
       <button class="btn" data-do="browse">Add file</button>
@@ -220,10 +264,61 @@ body:not(.liquid) .rim, body:not(.liquid) .only-glass { display: none; }
     <div id="grid"></div>
   </div>
 
+  <div class="page" id="desktop" role="tabpanel" aria-labelledby="tab-desktop" hidden><div class="columns">
+    <section class="card">
+      <h2>Island</h2>
+      <label class="row">Show at the top of the main monitor <input type="checkbox" data-key="island.on"></label>
+      <label class="row">Visible <select data-key="island.show"><option value="free">When no window is there</option><option value="always">Always on top</option></select></label>
+      <label class="row">Music and controls <input type="checkbox" data-key="island.music"></label>
+      <label class="row">Bars that move with the music <input type="checkbox" data-key="island.bars"></label>
+      <label class="row">Clock <input type="checkbox" data-key="island.clock"></label>
+      <label class="row">Date <input type="checkbox" data-key="island.date"></label>
+      <label class="row">24-hour clock <input type="checkbox" data-key="island.hours24"></label>
+      <label class="slide"><span>Size <output class="num"></output></span><input type="range" min="70" max="160" step="5" data-key="island.size" data-unit="%"></label>
+      <label class="slide"><span>Opacity <output class="num"></output></span><input type="range" min="40" max="100" step="5" data-key="island.shade" data-unit="%"></label>
+      <label class="slide"><span>Distance from the top <output class="num"></output></span><input type="range" min="0" max="32" data-key="island.gap" data-unit=" px" data-zero="None"></label>
+      <p class="hint">Rest the cursor on it to open it. Behind windows, a new song brings it out for a moment, and so does the cursor at the top edge.</p>
+    </section>
+    <section class="card">
+      <h2>Taskbar</h2>
+      <label class="row">Style <select data-key="taskbar.style"><option value="off">Windows default</option><option value="clear">Clear</option><option value="blur">Blur</option><option value="tint">Tint</option></select></label>
+      <div data-if="taskbar.style off">
+        <label class="row">Color from the wallpaper <input type="checkbox" data-auto="taskbar.color"></label>
+        <label class="row">Color <input type="color" data-own="taskbar.color"></label>
+        <label class="slide"><span>Color strength <output class="num"></output></span><input type="range" min="0" max="100" step="5" data-key="taskbar.opacity" data-unit="%"></label>
+        <div data-if="taskbar.style blur clear">
+        <label class="slide"><span>Space around it <output class="num"></output></span><input type="range" min="0" max="16" data-key="taskbar.margin" data-unit=" px" data-zero="None"></label>
+        <label class="slide"><span>Corners <output class="num"></output></span><input type="range" min="0" max="24" data-key="taskbar.radius" data-unit=" px" data-zero="Square"></label>
+        </div>
+        <label class="row">Default style behind maximized windows <input type="checkbox" data-key="taskbar.solid"></label>
+      </div>
+      <p class="hint" id="translucent" hidden>TranslucentTB is styling the taskbar too. Close it so they do not fight.</p>
+    </section>
+    <section class="card">
+      <h2>App windows</h2>
+      <label class="row">Colored borders <input type="checkbox" data-key="windows.borders"></label>
+      <label class="row">Colored title bars <input type="checkbox" data-key="windows.titles"></label>
+      <label class="row">Color from the wallpaper <input type="checkbox" data-auto="windows.color"></label>
+      <label class="row">Color <input type="color" data-own="windows.color"></label>
+      <label class="row">Corners <select data-key="windows.corners"><option value="default">Windows default</option><option value="round">Round</option><option value="small">Slightly round</option><option value="square">Square</option></select></label>
+      <label class="slide"><span>Opacity of windows not in use <output class="num"></output></span><input type="range" min="40" max="100" step="5" data-key="windows.fade" data-unit="%"></label>
+      <label class="row">Windows pour into the taskbar when minimized <input type="checkbox" data-key="windows.minimize"></label>
+      <p class="hint">Apps that draw their own title bar keep its color. Apps running as administrator stay as they are.</p>
+    </section>
+    <section class="card">
+      <h2>Match the wallpaper</h2>
+      <label class="row">Windows accent color <input type="checkbox" data-key="windows.accent"></label>
+      <label class="row">Lock screen <input type="checkbox" data-key="windows.lock"></label>
+      <p class="hint">Turning these off brings back what you had</p>
+      <label class="row">Keyboard and PC lights <input type="checkbox" data-key="general.lights"></label>
+      <p class="hint" id="lights-hint"></p>
+    </section>
+  </div></div>
+
   <div class="page" id="settings" role="tabpanel" aria-labelledby="tab-settings" hidden><div class="columns">
     <section class="card">
       <h2>Appearance</h2>
-      <div id="themes">
+      <div class="themes">
         <button data-theme="graphite"><i></i>Graphite</button>
         <button data-theme="glass"><i></i>Liquid glass</button>
       </div>
@@ -246,27 +341,20 @@ body:not(.liquid) .rim, body:not(.liquid) .only-glass { display: none; }
       <label class="row">One wallpaper across all monitors <input type="checkbox" data-key="wallpaper.span"></label>
     </section>
     <section class="card">
-      <h2>Island</h2>
-      <label class="row">Show at the top of the main monitor <input type="checkbox" data-key="island.on"></label>
-      <label class="row">Visible <select data-key="island.show"><option value="free">When no window is there</option><option value="always">Always on top</option></select></label>
-      <label class="row">Music and controls <input type="checkbox" data-key="island.music"></label>
-      <label class="row">Bars that move with the music <input type="checkbox" data-key="island.bars"></label>
-      <label class="row">Clock <input type="checkbox" data-key="island.clock"></label>
-      <label class="row">Date <input type="checkbox" data-key="island.date"></label>
-      <label class="row">24-hour clock <input type="checkbox" data-key="island.hours24"></label>
-      <label class="slide"><span>Size <output class="num"></output></span><input type="range" min="70" max="160" step="5" data-key="island.size" data-unit="%"></label>
-      <label class="slide"><span>Opacity <output class="num"></output></span><input type="range" min="40" max="100" step="5" data-key="island.shade" data-unit="%"></label>
-      <label class="slide"><span>Distance from the top <output class="num"></output></span><input type="range" min="0" max="32" data-key="island.gap" data-unit=" px" data-zero="None"></label>
-      <p class="hint">Rest the cursor on it to open it. Behind windows, a new song brings it out for a moment, and so does the cursor at the top edge.</p>
-    </section>
-    <section class="card">
       <h2>Switching</h2>
       <label class="row">Scroll on the desktop while holding <select data-key="motion.hold"><option value="alt">Alt</option><option value="ctrl">Ctrl</option><option value="shift">Shift</option><option value="win">Win</option><option value="off">Off</option></select></label>
+      <p class="hint">Scroll to the one you want and let go. A right click cancels.</p>
+      <label class="slide"><span>Card size <output class="num"></output></span><input type="range" min="60" max="150" step="5" data-key="picker.size" data-unit="%"></label>
+      <label class="slide"><span>Slant <output class="num"></output></span><input type="range" min="0" max="25" data-key="picker.slant" data-unit="°" data-zero="None"></label>
+      <label class="slide"><span>Darken the desktop <output class="num"></output></span><input type="range" min="0" max="90" step="5" data-key="picker.dim" data-unit="%" data-zero="Off"></label>
+      <label class="row">Show the name <input type="checkbox" data-key="picker.names"></label>
+      <label class="row">Grow the chosen one to full screen <input type="checkbox" data-key="picker.zoom"></label>
       <label class="row">Transition <select data-key="motion.transition"><option value="slide">Slide</option><option value="grow">Grow from the cursor</option><option value="fade">Fade</option><option value="none">None</option></select></label>
       <label class="slide"><span>Duration <output class="num"></output></span><input type="range" min="100" max="2000" step="50" data-key="motion.duration" data-unit=" ms"></label>
     </section>
     <section class="card">
       <h2>Shortcuts</h2>
+      <div class="row">Choose a wallpaper <button class="btn keys" data-shortcut="pick"></button></div>
       <div class="row">Next wallpaper <button class="btn keys" data-shortcut="next"></button></div>
       <div class="row">Previous wallpaper <button class="btn keys" data-shortcut="previous"></button></div>
       <div class="row">Pause or resume <button class="btn keys" data-shortcut="pause"></button></div>
@@ -275,11 +363,13 @@ body:not(.liquid) .rim, body:not(.liquid) .only-glass { display: none; }
       <p class="hint" id="keys-hint"></p>
     </section>
     <section class="card">
-      <h2>Change automatically</h2>
+      <h2>Playlists and schedule</h2>
+      <label class="row">Play <select data-key="wallpaper.playing" class="playlists"></select></label>
       <label class="row">Next wallpaper every <select data-key="wallpaper.rotate_minutes" data-number><option value="0">Never</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">Hour</option><option value="1440">Day</option></select></label>
       <label class="row">Random order <input type="checkbox" data-key="wallpaper.shuffle"></label>
-      <label class="row">Favorites only <input type="checkbox" data-key="wallpaper.rotate_favorites"></label>
       <div class="row">Change now <button class="btn" data-do="next">Next wallpaper</button></div>
+      <div id="slots"></div>
+      <div class="row">Play a list from a set time <button class="btn" id="add-slot">Add time</button></div>
     </section>
     <section class="card">
       <h2>Pause when</h2>
@@ -295,9 +385,16 @@ body:not(.liquid) .rim, body:not(.liquid) .only-glass { display: none; }
       <p class="hint">Heavy shaders lower their resolution to stay under the limit</p>
     </section>
     <section class="card">
+      <h2>Other wallpaper apps</h2>
+      <div class="apps"></div>
+    </section>
+    <section class="card">
       <h2>General</h2>
-      <label class="row">Start with Windows <input type="checkbox" id="autostart"></label>
+      <label class="row">Start with Windows <input type="checkbox" class="autostart"></label>
+      <label class="row">Install updates by itself <input type="checkbox" data-key="general.update"></label>
+      <div class="row"><span class="update-text"></span> <button class="btn update-go">Check now</button></div>
       <div class="row">Downloaded wallpapers <button class="btn" data-do="folder">Open folder</button></div>
+      <div class="row">First steps <button class="btn" id="again">Show again</button></div>
       <div class="row">Settings and adjustments <button class="btn" id="reset">Reset all</button></div>
       <p class="hint num" id="version"></p>
     </section>
@@ -318,9 +415,67 @@ body:not(.liquid) .rim, body:not(.liquid) .only-glass { display: none; }
     <label class="slide both" data-not="Shader"><span>Left or right <output class="num"></output></span><input type="range" min="-100" max="100" data-adjust="x"></label>
     <label class="slide both" data-not="Shader"><span>Up or down <output class="num"></output></span><input type="range" min="-100" max="100" data-adjust="y"></label>
     <button class="btn" id="undo">Reset this wallpaper</button>
+    <div id="choices" hidden></div>
   </div>
   <button class="btn" data-do="pause" id="pause">Pause</button>
 </div></aside>
+
+<div id="lists" role="dialog" aria-label="Playlists" hidden><div></div><form><input type="text" required maxlength="40" placeholder="New playlist" aria-label="New playlist"><button class="btn">Add</button></form></div>
+
+<section id="welcome" role="dialog" aria-modal="true" aria-label="First steps" hidden>
+  <nav><h1>RustPaper</h1><ol><li>Look</li><li>Wallpapers</li><li>Switching</li><li>Desktop</li><li>Other apps</li></ol></nav>
+  <div class="step">
+    <h2>Pick a look</h2><p>Everything here can be changed later in the settings</p>
+    <div class="themes"><button data-theme="graphite"><i></i>Graphite</button><button data-theme="glass"><i></i>Liquid glass</button></div>
+    <div class="card">
+      <h2 style="font-size: 14px">Island</h2>
+      <label class="row">Show at the top of the main monitor <input type="checkbox" data-key="island.on"></label>
+      <label class="row">Music and controls <input type="checkbox" data-key="island.music"></label>
+      <label class="row">Clock <input type="checkbox" data-key="island.clock"></label>
+      <label class="row">Date <input type="checkbox" data-key="island.date"></label>
+      <label class="row">24-hour clock <input type="checkbox" data-key="island.hours24"></label>
+    </div>
+  </div>
+  <div class="step" hidden>
+    <h2>Get wallpapers</h2><p>Downloads keep going while you continue</p>
+    <div class="card offer"><div><h2 id="w-fetch-title" style="font-size: 14px"></h2><p id="w-fetch-text" class="num"></p></div><button class="btn" id="w-fetch-go"></button></div>
+    <div class="card offer"><div><h2 style="font-size: 14px">Interactive wallpapers</h2><p id="w-extras-text" class="num"></p></div><button class="btn" data-do="extras" id="w-extras-go">Download</button></div>
+    <div class="card offer"><div><h2 style="font-size: 14px">From other apps</h2><p id="w-import">Lively and Wallpaper Engine libraries on this PC</p></div><button class="btn" data-do="import">Import</button></div>
+    <div class="card">
+      <label class="slide"><span>Frame rate limit <output class="num"></output></span><input type="range" min="10" max="144" data-key="performance.max_fps" data-unit=" fps"></label>
+      <label class="row">Pause while a game is fullscreen <input type="checkbox" data-key="performance.pause_on_fullscreen"></label>
+    </div>
+  </div>
+  <div class="step" hidden>
+    <h2>Switch from the desktop</h2><p>Hold <span class="keycap hold"></span> on the desktop, scroll to a wallpaper, let go</p>
+    <div class="card">
+      <label class="row">Key to hold <select data-key="motion.hold"><option value="alt">Alt</option><option value="ctrl">Ctrl</option><option value="shift">Shift</option><option value="win">Win</option><option value="off">Off</option></select></label>
+      <label class="row">Grow the chosen one to full screen <input type="checkbox" data-key="picker.zoom"></label>
+      <label class="slide"><span>Slant <output class="num"></output></span><input type="range" min="0" max="25" data-key="picker.slant" data-unit="°" data-zero="None"></label>
+      <label class="row">Next wallpaper every <select data-key="wallpaper.rotate_minutes" data-number><option value="0">Never</option><option value="5">5 minutes</option><option value="15">15 minutes</option><option value="30">30 minutes</option><option value="60">Hour</option><option value="1440">Day</option></select></label>
+    </div>
+  </div>
+  <div class="step" hidden>
+    <h2>Dress up Windows</h2><p>All of it is off until you turn it on, and turning it off brings back what you had</p>
+    <div class="card">
+      <label class="row">Taskbar <select data-key="taskbar.style"><option value="off">Windows default</option><option value="clear">Clear</option><option value="blur">Blur</option><option value="tint">Tint</option></select></label>
+      <label class="row">Colored window borders <input type="checkbox" data-key="windows.borders"></label>
+      <label class="row">Windows pour into the taskbar when minimized <input type="checkbox" data-key="windows.minimize"></label>
+      <label class="row">Accent color from the wallpaper <input type="checkbox" data-key="windows.accent"></label>
+      <label class="row">Wallpaper on the lock screen <input type="checkbox" data-key="windows.lock"></label>
+      <label class="row">Keyboard and PC lights, through OpenRGB <input type="checkbox" data-key="general.lights"></label>
+    </div>
+  </div>
+  <div class="step" hidden>
+    <h2>Replace your old apps</h2><p>Two wallpaper apps at once cost performance. Wallpapers you imported are copied to RustPaper first.</p>
+    <div class="card apps"></div>
+    <div class="card">
+      <label class="row">Start RustPaper with Windows <input type="checkbox" class="autostart"></label>
+      <label class="row">Install updates by itself <input type="checkbox" data-key="general.update"></label>
+    </div>
+  </div>
+  <footer><button class="btn" id="w-skip">Skip</button><button class="btn" id="w-back">Back</button><button class="btn main" id="w-next">Next</button></footer>
+</section>
 
 <script>
 const $ = s => document.querySelector(s), $$ = s => [...document.querySelectorAll(s)];
@@ -333,7 +488,7 @@ const el = (tag, cls, text) => {
 };
 const ICONS = {
   heart: 'M19 14c1.5-1.5 3-3.2 3-5.5A5.5 5.5 0 0 0 16.500 3c-1.800 0-3 .5-4.500 2-1.500-1.500-2.700-2-4.500-2A5.500 5.500 0 0 0 2 8.500c0 2.300 1.500 4 3 5.500l7 7Z',
-  close: 'M18 6 6 18M6 6l12 12', plus: 'M5 12h14M12 5v14',
+  close: 'M18 6 6 18M6 6l12 12', plus: 'M5 12h14M12 5v14', list: 'M3 6h12M3 12h12M3 18h7M18 15v6M15 18h6',
 };
 const icon = name => {
   const s = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
@@ -398,16 +553,34 @@ function drawLibrary() {
   const now = screen_()?.source, liked = state.config.wallpaper.favorites;
   const find = $('#find').value.trim().toLowerCase();
   let group = $('#group').value;
-  const key = JSON.stringify([state.library, now, selected, group, find, liked]);
+  const key = JSON.stringify([state.library, now, selected, group, find, liked, state.config.wallpaper.playlists, state.config.wallpaper.playing]);
   if (key === drawn) return;
   drawn = key;
   const groups = [...new Set(state.library.map(i => i.group))];
-  const inside = (i, g) => !g || (g === '*' ? liked.includes(i.source) : i.group === g);
+  const lists = state.config.wallpaper.playlists;
+  const inside = (i, g) => !g || (g === '*' ? liked.includes(i.source) : g.startsWith('list:') ? lists[g.slice(5)]?.includes(i.source) : i.group === g);
   const count = g => state.library.filter(i => inside(i, g)).length;
-  const choices = [['', 'All'], ...(count('*') ? [['*', 'Favorites']] : []), ...groups.map(g => [g, g])];
+  const choices = [['', 'All'], ...(count('*') ? [['*', 'Favorites']] : []), ...groups.map(g => [g, g]), ...Object.keys(lists).map(l => ['list:' + l, 'Playlist: ' + l])];
   if (!choices.some(c => c[0] === group)) group = '';
   $('#group').replaceChildren(...choices.map(([v, t]) => new Option(`${t} (${count(v)})`, v)));
   $('#group').value = group;
+  const list = group.startsWith('list:') ? group.slice(5) : null;
+  $('#playlist').hidden = list === null;
+  if (list !== null) {
+    const on = state.config.wallpaper.playing === list;
+    $('#playlist-name').textContent = list;
+    $('#playlist-text').textContent = on ? 'Switching goes through this list' : 'Play it to switch only between these';
+    $('#playlist-play').textContent = on ? 'Stop' : 'Play';
+    $('#playlist-play').onclick = () => setKey('wallpaper', 'playing', on ? '' : list);
+    $('#playlist-drop').onclick = () => {
+      if (on) setKey('wallpaper', 'playing', '');
+      const { [list]: _, ...rest } = lists;
+      setKey('wallpaper', 'schedule', state.config.wallpaper.schedule.filter(s => s.list !== list));
+      setKey('wallpaper', 'playlists', rest);
+      $('#group').value = '';
+      drawLibrary();
+    };
+  }
   const shown = state.library.filter(i => inside(i, group) && i.title.toLowerCase().includes(find));
   $('#grid').replaceChildren(...shown.map(i => {
     const box = el('div', 'item' + (i.source === now ? ' on' : ''));
@@ -425,7 +598,11 @@ function drawLibrary() {
     drop.append(icon('close'));
     drop.title = drop.ariaLabel = `Remove ${i.title}`;
     drop.onclick = () => send({ do: 'remove', source: i.source });
-    box.append(pick, like, drop);
+    const add = el('button', 'over list');
+    add.append(icon('list'));
+    add.title = add.ariaLabel = 'Playlists';
+    add.onclick = e => openLists(i.source, add);
+    box.append(pick, like, add, drop);
     return box;
   }));
   if (!shown.length && state.library.length) $('#grid').append(el('p', 'empty', `Nothing called “${$('#find').value.trim()}” here`));
@@ -435,15 +612,248 @@ const size = b => b < 1e9 ? `${Math.round(b / 1e6)} MB` : `${(b / 1e9).toFixed(1
 function drawFetch({ running, have, count, got, total, error }) {
   const left = count - have;
   $('#fetch').hidden = !left && !running;
-  $('#fetch-title').textContent = running ? (count > 10 ? 'Downloading the library' : 'Getting your first wallpapers') : have ? `${left} more 4K wallpapers` : `${count} free 4K wallpapers`;
-  $('#fetch-text').textContent = running ? `${have} of ${count} ready, ${size(got)} of ${size(total)}`
+  const title = running ? (count > 10 ? 'Downloading the library' : 'Getting your first wallpapers') : !left ? `${count} 4K wallpapers are here` : have ? `${left} more 4K wallpapers` : `${count} free 4K wallpapers`;
+  const text = running ? `${have} of ${count} ready, ${size(got)} of ${size(total)}`
     : error || 'Anime girls, anime, games, cars and samurai, straight from MotionBGs';
-  $('#fetch-text').classList.toggle('bad', !running && !!error);
-  $('#fetch-go').textContent = running ? 'Stop' : `Download library (${size(total - got)})`;
-  $('#fetch-go').onclick = () => send({ do: 'download', on: !running });
+  for (const p of ['#', '#w-']) {
+    $(p + 'fetch-title').textContent = title;
+    $(p + 'fetch-text').textContent = text;
+    $(p + 'fetch-text').classList.toggle('bad', !running && !!error);
+    const go = $(p + 'fetch-go');
+    go.hidden = !left && !running;
+    go.textContent = running ? 'Stop' : `Download${p === '#' ? ' library' : ''} (${size(total - got)})`;
+    go.onclick = () => send({ do: 'download', on: !running });
+  }
   $('#fetch progress').hidden = !running;
   $('#fetch progress').value = got / total;
 }
+function drawExtras({ running, have, count, got, total, error }) {
+  $('#extras').hidden = have === count && !running;
+  const text = running ? `Getting them, ${size(got)} of ${size(total)}` : error
+    || (have === count ? 'All of them are in your library' : `Fluids, rain, snow and the others known from Lively, ${size(total - got)}`);
+  for (const p of ['#', '#w-']) {
+    $(p + 'extras-text').textContent = text;
+    $(p + 'extras-text').classList.toggle('bad', !running && !!error);
+    $(p + 'extras-go').hidden = running || have === count;
+  }
+}
+
+/* Settings that are more than one control */
+const setKey = (section, key, value) => {
+  state.config[section][key] = value;
+  send({ do: 'change', section, key, value });
+};
+let listing = null;
+function openLists(source, at) {
+  listing = source;
+  drawLists();
+  const box = $('#lists'), r = at.getBoundingClientRect();
+  box.hidden = false;
+  box.style.left = Math.min(r.left, innerWidth - 256) + 'px';
+  box.style.top = Math.max(8, Math.min(r.bottom + 8, innerHeight - box.offsetHeight - 8)) + 'px';
+  box.querySelector('input')?.focus();
+}
+function drawLists() {
+  const lists = state.config.wallpaper.playlists;
+  $('#lists > div').replaceChildren(...Object.keys(lists).map(name => {
+    const row = el('label', 'row'), box = el('input');
+    box.type = 'checkbox';
+    box.checked = lists[name].includes(listing);
+    box.onchange = () => {
+      const rest = lists[name].filter(s => s !== listing);
+      setKey('wallpaper', 'playlists', { ...state.config.wallpaper.playlists, [name]: box.checked ? [...rest, listing] : rest });
+      drawLibrary();
+    };
+    row.append(el('span', 'name', name), box);
+    return row;
+  }));
+}
+$('#lists form').onsubmit = e => {
+  e.preventDefault();
+  const name = $('#lists input[type=text]').value.trim(), lists = state.config.wallpaper.playlists;
+  if (!name || name === '*') return;
+  setKey('wallpaper', 'playlists', { ...lists, [name]: [...new Set([...(lists[name] || []), listing])] });
+  e.target.reset();
+  drawLists();
+  drawLibrary();
+};
+const closeLists = () => { $('#lists').hidden = true; };
+addEventListener('pointerdown', e => { if (!e.target.closest('#lists, .over.list')) closeLists(); });
+addEventListener('keydown', e => { if (e.key === 'Escape') closeLists(); });
+
+const listOptions = () => [['', 'Everything'], ['*', 'Favorites'], ...Object.keys(state.config.wallpaper.playlists).map(l => [l, l])];
+function fillLists(select, value) {
+  const all = listOptions(), key = JSON.stringify(all);
+  if (select.dataset.now !== key) {
+    select.dataset.now = key;
+    select.replaceChildren(...all.map(([v, t]) => new Option(t, v)));
+  }
+  select.value = value;
+}
+let slots = '';
+function drawSlots() {
+  const all = state.config.wallpaper.schedule, key = JSON.stringify([all, listOptions()]);
+  if (key === slots || $('#slots').contains(document.activeElement)) return;
+  slots = key;
+  const save = () => setKey('wallpaper', 'schedule', all);
+  $('#slots').replaceChildren(...all.map((slot, n) => {
+    const row = el('div', 'slot'), time = el('input'), list = el('select'), drop = el('button', 'btn', 'Remove');
+    time.type = 'time';
+    time.value = slot.at;
+    time.ariaLabel = 'From';
+    time.onchange = () => { if (time.value) { slot.at = time.value; save(); } };
+    list.ariaLabel = 'Playlist';
+    fillLists(list, slot.list);
+    list.onchange = () => { slot.list = list.value; save(); };
+    drop.onclick = () => { all.splice(n, 1); save(); drop.blur(); drawSlots(); };
+    row.append(time, list, drop);
+    return row;
+  }));
+}
+$('#add-slot').onclick = () => {
+  const all = state.config.wallpaper.schedule;
+  all.push({ at: all.length ? '19:00' : '08:00', list: '' });
+  setKey('wallpaper', 'schedule', all);
+  drawSlots();
+};
+
+/* `auto` or a color of your own */
+function drawColors() {
+  for (const box of $$('[data-auto]')) {
+    const [section, key] = box.dataset.auto.split('.'), value = state.config[section][key];
+    const own = $(`[data-own="${box.dataset.auto}"]`);
+    box.checked = value === 'auto';
+    own.closest('.row').hidden = box.checked;
+    if (!box.checked && document.activeElement !== own) own.value = value;
+    box.onchange = () => { setKey(section, key, box.checked ? 'auto' : state.color || '#5c9ce6'); drawColors(); };
+    own.onchange = () => setKey(section, key, own.value);
+  }
+  for (const part of $$('[data-if]')) {
+    const [name, ...off] = part.dataset.if.split(' '), [section, key] = name.split('.');
+    part.hidden = off.includes(state.config[section][key]);
+  }
+}
+
+/* Programs RustPaper replaces */
+let shownApps = '';
+function drawApps() {
+  const key = JSON.stringify(state.apps);
+  if (key === shownApps) return;
+  shownApps = key;
+  for (const box of $$('.apps')) {
+    box.replaceChildren(...state.apps.map(a => {
+      const row = el('div', 'row', a.name), go = el('button', 'btn', a.asked ? 'Uninstalling' : 'Uninstall');
+      go.disabled = a.asked;
+      go.onclick = () => {
+        if (!go.dataset.sure) {
+          go.dataset.sure = 1;
+          go.textContent = 'Click again to uninstall';
+          setTimeout(() => { if (go.isConnected && !go.disabled) { delete go.dataset.sure; go.textContent = 'Uninstall'; } }, 4000);
+          return;
+        }
+        go.disabled = true;
+        go.textContent = 'Uninstalling';
+        send({ do: 'uninstall', app: a.id });
+      };
+      row.append(go);
+      return row;
+    }), ...(state.apps.length ? [] : [el('p', 'hint', 'Lively Wallpaper, Wallpaper Engine and TranslucentTB are not installed')]));
+  }
+}
+
+/* What a web wallpaper lets you change */
+let choosing = '', choiceSoon = 0;
+const plainText = t => new DOMParser().parseFromString(String(t ?? ''), 'text/html').body.textContent.trim();
+const fromWe = c => hex(String(c).split(' ').map(v => v * 255)), toWe = c => [1, 3, 5].map(i => (parseInt(c.slice(i, i + 2), 16) / 255).toFixed(4)).join(' ');
+function drawChoices(s) {
+  const box = $('#choices'), all = Object.entries(s?.choices || {}).filter(([, d]) => d && d.type);
+  all.sort((a, b) => (a[1].order ?? 0) - (b[1].order ?? 0));
+  box.hidden = !all.length;
+  const key = JSON.stringify([s?.source, s?.choices]);
+  if (key === choosing || box.querySelector(':active') || box.contains(document.activeElement) && box.dataset.source === s?.source) return;
+  choosing = key;
+  box.dataset.source = s?.source;
+  const set = (name, value, save) => {
+    clearTimeout(choiceSoon);
+    const go = () => send({ do: 'property', source: s.source, name, value, save });
+    if (save) go(); else choiceSoon = setTimeout(go, 40);
+  };
+  const parts = all.map(([name, d]) => {
+    const type = d.type.toLowerCase(), text = plainText(d.text) || (type === 'label' ? plainText(d.value) : name);
+    if (['label', 'text', 'group'].includes(type)) return el('h2', '', text);
+    if (type === 'button') {
+      const b = el('button', 'btn', plainText(d.value) || text);
+      b.onclick = () => set(name, true, false);
+      return b;
+    }
+    if (type === 'slider') {
+      const row = el('label', 'slide'), head = el('span', '', text), input = el('input');
+      head.append(el('output', 'num'));
+      Object.assign(input, { type: 'range', min: d.min ?? 0, max: d.max ?? 100, step: d.step || (d.fraction || !Number.isInteger(d.value) ? (d.max - d.min) / 200 : 1) });
+      input.value = d.value;
+      input.oninput = () => { showValue(input); set(name, Number(input.value), false); };
+      input.onchange = () => set(name, Number(input.value), true);
+      row.append(head, input);
+      showValue(input);
+      return row;
+    }
+    const row = el('label', 'row');
+    row.append(el('span', 'name', text));
+    if (type === 'checkbox' || type === 'bool') {
+      const input = el('input');
+      input.type = 'checkbox';
+      input.checked = !!d.value;
+      input.onchange = () => set(name, input.checked, true);
+      row.append(input);
+    } else if (type === 'color') {
+      const we = !String(d.value).startsWith('#'), input = el('input');
+      input.type = 'color';
+      input.value = we ? fromWe(d.value) : String(d.value).slice(0, 7);
+      const value = () => we ? toWe(input.value) : input.value;
+      input.oninput = () => set(name, value(), false);
+      input.onchange = () => set(name, value(), true);
+      row.append(input);
+    } else if (['dropdown', 'folderdropdown', 'combo'].includes(type)) {
+      const input = el('select');
+      const options = type === 'dropdown' ? (d.items || []).map((t, n) => [n, t]) : type === 'combo' ? (d.options || []).map(o => [o.value, plainText(o.label)]) : (d.files || []).map(f => [f, f]);
+      input.append(...options.map(([v, t]) => new Option(t, v)));
+      input.value = d.value;
+      input.onchange = () => set(name, options[input.selectedIndex][0], true);
+      row.append(input);
+    } else if (['textbox', 'textinput'].includes(type)) {
+      const input = el('input');
+      input.type = 'text';
+      input.value = d.value ?? '';
+      input.onchange = () => set(name, input.value, true);
+      row.append(input);
+    } else return null;
+    return row;
+  }).filter(Boolean);
+  const back = el('button', 'btn', 'Reset these');
+  back.onclick = () => { back.blur(); choosing = ''; send({ do: 'property', source: s.source, save: true }); };
+  box.replaceChildren(...parts, back);
+}
+
+/* First steps */
+let step = 0, welcomed = false;
+function drawStep() {
+  const steps = $$('.step'), last = step === steps.length - 1;
+  steps.forEach((e, n) => { e.hidden = n !== step; });
+  $$('#welcome li').forEach((e, n) => { e.className = n < step ? 'done' : ''; if (n === step) e.ariaCurrent = 'step'; else e.removeAttribute('aria-current'); });
+  $('#w-back').hidden = !step;
+  $('#w-skip').hidden = last;
+  $('#w-next').textContent = last ? 'Done' : 'Next';
+}
+function welcome(on) {
+  $('#welcome').hidden = !on;
+  for (const e of $$('#wall, main, #tune')) e.inert = on;
+  if (on) { step = 0; drawStep(); $('#w-next').focus(); }
+}
+function endWelcome() { welcome(false); setKey('general', 'welcomed', true); }
+$('#w-skip').onclick = endWelcome;
+$('#w-back').onclick = () => { step--; drawStep(); };
+$('#w-next').onclick = () => { if (step === $$('.step').length - 1) return endWelcome(); step++; drawStep(); };
+$('#again').onclick = () => welcome(true);
 
 function showValue(input) {
   const { unit = '', zero } = input.dataset, v = Number(input.value);
@@ -461,6 +871,7 @@ function drawTune() {
   $('#now').textContent = s?.source ? s.title : 'No wallpaper';
   $('#now-hint').textContent = s?.source ? 'Changes here stay with this wallpaper' : 'Pick one from the library';
   $('#sliders').hidden = !s?.source;
+  drawChoices(s);
   if (!s?.source) return;
   const a = adjustOf(s.source);
   for (const input of $$('[data-adjust]')) {
@@ -557,7 +968,7 @@ function drawLook() {
     $('#backdrop').dataset.now = back;
     $('#backdrop').style.backgroundImage = back;
   }
-  for (const b of $$('#themes button')) b.ariaPressed = b.dataset.theme === theme;
+  for (const b of $$('.themes button')) b.ariaPressed = b.dataset.theme === theme;
   for (const b of $$('#accents [data-accent]')) b.ariaPressed = b.dataset.accent === accent;
   $('#auto').checked = accent === 'auto';
   const own = accent !== 'auto' && !ACCENTS.includes(accent);
@@ -572,7 +983,7 @@ const setLook = (key, value) => {
   send({ do: 'change', section: 'look', key, value });
   drawLook();
 };
-for (const b of $$('#themes button')) b.onclick = () => setLook('theme', b.dataset.theme);
+for (const b of $$('.themes button')) b.onclick = () => setLook('theme', b.dataset.theme);
 {
   const dots = ACCENTS.map(c => {
     const b = el('button');
@@ -704,6 +1115,11 @@ function drawAll() {
   drawTune();
   drawLook();
   drawKeys();
+  drawColors();
+  drawSlots();
+  drawApps();
+  if (!welcomed && !state.config.general.welcomed) welcome(true);
+  welcomed = true;
 }
 chrome.webview.addEventListener('message', ({ data }) => {
   const dragged = $('[data-key]:active');
@@ -711,8 +1127,18 @@ chrome.webview.addEventListener('message', ({ data }) => {
   state = data;
   drawAll();
   drawFetch(data.download);
+  drawExtras(data.extras);
+  for (const e of $$('.hold')) e.textContent = { alt: 'Alt', ctrl: 'Ctrl', shift: 'Shift', win: 'Win', off: 'a key' }[data.config.motion.hold];
+  $('#w-import').textContent = data.notice || 'Lively and Wallpaper Engine libraries on this PC';
+  $('#translucent').hidden = !data.translucent || data.config.taskbar.style === 'off';
+  $('#lights-hint').textContent = data.config.general.lights && data.lights || 'Needs OpenRGB, a free app, with its server turned on';
+  const [ready, news] = data.update;
+  $('.update-text').textContent = news || 'Updates';
+  $('.update-go').textContent = ready ? 'Restart now' : 'Check now';
+  $('.update-go').onclick = () => send({ do: ready ? 'restart' : 'update' });
   for (const input of $$('[data-key]')) {
     if (input === dragged) continue;
+    if (input.classList.contains('playlists')) fillLists(input, data.config.wallpaper.playing);
     const [section, key] = input.dataset.key.split('.');
     const value = data.config[section][key];
     if (input.type === 'checkbox') input.checked = value;
@@ -723,7 +1149,7 @@ chrome.webview.addEventListener('message', ({ data }) => {
     }
     showValue(input);
   }
-  $('#autostart').checked = data.autostart;
+  for (const e of $$('.autostart')) e.checked = data.autostart;
   $('#pause').textContent = data.paused ? 'Resume wallpapers' : 'Pause wallpapers';
   $('#notice').textContent = data.notice;
   $('#version').textContent = 'RustPaper ' + data.version;
@@ -737,7 +1163,7 @@ for (const tab of $$('[role=tab]')) tab.onclick = () => {
   $('#find').hidden = $('#group').hidden = tab.id !== 'tab-library';
 };
 $('#group').onchange = $('#find').oninput = drawLibrary;
-$('#autostart').onchange = e => send({ do: 'autostart', on: e.target.checked });
+for (const b of $$('.autostart')) b.onchange = () => send({ do: 'autostart', on: b.checked });
 for (const b of $$('[data-do]')) b.onclick = () => send({ do: b.dataset.do });
 for (const b of $$('[data-tag]')) b.onclick = () => send({ do: 'shop', tag: b.dataset.tag });
 $('#reset').onclick = e => {

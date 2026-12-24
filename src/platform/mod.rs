@@ -64,7 +64,7 @@ pub fn power_source() -> PowerSource {
     }
 }
 
-fn class_name(hwnd: HWND) -> String {
+pub fn class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 128];
     let n = unsafe { GetClassNameW(hwnd, &mut buf) };
     String::from_utf16_lossy(&buf[..n as usize])
@@ -137,6 +137,41 @@ pub fn fullscreen_app(monitors: &[Rect]) -> bool {
             && !IsZoomed(fg).as_bool()
             && opaque_rect(fg).is_some_and(|r| monitors.iter().any(|m| r.contains(*m)))
     }
+}
+
+pub fn monitor_at(x: i32, y: i32) -> RECT {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), &mut info);
+    }
+    info.rcMonitor
+}
+
+/// The taskbar's icons start at the left instead of the middle.
+pub fn icons_left() -> bool {
+    let (mut v, mut size) = (1u32, 4u32);
+    unsafe {
+        let path = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+        let _ = RegGetValueW(HKEY_CURRENT_USER, path, w!("TaskbarAl"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut size));
+    }
+    v == 0
+}
+
+/// A maximized window fills the main monitor.
+pub fn maximized_on_main() -> bool {
+    unsafe extern "system" fn each(hwnd: HWND, out: LPARAM) -> BOOL {
+        unsafe {
+            let main = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONULL) == MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            let found = main && IsZoomed(hwnd).as_bool() && opaque_rect(hwnd).is_some();
+            *(out.0 as *mut bool) |= found;
+            (!found).into()
+        }
+    }
+    let mut found = false;
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize));
+    }
+    found
 }
 
 pub fn cursor() -> Option<(i32, i32)> {

@@ -4,7 +4,7 @@
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU8, Ordering::SeqCst},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     time::{Duration, Instant},
@@ -48,7 +48,11 @@ impl Track {
 
 static NOW: Mutex<Option<Track>> = Mutex::new(None);
 static BUTTONS: Mutex<Option<Sender<Button>>> = Mutex::new(None);
-static WANTED: AtomicBool = AtomicBool::new(false);
+/// Who wants to know, as bits.
+pub const ISLAND: u8 = 1;
+pub const WALLPAPER: u8 = 2;
+static WANTED: AtomicU8 = AtomicU8::new(0);
+static RUNNING: AtomicBool = AtomicBool::new(false);
 
 pub fn now() -> Option<Track> {
     NOW.lock().unwrap().clone()
@@ -65,8 +69,13 @@ pub fn press(b: Button) {
     }
 }
 
-pub fn watch(on: bool) {
-    if WANTED.swap(on, SeqCst) || !on {
+pub fn watch(who: u8, on: bool) {
+    if !on {
+        WANTED.fetch_and(!who, SeqCst);
+        return;
+    }
+    WANTED.fetch_or(who, SeqCst);
+    if RUNNING.swap(true, SeqCst) {
         return;
     }
     let (sender, buttons) = channel();
@@ -79,7 +88,7 @@ pub fn watch(on: bool) {
             log::warn!("now playing: {e:#}");
         }
         *NOW.lock().unwrap() = None;
-        WANTED.store(false, SeqCst);
+        RUNNING.store(false, SeqCst);
     });
 }
 
@@ -87,7 +96,7 @@ fn follow(buttons: &Receiver<Button>) -> Result<()> {
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.join()?;
     // Covers often arrive a little after the title.
     let mut tries = 0;
-    while WANTED.load(SeqCst) {
+    while WANTED.load(SeqCst) != 0 {
         let session = manager.GetCurrentSession().ok();
         let old = now();
         let new = session.as_ref().and_then(|s| read(s, old.as_ref(), &mut tries).ok()).filter(|t| !t.title.is_empty());

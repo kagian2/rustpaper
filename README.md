@@ -1,6 +1,6 @@
 # RustPaper
 
-Live wallpapers for Windows that stay off your GPU. One 4 MB program, written in Rust.
+Live wallpapers for Windows that stay off your GPU. A 5 MB program, written in Rust, that dresses up the taskbar and your windows too.
 
 ![The settings window in the liquid glass theme](docs/settings.png)
 
@@ -30,7 +30,7 @@ Web wallpapers run in Edge WebView2 and cost what the page costs: two that were 
 
 ## Install
 
-Download the zip from [Releases](https://github.com/kagian2/rustpaper/releases), unpack it anywhere and run `rustpaper.exe`. It needs 64-bit Windows 10 or 11.
+Download the zip from [Releases](https://github.com/kagian2/rustpaper/releases), unpack it anywhere and run `rustpaper.exe`. The first start walks you through the settings and can uninstall Lively Wallpaper, Wallpaper Engine and TranslucentTB for you. It needs 64-bit Windows 10 or 11.
 
 The program is not code signed, so SmartScreen may warn you the first time, and the first start can take several seconds while your antivirus looks at it.
 
@@ -44,8 +44,8 @@ Click the tray icon for settings. Right-click it to pause, skip to the next wall
 | Images | PNG, JPEG, WebP, BMP, animated GIF |
 | Web | HTML files and web addresses |
 | Shaders | Shadertoy-style GLSL (`.glsl`, `.frag`), single pass, no textures |
-| Lively | Web, video, GIF and picture wallpapers, with their default properties and audio data |
-| Wallpaper Engine | Video and web projects |
+| Lively | Web, video, GIF and picture wallpapers, with their own settings, audio, song and system data |
+| Wallpaper Engine | Video and web projects, with their own settings |
 
 ## Getting wallpapers
 
@@ -54,13 +54,26 @@ The wallpapers come from [MotionBGs](https://motionbgs.com). Your PC downloads t
 - **Browse MotionBGs** opens the site in a small window: thousands of anime, game, car and samurai loops. Use the site's own download button and the wallpaper lands in your library.
 - **The first ten** arrive by themselves when you start RustPaper for the first time (270 MB).
 - **Download library** adds the rest of a list of 150 (3.8 GB), all 4K: anime girls, anime, games, cars and samurai.
+- **Interactive wallpapers** adds the ones people know from Lively: fluids, rain, snow, matrix rain, music visualizers and more (70 MB). Each has its own settings.
 - **Import from other apps** finds installed Lively and Wallpaper Engine wallpapers. Files stay where they are.
 
 ## Switching and the island
 
-- **Hold Alt and scroll on the desktop** to flip through your wallpapers, one monitor at a time. Pick another key, and slide, grow or fade, at the speed you like.
+- **Hold Alt and scroll on the desktop** to open the picker. Scroll to a wallpaper and let go of Alt to use it; right-click to cancel. The key, card size, slant and darkness are yours to change.
+- **Playlists.** Put wallpapers in named lists, play one, or have a list start at a set time of day.
 - **The island** sits at the top of your main monitor with the clock, the date and what is playing. Rest the cursor on it for the cover, progress and controls. It works with every player that shows up in Windows' own media controls, stays out of the way of windows and fullscreen games, and can be resized, faded or turned off.
-- **Shortcuts** for next, previous, pause, mute and favorite: Ctrl+Win+Alt with Right, Left, P, U and F, until you choose your own.
+- **Shortcuts** for the picker, next, previous, pause, mute and favorite: Ctrl+Win+Alt with W, Right, Left, P, U and F, until you choose your own.
+
+## The rest of the desktop
+
+All of this is off until you turn it on, and turning it off brings back what you had.
+
+- **Taskbar** (Windows 11): clear, blurred or tinted, with a color you choose or one from the wallpaper. Tinted, it can also float with round corners.
+- **App windows**: colored borders and title bars, corner shape, see-through windows that are not in use, and minimized windows that pour into the taskbar.
+- **Accent color and lock screen** follow the wallpaper.
+- **Keyboard and PC lights** follow it too, through [OpenRGB](https://openrgb.org) with its server turned on.
+
+The taskbar style works by loading a small library, `rustpaper_taskbar.dll`, into Explorer. Some antivirus programs may ask about that. Nothing is loaded while the style is set to the Windows default.
 
 ## Making it yours
 
@@ -68,7 +81,7 @@ The wallpapers come from [MotionBGs](https://motionbgs.com). Your PC downloads t
 - **Two themes for the settings window.** Graphite is plain and dark. Liquid glass puts your wallpaper behind panels that bend and blur it, with sliders for frost, shade and edge refraction.
 - **Accent color** of your choice, or taken from the wallpaper.
 - **Favorites, search and picture size** in the library.
-- **Automatic change** every few minutes to once a day, in order or at random, from everything or just your favorites.
+- **Automatic change** every few minutes to once a day, in order or at random, from everything, your favorites or a playlist.
 
 ![The graphite theme](docs/graphite.png)
 
@@ -77,17 +90,17 @@ Also included: a different wallpaper per monitor or one across all of them, soun
 ### Not supported yet
 
 - Wallpaper Engine **scene** and application wallpapers. Scenes use a private format and are a large part of its Workshop.
-- Changing the properties a Lively or Wallpaper Engine wallpaper defines itself. Lively and Wallpaper Engine defaults are used.
 - Clicks and keyboard in web wallpapers. Mouse movement works.
-- Lively's system information and now-playing data.
-- Browsing the Steam Workshop, a wallpaper editor, named playlists, and rules per app.
-- Taskbar, window and Start menu customization.
+- Browsing the Steam Workshop, a wallpaper editor, and rules per app.
+- Styling the Start menu.
+- Blur on a floating taskbar. Windows blurs the whole bar or nothing.
 
 ## Command line
 
 ```
 rustpaper set <wallpaper> [monitor]    file, folder, or address
 rustpaper pause | resume | next | previous | reload | settings | quit
+rustpaper pick [next | previous | take | close]
 rustpaper snapshot <shader> <out.png>
 ```
 
@@ -111,17 +124,23 @@ void mainImage(out vec4 fragColor, in vec2 fragCoord) {
 
 The first time a video needs mpv, RustPaper downloads version 0.42.0 (66 MB) from [mpv's own releases](https://github.com/mpv-player/mpv/releases), checks it and keeps it in that second folder.
 
-To remove RustPaper, turn off **Start with Windows**, quit it, and delete the program and those two folders.
+## Updates
+
+RustPaper looks for a new version on GitHub every six hours, checks the download against its published checksum and uses it from the next start. You can turn this off under **Settings, General**. It sends nothing about you or your PC.
+
+## Removing it
+
+Turn off **Start with Windows** and whatever you changed under **Desktop**, quit RustPaper, and delete the program and those two folders.
 
 ## Building
 
 ```
-cargo build --release
-cargo test
+cargo build --release --workspace
+cargo test --workspace
 ```
 
-`src/engine.rs` is the render loop, `src/governor.rs` decides who may draw, `src/render/` has one file per kind of wallpaper, and `src/platform/desktop.rs` gets windows behind the icons.
+`src/engine.rs` is the render loop, `src/governor.rs` decides who may draw, `src/render/` has one file per kind of wallpaper, and `src/platform/desktop.rs` gets windows behind the icons. `src/shell.rs` looks after windows and colors, and `taskbar/` is the library that runs in Explorer.
 
 ## License
 
-MIT. See [LICENSE](LICENSE). That covers the program, not the wallpapers it downloads.
+MIT. See [LICENSE](LICENSE). That covers the program, not the wallpapers it downloads. The interactive wallpapers belong to their authors (Dabjulmaros, PavelDoGreat, parambirs, khuong, rocksdanister, BigWings, and those named in the classics pack) under their own licenses.

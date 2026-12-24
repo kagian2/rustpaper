@@ -66,19 +66,12 @@ pub fn get() -> Result<PathBuf> {
 }
 
 fn unpack(to: &Path) -> Result<()> {
-    let zip = to.join("mpv.zip");
-    let mut f = File::create(&zip)?;
-    let hash = library::get(library::GITHUB, ZIP, |chunk| Ok(f.write_all(chunk)?))?;
-    drop(f);
-    ensure!(hash == ZIP_SHA256, "the download was damaged");
-    // Part of Windows since 10; by full path, so nothing else can pose as it.
-    let tar = PathBuf::from(std::env::var_os("SystemRoot").context("no SystemRoot")?).join(r"System32\tar.exe");
-    let done = quiet(&tar).arg("-xf").arg(&zip).arg("-C").arg(to).status()?;
-    ensure!(done.success() && to.join("mpv.exe").exists(), "the archive could not be unpacked");
-    Ok(std::fs::remove_file(zip)?)
+    library::unpack(ZIP, ZIP_SHA256, to, |_| {})?;
+    ensure!(to.join("mpv.exe").exists(), "the archive has no mpv in it");
+    Ok(())
 }
 
-fn quiet(program: &Path) -> Command {
+pub fn quiet(program: &Path) -> Command {
     let mut c = Command::new(program);
     c.creation_flags(CREATE_NO_WINDOW.0 | BELOW_NORMAL_PRIORITY_CLASS.0);
     c.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());

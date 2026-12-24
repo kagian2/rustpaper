@@ -33,6 +33,8 @@ pub trait Wallpaper {
     fn adjust(&mut self, _gpu: &Gpu, _adjust: &Adjust) -> Result<()> {
         Ok(())
     }
+    /// The user changed one of the settings the page brings itself.
+    fn property(&mut self, _name: &str, _definition: &serde_json::Value) {}
     /// There is a picture to show.
     fn ready(&self) -> bool {
         true
