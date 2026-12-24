@@ -1,14 +1,14 @@
-//! A small Start menu on the Windows key: type to find a program, Enter to
-//! start it. Chosen programs come first; a right click adds or removes one.
+//! A calm Start menu on the Windows key: the time, a few chosen programs, and
+//! whatever one types. Everything else waits behind "All apps".
 //!
 //! The Start button of the taskbar and Win with another key stay Windows' own.
 
 use std::{
-    cell::RefCell,
-    collections::HashMap,
+    cell::{Cell, RefCell},
+    collections::{HashMap, HashSet},
     sync::{
         LazyLock, Mutex, Once,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicIsize, Ordering::SeqCst},
         mpsc::{Receiver, Sender, channel},
     },
     time::{Duration, Instant},
@@ -18,40 +18,61 @@ use anyhow::Result;
 use windows::Win32::{
     Foundation::*,
     Graphics::{Direct2D::{Common::*, *}, Dwm::DwmFlush, Gdi::*},
-    System::{Com::*, LibraryLoader::GetModuleHandleW, Power::SetSuspendState, Shutdown::LockWorkStation, Threading::*},
-    UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    System::{
+        Com::*, LibraryLoader::GetModuleHandleW, Power::SetSuspendState, Registry::*, Shutdown::LockWorkStation,
+        SystemInformation::GetLocalTime, Threading::*,
+    },
+    UI::{Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 use windows_core::w;
 use windows_numerics::Matrix3x2;
 
 use crate::{
     cmd::{self, Cmd},
+    colors::Rgb,
     config,
     icons::{self, Icon},
-    island::Spring,
-    paint::{self, Align, Layer, WHITE, faded, rect},
+    island::{DAYS, MONTHS, Spring, clock_text},
+    paint::{self, Align, Canvas, Layer, WHITE, faded, rect},
     platform, tap,
 };
 
 /// In units of 1/96 inch.
-const W: f32 = 640.0;
-const H: f32 = 580.0;
-const EDGE: f32 = 24.0;
-const TOP: f32 = 88.0;
-const FOOT: f32 = 60.0;
+const W: f32 = 616.0;
+const H: f32 = 452.0;
+/// Text and icons start here, and end as far from the right.
+const LINE: f32 = 56.0;
+const FOOT: f32 = 64.0;
+/// The chosen programs: where they start, and one of them.
 const COLUMNS: usize = 6;
-const CELL: (f32, f32) = ((W - 2.0 * EDGE) / COLUMNS as f32, 100.0);
+const CELL: (f32, f32) = (92.0, 100.0);
+const GRID: (f32, f32) = ((W - COLUMNS as f32 * CELL.0) / 2.0, 180.0);
+const ICON: f32 = 44.0;
+/// The same for lists.
+const LIST: f32 = 120.0;
+const ROW: f32 = 44.0;
+const SMALL: f32 = 28.0;
+/// The letters at the right of all apps.
+const LETTERS: f32 = W - 36.0;
+/// How many programs are chosen for those who did not choose any.
+const FEW: usize = COLUMNS * 2;
 /// Name lists change when programs are installed.
 const FRESH: Duration = Duration::from_secs(60);
 
+const NORMAL: i32 = 400;
+const LIGHT: i32 = 300;
+
 static TOGGLE: AtomicBool = AtomicBool::new(false);
 static CONFIG: Mutex<Option<config::Start>> = Mutex::new(None);
+/// A 24-hour clock, and the color of the wallpaper.
+static LOOK: Mutex<(bool, Option<Rgb>)> = Mutex::new((true, None));
 static WAKE: LazyLock<usize> =
     LazyLock::new(|| unsafe { CreateEventW(None, false, false, None).expect("event").0 as usize });
 
-pub fn configure(c: &config::Start) {
+pub fn configure(c: &config::Start, hours24: bool) {
     static START: Once = Once::new();
     *CONFIG.lock().unwrap() = Some(c.clone());
+    LOOK.lock().unwrap().0 = hours24;
     if c.on {
         START.call_once(|| {
             std::thread::spawn(|| {
@@ -64,6 +85,10 @@ pub fn configure(c: &config::Start) {
     }
 }
 
+pub fn color(c: Option<Rgb>) {
+    LOOK.lock().unwrap().1 = c;
+}
+
 fn wake() {
     unsafe {
         let _ = SetEvent(HANDLE(*WAKE as _));
@@ -71,8 +96,15 @@ fn wake() {
 }
 
 pub fn toggle() {
-    TOGGLE.store(true, SeqCst);
-    wake();
+    if CONFIG.lock().unwrap().as_ref().is_some_and(|c| c.on) {
+        TOGGLE.store(true, SeqCst);
+        wake();
+    }
+}
+
+/// RustPaper is closing.
+pub fn leave() {
+    release();
 }
 
 fn pins() -> Vec<String> {
@@ -83,48 +115,126 @@ fn pins() -> Vec<String> {
 type App = (String, String);
 
 enum News {
-    Apps(Vec<App>),
-    Icon(String, Icon),
+    /// All programs, and the few to begin with.
+    Apps(Vec<App>, Vec<String>),
+    Icon(String, i32, Icon),
 }
 
-/// Reads names and icons, which takes seconds the first time.
-fn reader(asked: Receiver<i32>, news: Sender<News>) {
+/// An icon and its size, or `None` for the names of all programs.
+type Ask = Option<(String, i32)>;
+
+/// Reads names and icons, as that can take long.
+fn reader(asked: Receiver<Ask>, news: Sender<News>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     }
-    let mut known: Vec<String> = Vec::new();
-    while let Ok(size) = asked.recv() {
-        let all = match icons::programs() {
-            Ok(a) => a,
-            Err(e) => {
-                log::warn!("start menu: {e:#}");
-                continue;
-            }
+    let mut todo: Vec<Ask> = Vec::new();
+    loop {
+        if todo.is_empty() {
+            let Ok(a) = asked.recv() else { return };
+            todo.push(a);
+        }
+        // The newest first: that is what one looks at now.
+        todo.extend(asked.try_iter());
+        let found = match todo.pop().flatten() {
+            None => icons::programs().map(|all| {
+                let few = suggest(&all, &used(), &on_taskbar());
+                News::Apps(all, few)
+            }),
+            Some((id, size)) => icons::load(&id, size).map(|i| News::Icon(id, size, i)),
         };
-        let _ = news.send(News::Apps(all.clone()));
-        wake();
-        for (_, id) in all {
-            if !known.contains(&id)
-                && let Ok(i) = icons::load(&id, size)
-            {
-                known.push(id.clone());
-                if news.send(News::Icon(id, i)).is_err() {
+        match found {
+            Ok(n) => {
+                if news.send(n).is_err() {
                     return;
                 }
                 wake();
             }
+            Err(e) => log::debug!("start menu: {e:#}"),
         }
     }
 }
 
-/// Which programs to show, best first: those chosen, then the rest by name.
+/// How often programs were started from Windows' own menu, by id. Windows
+/// counts that itself, unless told not to.
+fn used() -> HashMap<String, u32> {
+    let path = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist\{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}\Count");
+    let mut all = HashMap::new();
+    unsafe {
+        let mut key = HKEY::default();
+        if RegOpenKeyExW(HKEY_CURRENT_USER, path, None, KEY_READ, &mut key).is_err() {
+            return all;
+        }
+        for i in 0.. {
+            let (mut name, mut n) = ([0u16; 1024], 1024);
+            let (mut data, mut size) = ([0u8; 256], 256);
+            let r = RegEnumValueW(key, i, Some(windows_core::PWSTR(name.as_mut_ptr())), &mut n, None, None, Some(data.as_mut_ptr()), Some(&mut size));
+            if r == ERROR_MORE_DATA {
+                continue;
+            }
+            if r.is_err() {
+                break;
+            }
+            if size >= 8 {
+                let count = u32::from_le_bytes([data[4], data[5], data[6], data[7]]);
+                all.insert(rot13(&String::from_utf16_lossy(&name[..n as usize])), count);
+            }
+        }
+        let _ = RegCloseKey(key);
+    }
+    all
+}
+
+/// Windows writes the names there like this.
+fn rot13(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            'a'..='m' | 'A'..='M' => (c as u8 + 13) as char,
+            'n'..='z' | 'N'..='Z' => (c as u8 - 13) as char,
+            _ => c,
+        })
+        .collect()
+}
+
+/// Names of the programs that were put on the taskbar.
+fn on_taskbar() -> Vec<String> {
+    let Some(dir) = std::env::var_os("APPDATA") else { return Vec::new() };
+    let dir = std::path::Path::new(&dir).join(r"Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar");
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files.filter_map(|f| Some(f.path().file_stem()?.to_string_lossy().into_owned())).collect()
+}
+
+/// What most people want at hand, best first.
+const COMMON: [&str; 24] = [
+    "File Explorer", "Google Chrome", "Opera GX Browser", "Opera Browser", "Firefox", "Brave", "Vivaldi",
+    "Discord", "Steam", "Spotify", "Epic Games Launcher", "XBOX", "Visual Studio Code", "OBS Studio", "Settings",
+    "Terminal", "Notepad", "Photos", "Media Player", "Calculator", "Paint", "Snipping Tool", "Microsoft Store", "Microsoft Edge",
+];
+
+/// A good first choice: often used, then common ones, those on the taskbar
+/// before others, then the rest of the taskbar.
+fn suggest(all: &[App], used: &HashMap<String, u32>, taskbar: &[String]) -> Vec<String> {
+    let mut best: Vec<_> = all
+        .iter()
+        .enumerate()
+        .filter_map(|(i, a)| {
+            let count = used.get(a.1.trim_start_matches("shell:AppsFolder\\")).copied().unwrap_or(0);
+            let common = COMMON.iter().position(|c| c.eq_ignore_ascii_case(&a.0));
+            let there = taskbar.iter().any(|t| t.eq_ignore_ascii_case(&a.0));
+            // Once or twice says nothing.
+            let often = if count > 2 { count } else { 0 };
+            (often > 0 || there || common.is_some())
+                .then(|| ((std::cmp::Reverse(often), common.is_none(), !there, common.unwrap_or(0), i), a.1.clone()))
+        })
+        .collect();
+    best.sort();
+    best.into_iter().take(FEW).map(|b| b.1).collect()
+}
+
+/// Programs for what was typed, best first.
 fn find<'a>(all: &'a [App], pins: &[String], typed: &str) -> Vec<&'a App> {
     let typed = typed.trim().to_lowercase();
-    if typed.is_empty() {
-        let first = pins.iter().filter_map(|p| all.iter().find(|a| a.1 == *p));
-        return first.chain(all.iter().filter(|a| !pins.contains(&a.1))).collect();
-    }
     let rank = |a: &App| {
         let n = a.0.to_lowercase();
         if n.starts_with(&typed) {
@@ -143,26 +253,37 @@ fn find<'a>(all: &'a [App], pins: &[String], typed: &str) -> Vec<&'a App> {
     hits.into_iter().map(|h| h.2).collect()
 }
 
+/// The part of a name one needs below an icon.
+fn short(name: &str) -> &str {
+    if name == "Visual Studio Code" {
+        return "VS Code";
+    }
+    // Some carry their version.
+    let version = |w: &str| w.contains('.') && w.starts_with(|c: char| c.is_ascii_digit());
+    let name = name.rsplit_once(' ').filter(|n| version(n.1)).map_or(name, |n| n.0);
+    let n = ["Google ", "Microsoft "].iter().find_map(|s| name.strip_prefix(s)).unwrap_or(name);
+    [" Browser", " Launcher"].iter().find_map(|s| n.strip_suffix(s)).unwrap_or(n)
+}
+
+/// What a name is sorted under.
+fn letter(name: &str) -> char {
+    name.chars().next().and_then(|c| c.to_uppercase().next()).filter(|c| c.is_alphabetic()).unwrap_or('#')
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Power {
-    Settings,
     Lock,
     Sleep,
     Restart,
     Off,
 }
 
-const POWERS: [(Power, char, &str); 5] = [
-    (Power::Settings, '\u{E713}', "Settings"),
+const POWERS: [(Power, char, &str); 4] = [
     (Power::Lock, '\u{E72E}', "Lock"),
     (Power::Sleep, '\u{E708}', "Sleep"),
     (Power::Restart, '\u{E777}', "Restart"),
     (Power::Off, '\u{E7E8}', "Shut down"),
 ];
-
-fn power_place(i: usize) -> D2D_RECT_F {
-    rect(W - EDGE - (POWERS.len() - i) as f32 * 40.0 + 4.0, H - FOOT + 12.0, 36.0, 36.0)
-}
 
 fn power(p: Power) {
     let system = |args: &str| {
@@ -175,9 +296,9 @@ fn power(p: Power) {
     };
     unsafe {
         match p {
-            Power::Settings => drop(icons::launch("ms-settings:")),
             Power::Lock => drop(LockWorkStation()),
-            Power::Sleep => drop(SetSuspendState(false, false, false)),
+            // Only returns when the PC is awake again.
+            Power::Sleep => drop(std::thread::spawn(|| SetSuspendState(false, false, false))),
             Power::Restart => system("/r /t 0"),
             Power::Off => system("/s /t 0"),
         }
@@ -188,27 +309,61 @@ fn power(p: Power) {
 enum Input {
     Letter(char),
     Key(u16),
-    Move(f32, f32),
+    /// And whether the button is down.
+    Move(f32, f32, bool),
+    Down(f32, f32),
     Click(f32, f32),
     Right(f32, f32),
     Wheel(f32),
+    /// The mouse left.
+    Out,
+    /// Another window was chosen.
     Away,
 }
 
 thread_local! {
     static INPUT: RefCell<Vec<Input>> = const { RefCell::new(Vec::new()) };
+    static INSIDE: Cell<bool> = const { Cell::new(false) };
 }
 
-#[derive(Default)]
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum View {
+    Home,
+    Found,
+    All,
+}
+
+/// Something one can choose.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Spot {
+    App(usize),
+    /// To all apps, or back from there.
+    All,
+    User,
+    Power,
+    Choice(usize),
+    /// Which of the letters.
+    Letter(usize),
+}
+
 struct Menu {
     apps: Vec<App>,
+    few: Vec<String>,
     icons: HashMap<String, Icon>,
     typed: String,
-    chosen: usize,
-    scroll: Option<Spring>,
-    /// Asked once whether to really do it.
-    sure: Option<Power>,
-    mouse: (f32, f32),
+    all: bool,
+    /// The power choices are open.
+    power: bool,
+    spot: Option<Spot>,
+    pressed: Option<Spot>,
+    mouse: Option<(f32, f32)>,
+    scroll: Spring,
+    /// The view fades in, and so do the power choices.
+    turn: Spring,
+    pop: Spring,
+    clock: (String, String),
+    accent: D2D1_COLOR_F,
+    user: String,
 }
 
 enum Act {
@@ -220,202 +375,631 @@ enum Act {
     Pin(String),
 }
 
+fn inside(r: D2D_RECT_F, x: f32, y: f32) -> bool {
+    (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+}
+
+/// The link at the right, above the programs.
+const ALL: D2D_RECT_F = D2D_RECT_F { left: W - LINE - 84.0, top: 124.0, right: W - LINE + 12.0, bottom: 156.0 };
+/// The arrow back from all apps.
+const BACK: D2D_RECT_F = D2D_RECT_F { left: LINE - 12.0, top: 54.0, right: LINE + 24.0, bottom: 90.0 };
+const USER: D2D_RECT_F = D2D_RECT_F { left: LINE - 8.0, top: H - 54.0, right: LINE + 160.0, bottom: H - 14.0 };
+const POWER: D2D_RECT_F = D2D_RECT_F { left: W - LINE - 26.0, top: H - 52.0, right: W - LINE + 10.0, bottom: H - 16.0 };
+const POPUP: D2D_RECT_F =
+    D2D_RECT_F { left: POWER.right - 168.0, top: POWER.top - 8.0 - 12.0 - 40.0 * POWERS.len() as f32, right: POWER.right, bottom: POWER.top - 8.0 };
+
+fn choice(i: usize) -> D2D_RECT_F {
+    rect(POPUP.left + 6.0, POPUP.top + 6.0 + i as f32 * 40.0, POPUP.right - POPUP.left - 12.0, 40.0)
+}
+
 impl Menu {
-    fn found(&self) -> Vec<&App> {
-        find(&self.apps, &pins(), &self.typed)
+    fn new() -> Self {
+        Self {
+            apps: Vec::new(),
+            few: Vec::new(),
+            icons: HashMap::new(),
+            typed: String::new(),
+            all: false,
+            power: false,
+            spot: None,
+            pressed: None,
+            mouse: None,
+            scroll: Spring::new(0.0),
+            turn: Spring::new(1.0),
+            pop: Spring::new(0.0),
+            clock: Default::default(),
+            accent: WHITE,
+            user: std::env::var("USERNAME").unwrap_or_default(),
+        }
     }
 
-    fn scrolled(&self) -> f32 {
-        self.scroll.map_or(0.0, |s| s.at)
+    /// As it is when it opens.
+    fn reset(&mut self) {
+        (self.all, self.power, self.spot, self.pressed, self.mouse) = (false, false, None, None, None);
+        self.typed.clear();
+        (self.scroll, self.turn, self.pop) = (Spring::new(0.0), Spring::new(1.0), Spring::new(0.0));
+        let color = LOOK.lock().unwrap().1;
+        self.accent = color.map_or(WHITE, |[r, g, b]| D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a: 1.0 });
+        self.tick();
     }
 
-    fn limit(&self, count: usize) -> f32 {
-        (count.div_ceil(COLUMNS) as f32 * CELL.1 - (H - TOP - FOOT)).max(0.0)
+    /// Read the clock; whether it shows something else now.
+    fn tick(&mut self) -> bool {
+        let t = unsafe { GetLocalTime() };
+        let date = format!("{}, {} {}", DAYS[t.wDayOfWeek as usize % 7], t.wDay, MONTHS[(t.wMonth as usize + 11) % 12]);
+        let now = (clock_text(t.wHour, t.wMinute, LOOK.lock().unwrap().0), date);
+        let new = now != self.clock;
+        self.clock = now;
+        new
     }
 
-    fn cell(&self, x: f32, y: f32) -> Option<usize> {
-        if !(TOP..H - FOOT).contains(&y) || !(EDGE..W - EDGE).contains(&x) {
+    fn view(&self) -> View {
+        match (self.typed.is_empty(), self.all) {
+            (false, _) => View::Found,
+            (_, true) => View::All,
+            _ => View::Home,
+        }
+    }
+
+    /// The programs on the first page.
+    fn chosen(&self) -> Vec<String> {
+        let pins = pins();
+        if pins.is_empty() { self.few.clone() } else { pins }
+    }
+
+    fn shown(&self) -> Vec<&App> {
+        match self.view() {
+            View::Home => self.chosen().iter().filter_map(|p| self.apps.iter().find(|a| a.1 == *p)).collect(),
+            View::Found => find(&self.apps, &pins(), &self.typed),
+            View::All => self.apps.iter().collect(),
+        }
+    }
+
+    /// The first program of each letter.
+    fn letters(&self) -> Vec<(char, usize)> {
+        let mut all: Vec<(char, usize)> = Vec::new();
+        for (i, a) in self.apps.iter().enumerate() {
+            let l = letter(&a.0);
+            if all.iter().all(|x| x.0 != l) {
+                all.push((l, i));
+            }
+        }
+        all
+    }
+
+    fn letter_place(i: usize, count: usize) -> D2D_RECT_F {
+        let tall = ((H - FOOT - LIST) / count.max(1) as f32).min(20.0);
+        rect(LETTERS, LIST + i as f32 * tall, 20.0, tall)
+    }
+
+    /// How many are in a row, how tall it is, and where the first one starts.
+    fn lines(&self) -> (usize, f32, f32) {
+        if self.view() == View::Home { (COLUMNS, CELL.1, GRID.1) } else { (1, ROW, LIST) }
+    }
+
+    fn place(&self, i: usize) -> D2D_RECT_F {
+        let (columns, tall, top) = self.lines();
+        let y = top + (i / columns) as f32 * tall - self.scroll.at;
+        if columns == 1 {
+            rect(LINE - 12.0, y, W - 2.0 * LINE + 24.0, tall)
+        } else {
+            rect(GRID.0 + (i % columns) as f32 * CELL.0, y, CELL.0, tall)
+        }
+    }
+
+    fn at(&self, x: f32, y: f32) -> Option<Spot> {
+        if self.power {
+            if inside(POPUP, x, y) {
+                return (0..POWERS.len()).find(|i| inside(choice(*i), x, y)).map(Spot::Choice);
+            }
+            return inside(POWER, x, y).then_some(Spot::Power);
+        }
+        if inside(USER, x, y) {
+            return Some(Spot::User);
+        }
+        if inside(POWER, x, y) {
+            return Some(Spot::Power);
+        }
+        let view = self.view();
+        if (view == View::Home && inside(ALL, x, y)) || (view == View::All && inside(BACK, x, y)) {
+            return Some(Spot::All);
+        }
+        let top = self.lines().2;
+        if !(top..H - FOOT).contains(&y) {
             return None;
         }
-        let row = ((y - TOP + self.scrolled()) / CELL.1) as usize;
-        let i = row * COLUMNS + (((x - EDGE) / CELL.0) as usize).min(COLUMNS - 1);
-        (i < self.found().len()).then_some(i)
+        if view == View::All && x >= LETTERS - 8.0 {
+            let n = self.letters().len();
+            let tall = Self::letter_place(0, n).bottom - LIST;
+            return Some(((y - top) / tall) as usize).filter(|i| *i < n).map(Spot::Letter);
+        }
+        (0..self.shown().len()).find(|i| inside(self.place(*i), x, y)).map(Spot::App)
     }
 
-    fn roll(&mut self, to: f32, count: usize) {
-        let limit = self.limit(count);
-        self.scroll.get_or_insert(Spring::new(0.0)).to = to.clamp(0.0, limit);
+    fn roll(&mut self, to: f32) {
+        let (columns, tall, top) = self.lines();
+        let all = self.shown().len().div_ceil(columns) as f32 * tall;
+        self.scroll.to = to.clamp(0.0, (all - (H - FOOT - top)).max(0.0));
+    }
+
+    /// Another view: from its top, and fading in.
+    fn turn(&mut self) {
+        (self.scroll, self.turn.at, self.turn.to, self.turn.speed) = (Spring::new(0.0), 0.0, 1.0, 0.0);
+        self.pressed = None;
+    }
+
+    fn open_power(&mut self, on: bool) {
+        self.power = on;
+        self.pop.to = if on { 1.0 } else { 0.0 };
+    }
+
+    fn act(&mut self, s: Spot) -> Act {
+        match s {
+            Spot::App(i) => return self.shown().get(i).map_or(Act::Nothing, |a| Act::Launch(a.1.clone())),
+            Spot::User => return Act::Launch("ms-settings:".into()),
+            Spot::Choice(i) => return Act::Power(POWERS[i].0),
+            Spot::All => {
+                self.all = !self.all;
+                self.spot = None;
+                self.turn();
+            }
+            Spot::Power => self.open_power(!self.power),
+            Spot::Letter(i) => {
+                if let Some(l) = self.letters().get(i) {
+                    self.roll(l.1 as f32 * ROW);
+                }
+            }
+        }
+        Act::Redraw
+    }
+
+    fn write(&mut self, c: char) -> Act {
+        let before = self.view();
+        match c {
+            '\u{8}' => drop(self.typed.pop()),
+            // Ctrl and Backspace.
+            '\u{7f}' => self.typed.clear(),
+            ' ' if self.typed.is_empty() => return Act::Nothing,
+            c if !c.is_control() && self.typed.chars().count() < 60 => self.typed.push(c),
+            _ => return Act::Nothing,
+        }
+        self.open_power(false);
+        self.scroll = Spring::new(0.0);
+        self.spot = (!self.typed.is_empty()).then_some(Spot::App(0));
+        if self.view() != before {
+            // From all apps, clearing the search leads home.
+            self.all = false;
+            self.turn();
+        }
+        Act::Redraw
+    }
+
+    fn key(&mut self, k: VIRTUAL_KEY) -> Act {
+        if self.power {
+            let n = POWERS.len();
+            let now = match self.spot {
+                Some(Spot::Choice(i)) => Some(i),
+                _ => None,
+            };
+            match k {
+                VK_ESCAPE | VK_LEFT => {
+                    self.open_power(false);
+                    self.spot = Some(Spot::Power);
+                }
+                VK_DOWN | VK_TAB => self.spot = Some(Spot::Choice(now.map_or(0, |i| (i + 1) % n))),
+                VK_UP => self.spot = Some(Spot::Choice(now.map_or(n - 1, |i| (i + n - 1) % n))),
+                VK_RETURN => return self.spot.map_or(Act::Nothing, |s| self.act(s)),
+                _ => return Act::Nothing,
+            }
+            return Act::Redraw;
+        }
+        let view = self.view();
+        let count = self.shown().len();
+        let columns = self.lines().0;
+        let page = ((H - FOOT - LIST) / ROW) as usize;
+        let app = |i: usize| if count == 0 { None } else { Some(Spot::App(i.min(count - 1))) };
+        let on = match self.spot {
+            Some(Spot::App(i)) => Some(i),
+            _ => None,
+        };
+        self.spot = match (k, self.spot) {
+            (VK_ESCAPE, _) => {
+                match view {
+                    View::Home => return Act::Close,
+                    View::Found => self.typed.clear(),
+                    View::All => {}
+                }
+                self.all = false;
+                self.turn();
+                None
+            }
+            (VK_RETURN, spot) => {
+                if let Some(s) = spot.filter(|s| !matches!(s, Spot::App(i) if *i >= count)) {
+                    return self.act(s);
+                }
+                // Like the Run window for what is no program here.
+                let run = self.typed.trim();
+                return if run.is_empty() { Act::Nothing } else { Act::Launch(run.into()) };
+            }
+            (VK_APPS, _) => return on.and_then(|i| self.shown().get(i).map(|a| Act::Pin(a.1.clone()))).unwrap_or(Act::Nothing),
+            (VK_TAB, spot) => match spot {
+                None => app(0),
+                Some(Spot::App(_)) if view != View::Found => Some(Spot::All),
+                Some(Spot::App(_) | Spot::All) => Some(Spot::User),
+                Some(Spot::User) => Some(Spot::Power),
+                _ => app(0),
+            },
+            (VK_HOME, _) => app(0),
+            (VK_END, _) => app(count),
+            (VK_NEXT, _) if columns == 1 => app(on.map_or(0, |i| i + page)),
+            (VK_PRIOR, _) if columns == 1 => app(on.map_or(0, |i| i.saturating_sub(page))),
+            (VK_DOWN | VK_RIGHT | VK_UP | VK_LEFT, None) => app(0),
+            (VK_DOWN, Some(Spot::App(i))) => match i / columns < count.saturating_sub(1) / columns {
+                true => app(i + columns),
+                false if i % columns < COLUMNS / 2 => Some(Spot::User),
+                false => Some(Spot::Power),
+            },
+            (VK_UP, Some(Spot::App(i))) => match i.checked_sub(columns) {
+                None if view != View::Found => Some(Spot::All),
+                up => app(up.unwrap_or(i)),
+            },
+            (VK_RIGHT, Some(Spot::App(i))) if columns > 1 => app(i + 1),
+            (VK_LEFT, Some(Spot::App(i))) if columns > 1 => app(i.saturating_sub(1)),
+            (VK_DOWN, Some(Spot::All)) => app(0),
+            (VK_UP, Some(Spot::User | Spot::Power)) => app(count),
+            (VK_RIGHT, Some(Spot::User)) => Some(Spot::Power),
+            (VK_LEFT, Some(Spot::Power)) => Some(Spot::User),
+            _ => return Act::Nothing,
+        };
+        // Keep it in sight.
+        if let Some(Spot::App(i)) = self.spot {
+            let (columns, tall, top) = self.lines();
+            let row = (i / columns) as f32 * tall;
+            self.roll(self.scroll.to.clamp((row + tall - (H - FOOT - top)).max(0.0), row));
+        }
+        Act::Redraw
     }
 
     fn input(&mut self, i: Input) -> Act {
-        let count = self.found().len();
-        let power_at = |x: f32, y: f32| {
-            (0..POWERS.len()).find(|i| {
-                let r = power_place(*i);
-                (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
-            })
-        };
         match i {
-            Input::Letter(c) => {
-                if c == '\u{8}' {
-                    self.typed.pop();
-                } else if !c.is_control() && self.typed.chars().count() < 60 {
-                    self.typed.push(c);
+            Input::Letter(c) => return self.write(c),
+            Input::Key(k) => return self.key(VIRTUAL_KEY(k)),
+            Input::Move(x, y, down) => {
+                // Windows also reports the mouse when only the window moved.
+                if self.mouse.replace((x, y)).is_none_or(|m| m == (x, y)) {
+                    return Act::Nothing;
                 }
-                (self.chosen, self.scroll, self.sure) = (0, None, None);
-                Act::Redraw
+                let at = self.at(x, y);
+                // Sliding along the letters.
+                if let (true, Some(Spot::Letter(_)), Some(s @ Spot::Letter(_))) = (down, self.pressed, at)
+                    && self.spot != at
+                {
+                    self.spot = at;
+                    return self.act(s);
+                }
+                // Enter still needs to know which one while typing.
+                let next = if self.view() == View::Found && !self.power { at.or(self.spot) } else { at };
+                if next == self.spot {
+                    return Act::Nothing;
+                }
+                self.spot = next;
             }
-            Input::Key(k) => {
-                let last = count.saturating_sub(1);
-                match VIRTUAL_KEY(k) {
-                    VK_ESCAPE if self.typed.is_empty() => return Act::Close,
-                    VK_ESCAPE => (self.typed, self.chosen, self.scroll) = (String::new(), 0, None),
-                    VK_RETURN => {
-                        // Like the Run window for what is no program here.
-                        let run = Some(self.typed.trim().to_string()).filter(|t| !t.is_empty());
-                        return self.found().get(self.chosen).map(|a| a.1.clone()).or(run).map_or(Act::Nothing, Act::Launch);
-                    }
-                    VK_RIGHT | VK_TAB => self.chosen = (self.chosen + 1).min(last),
-                    VK_LEFT => self.chosen = self.chosen.saturating_sub(1),
-                    VK_DOWN => self.chosen = (self.chosen + COLUMNS).min(last),
-                    VK_UP => self.chosen = self.chosen.checked_sub(COLUMNS).unwrap_or(self.chosen),
-                    _ => return Act::Nothing,
+            Input::Out => {
+                if self.view() == View::Found || self.spot.is_none() {
+                    return Act::Nothing;
                 }
-                // Keep it in sight.
-                let row = (self.chosen / COLUMNS) as f32 * CELL.1;
-                let now = self.scroll.map_or(0.0, |s| s.to);
-                let room = H - TOP - FOOT - CELL.1;
-                self.roll(now.clamp((row - room).max(0.0), row), count);
-                Act::Redraw
-            }
-            Input::Move(x, y) => {
-                self.mouse = (x, y);
-                if let Some(i) = self.cell(x, y) {
-                    self.chosen = i;
-                }
-                Act::Redraw
+                self.spot = None;
             }
             Input::Wheel(n) => {
-                let now = self.scroll.map_or(0.0, |s| s.to);
-                self.roll(now - n * CELL.1, count);
-                Act::Redraw
+                let far = if self.view() == View::Home { CELL.1 } else { ROW * 3.0 };
+                self.roll(self.scroll.to - n * far);
+            }
+            Input::Down(x, y) => {
+                self.pressed = self.at(x, y);
+                if self.power && self.pressed.is_none() {
+                    self.open_power(false);
+                }
+                if let Some(s @ Spot::Letter(_)) = self.pressed {
+                    return self.act(s);
+                }
             }
             Input::Click(x, y) => {
-                if let Some(i) = self.cell(x, y) {
-                    return Act::Launch(self.found()[i].1.clone());
-                }
-                let Some(i) = power_at(x, y) else {
-                    self.sure = None;
-                    return Act::Redraw;
+                // Only where the button went down, as everywhere else.
+                let at = self.at(x, y).filter(|s| self.pressed == Some(*s));
+                self.pressed = None;
+                return match at {
+                    Some(Spot::Letter(_)) | None => Act::Redraw,
+                    Some(s) => self.act(s),
                 };
-                let p = POWERS[i].0;
-                if matches!(p, Power::Restart | Power::Off) && self.sure != Some(p) {
-                    self.sure = Some(p);
-                    return Act::Redraw;
-                }
-                Act::Power(p)
             }
-            Input::Right(x, y) => self.cell(x, y).map_or(Act::Nothing, |i| Act::Pin(self.found()[i].1.clone())),
-            Input::Away => Act::Close,
+            Input::Right(x, y) => {
+                return match self.at(x, y) {
+                    Some(Spot::App(i)) => self.shown().get(i).map_or(Act::Nothing, |a| Act::Pin(a.1.clone())),
+                    _ => Act::Nothing,
+                };
+            }
+            Input::Away => return Act::Close,
+        }
+        Act::Redraw
+    }
+
+    /// Programs in sight that have no icon yet.
+    fn wanted(&self) -> Vec<String> {
+        let near = self.scroll.at - self.scroll.to;
+        let seen = |r: D2D_RECT_F| (r.bottom > 0.0 && r.top < H) || (r.bottom + near > 0.0 && r.top + near < H);
+        let shown = self.shown().into_iter().enumerate();
+        shown.filter(|(i, a)| seen(self.place(*i)) && !self.icons.contains_key(&a.1)).map(|(_, a)| a.1.clone()).collect()
+    }
+
+    /// One quiet line of help at the bottom.
+    fn hint(&self) -> &'static str {
+        match self.spot {
+            Some(Spot::App(i)) => match self.shown().get(i) {
+                Some(a) if self.chosen().contains(&a.1) => "Right-click to unpin",
+                Some(_) => "Right-click to pin",
+                None => "",
+            },
+            Some(Spot::User) => "Settings",
+            _ if self.view() == View::Found => "",
+            _ => "Type to search",
         }
     }
 
     fn draw(&self, layer: &Layer, brushes: &mut HashMap<String, ID2D1BitmapBrush>) -> Result<()> {
         let c = &layer.canvas;
-        let (all, pins) = (self.found(), pins());
-        let grey = faded(WHITE, 0.6);
         c.frame(|| {
-            c.pill(rect(0.0, 0.0, W, H), 22.0, D2D1_COLOR_F { r: 0.075, g: 0.075, b: 0.085, a: 0.96 })?;
-            c.outline(rect(0.0, 0.0, W, H), 22.0, 1.0, faded(WHITE, 0.1))?;
-            c.pill(rect(EDGE, 24.0, W - 2.0 * EDGE, 44.0), 12.0, faded(WHITE, 0.07))?;
-            c.glyph('\u{E721}', 15.0, rect(EDGE + 6.0, 24.0, 36.0, 44.0), grey)?;
-            let line = rect(EDGE + 44.0, 24.0, W - 2.0 * EDGE - 60.0, 44.0);
-            if self.typed.is_empty() {
-                c.text("Search programs", 15.0, false, Align::Left, rect(line.left + 6.0, line.top, 300.0, 44.0), faded(WHITE, 0.5))?;
-            } else {
-                c.text(&self.typed, 15.0, false, Align::Left, line, WHITE)?;
+            c.pill(rect(0.0, 0.0, W, H), 20.0, SHEET)?;
+            c.outline(rect(0.0, 0.0, W, H), 20.0, 1.0, faded(WHITE, 0.09))?;
+            c.veil(self.turn.at, (1.0 - self.turn.at) * 8.0, || match self.view() {
+                View::Home => self.draw_home(c, brushes),
+                v => self.draw_list(c, v, brushes),
+            })?;
+            self.draw_foot(c)?;
+            if self.pop.at > 0.01 {
+                c.veil(self.pop.at, (1.0 - self.pop.at) * 6.0, || self.draw_power(c))?;
             }
-            let wide = if self.typed.is_empty() { 0.0 } else { c.width(&self.typed, 15.0)?.min(line.right - line.left) };
-            c.pill(rect(line.left + wide + 1.0, 36.0, 1.5, 20.0), 0.7, faded(WHITE, 0.85))?;
+            Ok(())
+        })
+    }
 
-            unsafe { c.dc.PushAxisAlignedClip(&rect(0.0, TOP, W, H - TOP - FOOT), D2D1_ANTIALIAS_MODE_ALIASED) };
-            let from = self.scrolled();
-            for (i, (name, id)) in all.iter().enumerate() {
-                let (x, y) = (EDGE + (i % COLUMNS) as f32 * CELL.0, TOP + (i / COLUMNS) as f32 * CELL.1 - from);
-                if y + CELL.1 < TOP || y > H - FOOT {
+    /// What is under something chosen.
+    fn under(&self, c: &Canvas, s: Spot, r: D2D_RECT_F, radius: f32) -> Result<bool> {
+        let on = self.spot == Some(s);
+        if on {
+            c.pill(r, radius, faded(WHITE, if self.pressed == Some(s) { 0.12 } else { 0.07 }))?;
+        }
+        Ok(on)
+    }
+
+    fn draw_icon(&self, c: &Canvas, brushes: &mut HashMap<String, ID2D1BitmapBrush>, id: &str, (x, y): (f32, f32), size: f32) -> Result<()> {
+        let Some(p) = self.icons.get(id) else {
+            return c.pill(rect(x, y, size, size), size * 0.24, faded(WHITE, 0.06));
+        };
+        if !brushes.contains_key(id) {
+            brushes.insert(id.into(), c.picture(&p.px, p.w, p.h)?);
+        }
+        unsafe {
+            let b = &brushes[id];
+            b.SetTransform(&Matrix3x2 { M11: size / p.w as f32, M12: 0.0, M21: 0.0, M22: size / p.h as f32, M31: x, M32: y });
+            c.dc.FillRectangle(&rect(x, y, size, size), b);
+        }
+        Ok(())
+    }
+
+    fn draw_home(&self, c: &Canvas, brushes: &mut HashMap<String, ID2D1BitmapBrush>) -> Result<()> {
+        // Large digits keep some room at their left.
+        c.line(&self.clock.0, 76.0, LIGHT, Align::Left, rect(LINE - 5.0, 28.0, 420.0, 100.0), WHITE)?;
+        c.line(&self.clock.1, 15.0, NORMAL, Align::Left, rect(LINE, ALL.top, 320.0, 32.0), faded(WHITE, 0.6))?;
+        let over = self.under(c, Spot::All, ALL, 8.0)?;
+        let ink = faded(WHITE, if over { 0.95 } else { 0.6 });
+        c.line("All apps", 13.0, NORMAL, Align::Right, rect(ALL.left, ALL.top, 66.0, 32.0), ink)?;
+        c.glyph('\u{E76C}', 9.0, rect(ALL.right - 26.0, ALL.top + 1.0, 14.0, 32.0), ink)?;
+        self.clipped(c, GRID.1, || {
+            for (i, (name, id)) in self.shown().into_iter().enumerate() {
+                let r = self.place(i);
+                if r.bottom < GRID.1 || r.top > H - FOOT {
                     continue;
                 }
-                if i == self.chosen {
-                    c.pill(rect(x + 3.0, y + 2.0, CELL.0 - 6.0, CELL.1 - 4.0), 12.0, faded(WHITE, 0.1))?;
-                }
-                let at = (x + CELL.0 / 2.0 - 20.0, y + 16.0);
-                if !brushes.contains_key(id)
-                    && let Some(p) = self.icons.get(id)
-                {
-                    brushes.insert(id.clone(), c.picture(&p.px, p.w, p.h)?);
-                }
-                if let (Some(b), Some(p)) = (brushes.get(id), self.icons.get(id)) {
-                    unsafe {
-                        b.SetTransform(&Matrix3x2 {
-                            M11: 40.0 / p.w as f32, M12: 0.0, M21: 0.0, M22: 40.0 / p.h as f32, M31: at.0, M32: at.1,
-                        });
-                        c.dc.FillRectangle(&rect(at.0, at.1, 40.0, 40.0), b);
-                    }
-                } else {
-                    c.pill(rect(at.0, at.1, 40.0, 40.0), 10.0, faded(WHITE, 0.08))?;
-                }
-                c.text(name, 12.0, false, Align::Center, rect(x + 6.0, y + 64.0, CELL.0 - 12.0, 22.0), faded(WHITE, 0.92))?;
-                if self.typed.is_empty() && pins.contains(id) {
-                    c.pill(rect(x + CELL.0 - 16.0, y + 10.0, 5.0, 5.0), 2.5, faded(WHITE, 0.45))?;
-                }
+                self.under(c, Spot::App(i), rect(r.left + 4.0, r.top, CELL.0 - 8.0, CELL.1 - 8.0), 14.0)?;
+                self.draw_icon(c, brushes, id, (r.left + (CELL.0 - ICON) / 2.0, r.top + 12.0), ICON)?;
+                c.line(short(name), 12.0, NORMAL, Align::Center, rect(r.left + 2.0, r.top + 64.0, CELL.0 - 4.0, 20.0), faded(WHITE, 0.82))?;
             }
-            if all.is_empty() && !self.typed.is_empty() {
-                let text = format!("No program found. Enter runs \u{201C}{}\u{201D}", self.typed.trim());
-                c.text(&text, 14.0, false, Align::Center, rect(EDGE, TOP + 120.0, W - 2.0 * EDGE, 30.0), grey)?;
-            }
-            unsafe { c.dc.PopAxisAlignedClip() };
-
-            c.pill(rect(EDGE, H - FOOT, W - 2.0 * EDGE, 1.0), 0.0, faded(WHITE, 0.08))?;
-            let mut hint = "Right click puts a program first".to_string();
-            for (i, (p, code, name)) in POWERS.iter().enumerate() {
-                let r = power_place(i);
-                let over = (r.left..r.right).contains(&self.mouse.0) && (r.top..r.bottom).contains(&self.mouse.1);
-                let sure = self.sure == Some(*p);
-                if over || sure {
-                    c.pill(r, 10.0, if sure { D2D1_COLOR_F { r: 0.78, g: 0.2, b: 0.2, a: 1.0 } } else { faded(WHITE, 0.1) })?;
-                }
-                c.glyph(*code, 16.0, r, faded(WHITE, if over || sure { 1.0 } else { 0.75 }))?;
-                if sure {
-                    hint = format!("Click again: {}", name.to_lowercase());
-                } else if over && self.sure.is_none() {
-                    hint = name.to_string();
-                }
-            }
-            c.text(&hint, 12.5, false, Align::Left, rect(EDGE, H - FOOT + 12.0, 330.0, 36.0), grey)
+            Ok(())
         })
+    }
+
+    fn clipped(&self, c: &Canvas, top: f32, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        unsafe {
+            c.dc.PushAxisAlignedClip(&rect(0.0, top, W, H - FOOT - top), D2D1_ANTIALIAS_MODE_ALIASED);
+            let drawn = draw();
+            c.dc.PopAxisAlignedClip();
+            drawn
+        }
+    }
+
+    fn draw_list(&self, c: &Canvas, view: View, brushes: &mut HashMap<String, ID2D1BitmapBrush>) -> Result<()> {
+        let shown = self.shown();
+        // What is typed takes the place of the clock.
+        let head = rect(LINE - 2.0, 44.0, W - 2.0 * LINE, 56.0);
+        if view == View::Found {
+            let room = head.right - head.left - 4.0;
+            let wide = c.line_width(&self.typed, 34.0, LIGHT)?;
+            // The end of a long text matters most.
+            let from = head.left - (wide - room).max(0.0);
+            unsafe { c.dc.PushAxisAlignedClip(&head, D2D1_ANTIALIAS_MODE_ALIASED) };
+            let drawn = c.line(&self.typed, 34.0, LIGHT, Align::Left, rect(from, head.top, wide + 40.0, 56.0), WHITE);
+            unsafe { c.dc.PopAxisAlignedClip() };
+            drawn?;
+            c.pill(rect(from + wide + 3.0, head.top + 11.0, 2.0, 36.0), 1.0, self.accent)?;
+        } else {
+            let over = self.under(c, Spot::All, BACK, 10.0)?;
+            c.glyph('\u{E76B}', 15.0, BACK, faded(WHITE, if over { 0.95 } else { 0.6 }))?;
+            c.line("All apps", 34.0, LIGHT, Align::Left, rect(LINE + 36.0, head.top, 400.0, 56.0), WHITE)?;
+        }
+        if shown.is_empty() && view == View::Found {
+            let text = format!("No app by that name. Enter runs \u{201C}{}\u{201D}", self.typed.trim());
+            return c.line(&text, 14.0, NORMAL, Align::Left, rect(LINE, LIST, W - 2.0 * LINE, ROW), faded(WHITE, 0.6));
+        }
+        self.clipped(c, LIST, || {
+            for (i, (name, id)) in shown.iter().enumerate() {
+                let r = self.place(i);
+                if r.bottom < LIST || r.top > H - FOOT {
+                    continue;
+                }
+                let on = self.under(c, Spot::App(i), r, 10.0)?;
+                self.draw_icon(c, brushes, id, (LINE, r.top + (ROW - SMALL) / 2.0), SMALL)?;
+                let ink = faded(WHITE, if on { 1.0 } else { 0.82 });
+                c.line(name, 14.0, NORMAL, Align::Left, rect(LINE + 44.0, r.top, W - 2.0 * LINE - 84.0, ROW), ink)?;
+                if on && view == View::Found {
+                    c.glyph('\u{E751}', 12.0, rect(r.right - 36.0, r.top, 24.0, ROW), faded(WHITE, 0.5))?;
+                }
+                let l = letter(name);
+                if view == View::All && (i == 0 || letter(&shown[i - 1].0) != l) {
+                    c.line(&l.to_string(), 12.0, NORMAL, Align::Center, rect(LINE - 36.0, r.top, 20.0, ROW), faded(WHITE, 0.45))?;
+                }
+            }
+            Ok(())
+        })?;
+        if view == View::All {
+            let all = self.letters();
+            for (i, (l, _)) in all.iter().enumerate() {
+                let r = Self::letter_place(i, all.len());
+                let ink = faded(WHITE, if self.spot == Some(Spot::Letter(i)) { 1.0 } else { 0.45 });
+                // Taller than its place, which is less than a line of text.
+                let r = rect(r.left, r.top - 6.0, 20.0, r.bottom - r.top + 12.0);
+                c.line(&l.to_string(), 10.5, NORMAL, Align::Center, r, ink)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn draw_foot(&self, c: &Canvas) -> Result<()> {
+        let mid = (USER.top + USER.bottom) / 2.0;
+        let name = c.line_width(&self.user, 13.0, NORMAL)?.min(110.0);
+        self.under(c, Spot::User, D2D_RECT_F { right: LINE + 40.0 + name + 10.0, ..USER }, 12.0)?;
+        c.pill(rect(LINE, mid - 14.0, 28.0, 28.0), 14.0, faded(WHITE, 0.12))?;
+        let initial: String = self.user.chars().take(1).flat_map(char::to_uppercase).collect();
+        c.line(&initial, 13.0, 500, Align::Center, rect(LINE, mid - 14.0, 28.0, 27.0), faded(WHITE, 0.9))?;
+        c.line(&self.user, 13.0, NORMAL, Align::Left, rect(LINE + 40.0, mid - 16.0, 112.0, 32.0), faded(WHITE, 0.82))?;
+        c.line(self.hint(), 12.0, NORMAL, Align::Center, rect(W / 2.0 - 100.0, mid - 16.0, 200.0, 32.0), faded(WHITE, 0.45))?;
+        let on = self.under(c, Spot::Power, POWER, 10.0)? || self.power;
+        c.glyph('\u{E7E8}', 16.0, POWER, faded(WHITE, if on { 1.0 } else { 0.7 }))
+    }
+
+    fn draw_power(&self, c: &Canvas) -> Result<()> {
+        c.pill(POPUP, 14.0, D2D1_COLOR_F { r: 0.135, g: 0.135, b: 0.145, a: 1.0 })?;
+        c.outline(POPUP, 14.0, 1.0, faded(WHITE, 0.09))?;
+        for (i, (_, code, name)) in POWERS.iter().enumerate() {
+            let r = choice(i);
+            let on = self.under(c, Spot::Choice(i), r, 8.0)?;
+            let ink = faded(WHITE, if on { 1.0 } else { 0.82 });
+            c.glyph(*code, 15.0, rect(r.left + 10.0, r.top, 20.0, 40.0), ink)?;
+            c.line(name, 13.5, NORMAL, Align::Left, rect(r.left + 42.0, r.top, 110.0, 40.0), ink)?;
+        }
+        Ok(())
     }
 }
 
-/// Where the menu goes: over the Start button, on the monitor in use.
-fn place() -> (i32, i32, i32, i32, f32) {
+const SHEET: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.082, g: 0.082, b: 0.09, a: 1.0 };
+
+/// The taskbar that is told to stay in sight, or 0.
+static HELD: AtomicIsize = AtomicIsize::new(0);
+/// Marks it, for the next RustPaper should this one crash.
+const MARK: windows_core::PCWSTR = w!("RustPaperStart");
+/// Tells a taskbar that hides itself that something of its own opened (1) or
+/// closed (0), like the calendar. Not documented. It slides in and stays
+/// without taking the keyboard, and hides again by its own rules.
+const FLYOUT: u32 = WM_USER + 0xF6;
+
+/// Have the taskbar stay in sight.
+fn hold(bar: HWND, menu: HWND) {
     unsafe {
-        let monitor = platform::cursor().map_or_else(
-            || MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY),
-            |(x, y)| MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTOPRIMARY),
-        );
+        if HELD.swap(bar.0 as isize, SeqCst) == 0 {
+            let _ = SetPropW(bar, MARK, Some(HANDLE(menu.0)));
+            let _ = PostMessageW(Some(bar), FLYOUT, WPARAM(1), LPARAM(0));
+        }
+        // Under a game that fills the screen it would slide in unseen.
+        if GetWindowLongPtrW(bar, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 == 0 {
+            let _ = SetWindowPos(bar, Some(menu), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS);
+        }
+    }
+}
+
+fn release() {
+    let bar = HWND(HELD.swap(0, SeqCst) as _);
+    if !bar.is_invalid() {
+        unmark(bar);
+    }
+}
+
+fn unmark(bar: HWND) {
+    unsafe {
+        let _ = RemovePropW(bar, MARK);
+        let _ = PostMessageW(Some(bar), FLYOUT, WPARAM(0), LPARAM(0));
+    }
+}
+
+fn bars() -> Vec<HWND> {
+    let mut all = Vec::new();
+    for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
+        let mut last = None;
+        while let Ok(h) = unsafe { FindWindowExW(None, last, class, None) } {
+            all.push(h);
+            last = Some(h);
+        }
+    }
+    all
+}
+
+/// The taskbar at the bottom of a monitor, and how tall it is.
+fn bar_on(monitor: HMONITOR, m: RECT) -> Option<(HWND, i32)> {
+    bars().into_iter().find_map(|h| unsafe {
+        let mut r = RECT::default();
+        GetWindowRect(h, &mut r).ok()?;
+        // Hidden, only its top edge is still on its own monitor.
+        let top = POINT { x: (r.left + r.right) / 2, y: r.top };
+        let here = MonitorFromPoint(top, MONITOR_DEFAULTTONEAREST) == monitor && r.top > (m.top + m.bottom) / 2;
+        here.then_some((h, r.bottom - r.top))
+    })
+}
+
+struct Place {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    k: f32,
+    bar: Option<HWND>,
+}
+
+/// Above the taskbar, on the monitor in use.
+fn place() -> Place {
+    unsafe {
+        let monitor = match platform::cursor() {
+            Some((x, y)) if !platform::tested() => MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTOPRIMARY),
+            _ => MonitorFromWindow(platform::front(), MONITOR_DEFAULTTOPRIMARY),
+        };
         let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(monitor, &mut info);
         let (mut dpi, mut same) = (96, 96);
         let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
-        let (m, free) = (info.rcMonitor, info.rcWork);
+        let m = info.rcMonitor;
+        let bar = bar_on(monitor, m);
         let k = (dpi as f32 / 96.0).min((m.bottom - m.top) as f32 * 0.86 / H);
-        let (w, h) = ((W * k) as i32, (H * k) as i32);
-        let gap = (12.0 * k) as i32;
-        // A taskbar that hides leaves no room for itself in the free area.
-        let bottom = free.bottom.min(m.bottom - (60.0 * k) as i32);
-        let x = if platform::icons_left() { m.left + gap } else { (m.left + m.right - w) / 2 };
-        (x, bottom - h - gap, w, h, k)
+        let (x, y, w, h) = spot(m, bar.map_or(0, |b| b.1), k, platform::icons_left());
+        Place { x, y, w, h, k, bar: bar.map(|b| b.0) }
     }
+}
+
+fn spot(m: RECT, bar: i32, k: f32, left: bool) -> (i32, i32, i32, i32) {
+    let (w, h, gap) = ((W * k) as i32, (H * k) as i32, (12.0 * k) as i32);
+    (if left { m.left + gap } else { (m.left + m.right - w) / 2 }, m.bottom - bar - gap - h, w, h)
+}
+
+/// Milliseconds until the clock changes.
+fn minute() -> u32 {
+    let t = unsafe { GetLocalTime() };
+    60_050u32.saturating_sub(t.wSecond as u32 * 1000 + t.wMilliseconds as u32).max(50)
 }
 
 fn run() -> Result<()> {
@@ -428,37 +1012,52 @@ fn run() -> Result<()> {
         });
         let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP;
         let hwnd = CreateWindowExW(ex, class, w!("RustPaper start"), WS_POPUP, 0, 0, 1, 1, None, None, Some(me), None)?;
+        for b in bars() {
+            if !GetPropW(b, MARK).is_invalid() {
+                unmark(b);
+            }
+        }
         let (ask, asked) = channel();
         let (send, news) = channel();
         std::thread::spawn(move || reader(asked, send));
         // As big as they are drawn, so they stay sharp.
-        let size = |k: f32| (40.0 * k).round() as i32;
-        let _ = ask.send(size(place().4));
+        let pixels = |k: f32| (ICON * k).round() as i32;
+        let mut size = pixels(place().k);
+        let mut known: HashSet<String> = HashSet::new();
+        let _ = ask.send(None);
         let mut read = Instant::now();
 
-        let mut menu = Menu::default();
+        let mut menu = Menu::new();
+        menu.reset();
         // Opening should not wait for the graphics driver and the fonts.
         let mut device = None;
         let first = Layer::new(paint::warm(&mut device)?, hwnd, (64, 64), 1.0)?;
         menu.draw(&first, &mut HashMap::new())?;
         drop(first);
         let mut open: Option<(Layer, HashMap<String, ID2D1BitmapBrush>)> = None;
-        // 0 is gone, 1 is there.
+        // 0 is gone, 1 is there. The compositor moves it, this only knows how far.
         let mut seen = Spring::new(0.0);
+        let (mut since, mut gone) = (Instant::now(), None::<Instant>);
         let mut before = HWND::default();
         let mut last = Instant::now();
-        let mut again = false;
         loop {
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            let mut redraw = std::mem::take(&mut again);
+            let mut redraw = false;
             for n in news.try_iter() {
                 match n {
-                    News::Apps(a) => menu.apps = a,
-                    News::Icon(id, i) => drop(menu.icons.insert(id, i)),
+                    News::Apps(a, few) => (menu.apps, menu.few) = (a, few),
+                    // For another monitor.
+                    News::Icon(_, s, _) if s != size => continue,
+                    News::Icon(id, _, i) => {
+                        if let Some((_, brushes)) = &mut open {
+                            brushes.remove(&id);
+                        }
+                        menu.icons.insert(id, i);
+                    }
                 }
                 redraw = true;
             }
@@ -466,31 +1065,56 @@ fn run() -> Result<()> {
             if TOGGLE.swap(false, SeqCst) {
                 if open.is_some() && seen.to > 0.0 {
                     close = true;
+                    if !before.is_invalid() && !platform::tested() {
+                        let _ = SetForegroundWindow(before);
+                    }
                 } else {
                     let began = Instant::now();
-                    let (x, y, w, h, k) = place();
+                    let p = place();
+                    if pixels(p.k) != size {
+                        size = pixels(p.k);
+                        menu.icons.clear();
+                        known.clear();
+                    }
                     before = GetForegroundWindow();
-                    (menu.typed, menu.chosen, menu.scroll, menu.sure, menu.mouse) = (String::new(), 0, None, None, (-1.0, -1.0));
+                    menu.reset();
                     INPUT.take();
-                    SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, h, SWP_NOACTIVATE)?;
-                    let layer = Layer::new(paint::warm(&mut device)?, hwnd, (w as u32, h as u32), k)?;
-                    layer.pose(1.0, 0.0, 0.0)?;
-                    open = Some((layer, HashMap::new()));
-                    seen = Spring { to: 1.0, ..Spring::new(0.0) };
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                    if !SetForegroundWindow(hwnd).as_bool() {
+                    if let Some(bar) = p.bar {
+                        hold(bar, hwnd);
+                    }
+                    let shown = (|| {
+                        let layer = Layer::new(paint::warm(&mut device)?, hwnd, (p.w as u32, p.h as u32), p.k)?;
+                        layer.pose(1.0, 0.0, 0.0)?;
+                        let mut brushes = HashMap::new();
+                        menu.draw(&layer, &mut brushes)?;
+                        // On top again each time: a game may have come above it.
+                        SetWindowPos(hwnd, Some(HWND_TOPMOST), p.x, p.y, p.w, p.h, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+                        seen = Spring { to: 1.0, ..Spring::new(0.0) };
+                        layer.rise(seen, 24.0 * p.k)?;
+                        anyhow::Ok((layer, brushes))
+                    })();
+                    match shown {
+                        Ok(o) => open = Some(o),
+                        Err(e) => {
+                            log::warn!("start menu: {e:#}");
+                            let _ = ShowWindow(hwnd, SW_HIDE);
+                            (open, seen) = (None, Spring::new(0.0));
+                            release();
+                        }
+                    }
+                    if open.is_some() && !platform::tested() && !SetForegroundWindow(hwnd).as_bool() {
                         tap::activate(hwnd);
                     }
                     log::debug!("start menu: there after {:?}", began.elapsed());
-                    (last, redraw) = (Instant::now(), true);
+                    (last, since, gone) = (Instant::now(), Instant::now(), None);
                     if read.elapsed() > FRESH {
                         read = Instant::now();
-                        let _ = ask.send(size(k));
+                        let _ = ask.send(None);
                     }
                 }
             }
             for i in INPUT.take() {
-                if open.is_none() || seen.to == 0.0 {
+                if open.is_none() || seen.to == 0.0 || close {
                     break;
                 }
                 match menu.input(i) {
@@ -499,7 +1123,7 @@ fn run() -> Result<()> {
                     Act::Close => {
                         close = true;
                         // Back to where one was, unless another window was chosen.
-                        if i != Input::Away && !before.is_invalid() {
+                        if i != Input::Away && !before.is_invalid() && !platform::tested() {
                             let _ = SetForegroundWindow(before);
                         }
                     }
@@ -513,7 +1137,8 @@ fn run() -> Result<()> {
                         close = true;
                     }
                     Act::Pin(id) => {
-                        let mut all = pins();
+                        // From what is there now, also when that was our choice.
+                        let mut all = menu.chosen();
                         match all.iter().position(|p| *p == id) {
                             Some(i) => drop(all.remove(i)),
                             None => all.push(id),
@@ -526,44 +1151,55 @@ fn run() -> Result<()> {
                     }
                 }
             }
-            if close {
-                seen.to = 0.0;
+            redraw |= open.is_some() && menu.tick();
+            // Also while closed: the first page should be ready.
+            for id in menu.wanted().into_iter().rev() {
+                if known.insert(id.clone()) {
+                    let _ = ask.send(Some((id, size)));
+                }
             }
             let mut moving = false;
+            let mut failed = false;
             if let Some((layer, brushes)) = &mut open {
                 let now = Instant::now();
                 let step = now.duration_since(last).as_secs_f32().min(0.05);
                 last = now;
-                seen.step(step);
-                if let Some(s) = &mut menu.scroll
-                    && !s.still()
-                {
-                    s.step(step);
-                    (redraw, moving) = (true, true);
+                for s in [&mut menu.scroll, &mut menu.turn, &mut menu.pop] {
+                    if !s.still() {
+                        s.step(step);
+                        (redraw, moving) = (true, true);
+                    }
                 }
-                let k = layer.canvas.scale;
-                let done = if redraw { menu.draw(layer, brushes) } else { Ok(()) }
-                    .and_then(|()| layer.pose(1.0, (1.0 - seen.at) * 28.0 * k, seen.at));
+                let mut done = if redraw { menu.draw(layer, brushes) } else { Ok(()) };
+                if close && seen.to > 0.0 && done.is_ok() {
+                    release();
+                    seen.step(since.elapsed().as_secs_f32().min(2.0));
+                    (seen.to, since) = (0.0, now);
+                    // The end of the curve is too faint to wait for.
+                    done = layer.rise(seen, 24.0 * layer.canvas.scale).map(|long| gone = Some(now + Duration::from_secs_f32(long * 0.7)));
+                }
                 if let Err(e) = done {
                     // The graphics driver may be restarting.
                     log::warn!("start menu: {e:#}");
-                    (seen, close) = (Spring::new(0.0), true);
+                    failed = true;
                 }
-                moving |= !seen.still();
-                if (seen.to == 0.0 && seen.at < 0.02) || (close && !moving) {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                    seen = Spring::new(0.0);
-                    open = None;
-                    moving = false;
-                }
+            }
+            if failed || gone.is_some_and(|g| Instant::now() >= g) {
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                (open, seen, gone, moving) = (None, Spring::new(0.0), None, false);
+                release();
             }
             if moving {
                 let _ = DwmFlush();
             } else {
-                MsgWaitForMultipleObjectsEx(Some(&[HANDLE(*WAKE as _)]), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                let wait = match (gone, &open) {
+                    (Some(g), _) => g.saturating_duration_since(Instant::now()).as_millis() as u32 + 1,
+                    (_, Some(_)) => minute(),
+                    _ => INFINITE,
+                };
+                MsgWaitForMultipleObjectsEx(Some(&[HANDLE(*WAKE as _)]), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
                 last = Instant::now();
             }
-            again |= false;
         }
     }
 }
@@ -575,14 +1211,34 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         let k = W / r.right.max(1) as f32;
         ((lp.0 & 0xffff) as i16 as f32 * k, (lp.0 >> 16 & 0xffff) as i16 as f32 * k)
     };
+    let (x, y) = point();
     let i = match msg {
-        WM_CHAR => char::from_u32(wp.0 as u32).filter(|c| !c.is_control() || *c == '\u{8}').map(Input::Letter),
+        WM_CHAR => char::from_u32(wp.0 as u32).map(Input::Letter),
         WM_KEYDOWN => Some(Input::Key(wp.0 as u16)),
-        WM_MOUSEMOVE => Some(point()).map(|(x, y)| Input::Move(x, y)),
-        WM_LBUTTONUP => Some(point()).map(|(x, y)| Input::Click(x, y)),
-        WM_RBUTTONUP => Some(point()).map(|(x, y)| Input::Right(x, y)),
+        WM_MOUSEMOVE => {
+            if !INSIDE.replace(true) {
+                let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                let _ = unsafe { TrackMouseEvent(&mut t) };
+            }
+            Some(Input::Move(x, y, wp.0 & 1 != 0))
+        }
+        WM_MOUSELEAVE => {
+            INSIDE.set(false);
+            Some(Input::Out)
+        }
+        WM_LBUTTONDOWN => {
+            unsafe { SetCapture(hwnd) };
+            Some(Input::Down(x, y))
+        }
+        WM_LBUTTONUP => {
+            let _ = unsafe { ReleaseCapture() };
+            Some(Input::Click(x, y))
+        }
+        WM_RBUTTONUP => Some(Input::Right(x, y)),
         WM_MOUSEWHEEL => Some(Input::Wheel((wp.0 >> 16) as i16 as f32 / 120.0)),
         WM_ACTIVATE if wp.0 & 0xffff == 0 => Some(Input::Away),
+        // Alt and F4: the window itself stays for next time.
+        WM_CLOSE => Some(Input::Away),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     };
     if let Some(i) = i {
@@ -600,58 +1256,166 @@ mod tests {
             .map(|n| (n.to_string(), format!("id {n}"))).to_vec()
     }
 
+    fn menu() -> Menu {
+        let few = apps().into_iter().map(|a| a.1).collect();
+        Menu { apps: apps(), few, ..Menu::new() }
+    }
+
+    fn middle(r: D2D_RECT_F) -> (f32, f32) {
+        ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0)
+    }
+
+    fn click(m: &mut Menu, r: D2D_RECT_F) -> Act {
+        let (x, y) = middle(r);
+        m.input(Input::Down(x, y));
+        m.input(Input::Click(x, y))
+    }
+
     #[test]
     fn finds_what_one_means() {
         let all = apps();
-        let names = |typed: &str, pins: &[String]| find(&all, pins, typed).into_iter().map(|a| a.0.clone()).collect::<Vec<_>>();
-        assert_eq!(names("st", &[])[..3], ["Steam", "Counter-Strike 2", "OBS Studio"]);
-        assert_eq!(names("vsc", &[]), ["Visual Studio Code"]);
-        assert_eq!(names("DISC ", &[]), ["Discord"]);
-        assert_eq!(names("", &["id Steam".into(), "gone".into()])[..2], ["Steam", "Counter-Strike 2"]);
-        assert_eq!(names("", &[]).len(), 6);
+        let names = |typed: &str| find(&all, &["id Counter-Strike 2".into()], typed).into_iter().map(|a| a.0.clone()).collect::<Vec<_>>();
+        assert_eq!(names("st")[..3], ["Steam", "Counter-Strike 2", "OBS Studio"]);
+        assert_eq!(names("vsc"), ["Visual Studio Code"]);
+        assert_eq!(names("DISC "), ["Discord"]);
     }
 
-    /// Saves how it looks into `RP_SHOTS`.
+    #[test]
+    fn suggests_sensible_programs() {
+        let all: Vec<App> = ["Character Map", "Notepad", "Rare Tool", "Steam", "Discord"]
+            .map(|n| (n.to_string(), format!("shell:AppsFolder\\{n}"))).to_vec();
+        let used = HashMap::from([("Rare Tool".to_string(), 9), ("Character Map".to_string(), 1)]);
+        let names: Vec<_> = suggest(&all, &used, &["discord".into()]).into_iter().map(|i| i.split('\\').nth(1).unwrap().to_string()).collect();
+        assert_eq!(names, ["Rare Tool", "Discord", "Steam", "Notepad"]);
+        assert_eq!(rot13("Zvpebfbsg.Rkcybere"), "Microsoft.Explorer");
+        assert_eq!((short("Opera GX Browser"), short("Google Chrome"), short("IntelliJ IDEA 2026.2.3")), ("Opera GX", "Chrome", "IntelliJ IDEA"));
+    }
+
+    #[test]
+    fn sits_above_the_taskbar() {
+        let m = RECT { left: 1920, top: 0, right: 4480, bottom: 1440 };
+        let (x, y, w, h) = spot(m, 48, 1.0, false);
+        assert_eq!((x + w / 2, y + h), (3200, 1440 - 48 - 12));
+        assert_eq!(spot(m, 0, 2.0, true).0, 1920 + 24);
+    }
+
+    #[test]
+    fn shutting_down_is_behind_the_power_button() {
+        let mut m = menu();
+        assert!(matches!(click(&mut m, choice(3)), Act::Launch(_) | Act::Redraw) && !m.power);
+        assert!(matches!(click(&mut m, POWER), Act::Redraw) && m.power);
+        assert!(matches!(click(&mut m, choice(3)), Act::Power(Power::Off)));
+        // A click elsewhere only closes the choices.
+        let r = m.place(0);
+        assert!(matches!(click(&mut m, r), Act::Redraw) && !m.power);
+        // Enter alone chooses none of them.
+        m.spot = Some(Spot::Power);
+        m.input(Input::Key(VK_RETURN.0));
+        m.input(Input::Key(VK_DOWN.0));
+        assert_eq!(m.spot, Some(Spot::Choice(0)));
+    }
+
+    #[test]
+    fn keys_choose_and_start() {
+        let mut m = menu();
+        let press = |m: &mut Menu, k: VIRTUAL_KEY| m.input(Input::Key(k.0));
+        assert!(matches!(press(&mut m, VK_RETURN), Act::Nothing));
+        press(&mut m, VK_RIGHT);
+        press(&mut m, VK_RIGHT);
+        assert!(matches!(press(&mut m, VK_RETURN), Act::Launch(id) if id == "id Discord"));
+        // Every part can be reached.
+        let mut seen = Vec::new();
+        for _ in 0..4 {
+            press(&mut m, VK_TAB);
+            seen.push(m.spot.unwrap());
+        }
+        assert_eq!(seen, [Spot::All, Spot::User, Spot::Power, Spot::App(0)]);
+        press(&mut m, VK_UP);
+        press(&mut m, VK_RETURN);
+        assert_eq!(m.view(), View::All);
+        "calc".chars().for_each(|c| drop(m.input(Input::Letter(c))));
+        assert!(matches!(press(&mut m, VK_RETURN), Act::Launch(id) if id == "calc"));
+        assert!(matches!(press(&mut m, VK_ESCAPE), Act::Redraw) && m.view() == View::Home);
+        assert!(matches!(press(&mut m, VK_ESCAPE), Act::Close));
+    }
+
+    #[test]
+    fn typing_chooses_the_best_one() {
+        let mut m = menu();
+        m.input(Input::Letter(' '));
+        assert_eq!(m.view(), View::Home);
+        m.input(Input::Letter('s'));
+        // The mouse was there already and does not count.
+        let (x, y) = middle(m.place(1));
+        m.input(Input::Move(x, y, false));
+        assert_eq!(m.spot, Some(Spot::App(0)));
+        assert!(matches!(m.input(Input::Key(VK_RETURN.0)), Act::Launch(id) if id == "id Steam"));
+        m.input(Input::Move(x, y + 1.0, false));
+        assert_eq!(m.spot, Some(Spot::App(1)));
+        m.input(Input::Letter('\u{8}'));
+        assert_eq!((m.view(), m.spot), (View::Home, None));
+    }
+
+    #[test]
+    fn letters_lead_to_their_programs() {
+        let mut m = menu();
+        m.apps = (0..52).map(|i| (format!("{}{i}", (b'A' + i as u8 / 2) as char), i.to_string())).collect();
+        m.all = true;
+        assert_eq!(m.letters().len(), 26);
+        let (x, y) = middle(Menu::letter_place(5, 26));
+        m.input(Input::Down(x, y));
+        assert_eq!(m.scroll.to, 10.0 * ROW);
+        // Letting go over a program does not start it.
+        let (a, b) = middle(m.place(11));
+        assert!(matches!(m.input(Input::Click(a, b)), Act::Redraw));
+    }
+
+    /// Saves how each part looks into `RP_SHOTS`, at 1x and 2x.
     #[test]
     #[ignore]
     fn picture_of_the_menu() {
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
-            let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
-            let layer = Layer::new(paint::device().unwrap(), hwnd, (W as u32 * 2, H as u32 * 2), 2.0).unwrap();
-            let mut m = Menu { apps: icons::programs().unwrap().into_iter().take(40).collect(), chosen: 1, mouse: (-1.0, -1.0), ..Default::default() };
-            let began = Instant::now();
-            for (_, id) in m.apps.clone() {
-                if let Ok(i) = icons::load(&id, 80) {
-                    m.icons.insert(id, i);
-                }
-            }
-            println!("{} icons in {:?}", m.icons.len(), began.elapsed());
-            m.draw(&layer, &mut HashMap::new()).unwrap();
             let dir = std::path::PathBuf::from(std::env::var("RP_SHOTS").unwrap());
-            layer.canvas.snapshot().unwrap().save(dir.join("start.png")).unwrap();
+            let apps = icons::programs().unwrap();
+            let few = suggest(&apps, &used(), &on_taskbar());
+            for k in [1.0f32, 2.0] {
+                let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+                let layer = Layer::new(paint::device().unwrap(), hwnd, ((W * k) as u32, (H * k) as u32), k).unwrap();
+                let mut m = Menu { apps: apps.clone(), few: few.clone(), ..Menu::new() };
+                LOOK.lock().unwrap().1 = Some([232, 150, 96]);
+                m.reset();
+                let mut brushes = HashMap::new();
+                let mut save = |m: &mut Menu, name: &str| {
+                    for id in m.wanted() {
+                        if let Ok(i) = icons::load(&id, (ICON * k) as i32) {
+                            m.icons.insert(id, i);
+                        }
+                    }
+                    m.draw(&layer, &mut brushes).unwrap();
+                    layer.canvas.snapshot().unwrap().save(dir.join(format!("start_{name}_{k}x.png"))).unwrap();
+                };
+                save(&mut m, "home");
+                let pins = apps.iter().filter(|a| ["Steam", "Discord", "Notepad", "Settings", "OBS Studio"].contains(&a.0.as_str())).map(|a| a.1.clone()).collect();
+                *CONFIG.lock().unwrap() = Some(config::Start { on: true, pins });
+                m.spot = Some(Spot::App(1));
+                save(&mut m, "pins");
+                *CONFIG.lock().unwrap() = None;
+                m.spot = Some(Spot::Choice(1));
+                (m.power, m.pop) = (true, Spring::new(1.0));
+                save(&mut m, "power");
+                (m.power, m.pop) = (false, Spring::new(0.0));
+                "st".chars().for_each(|c| drop(m.input(Input::Letter(c))));
+                m.turn = Spring::new(1.0);
+                save(&mut m, "found");
+                "range thing".chars().for_each(|c| drop(m.input(Input::Letter(c))));
+                save(&mut m, "none");
+                m.typed.clear();
+                (m.all, m.spot) = (true, None);
+                save(&mut m, "all");
+                m.scroll = Spring::new(700.0);
+                save(&mut m, "all2");
+            }
         }
-    }
-
-    #[test]
-    fn shutting_down_takes_two_clicks() {
-        let mut m = Menu { apps: apps(), ..Default::default() };
-        let r = power_place(4);
-        let (x, y) = (r.left + 5.0, r.top + 5.0);
-        assert!(matches!(m.input(Input::Click(x, y)), Act::Redraw) && m.sure == Some(Power::Off));
-        assert!(matches!(m.input(Input::Click(x, y)), Act::Power(Power::Off)));
-        m.input(Input::Click(5.0, 5.0));
-        assert!(m.sure.is_none());
-    }
-
-    #[test]
-    fn keys_choose_and_start() {
-        let mut m = Menu { apps: apps(), ..Default::default() };
-        m.input(Input::Key(VK_RIGHT.0));
-        assert!(matches!(m.input(Input::Key(VK_RETURN.0)), Act::Launch(id) if id == "id Discord"));
-        "calc".chars().for_each(|c| drop(m.input(Input::Letter(c))));
-        assert!(matches!(m.input(Input::Key(VK_RETURN.0)), Act::Launch(id) if id == "calc"));
-        assert!(matches!(m.input(Input::Key(VK_ESCAPE.0)), Act::Redraw) && m.typed.is_empty());
-        assert!(matches!(m.input(Input::Key(VK_ESCAPE.0)), Act::Close));
     }
 }

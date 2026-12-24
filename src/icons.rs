@@ -24,7 +24,8 @@ pub struct Icon {
 pub fn load(of: &str, size: i32) -> Result<Icon> {
     unsafe {
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(of), None)?;
-        let bitmap = item.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK)?;
+        // Without scaling up, Windows puts small icons into a frame.
+        let bitmap = item.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK | SIIGBF_SCALEUP)?;
         let icon = pixels(bitmap);
         let _ = DeleteObject(bitmap.into());
         icon
@@ -52,7 +53,20 @@ unsafe fn pixels(bitmap: HBITMAP) -> Result<Icon> {
         if px.as_chunks::<4>().0.iter().all(|p| p[3] == 0) {
             px.as_chunks_mut::<4>().0.iter_mut().for_each(|p| p[3] = 255);
         }
+        multiply(&mut px);
         Ok(Icon { px, w: w as u32, h: h as u32 })
+    }
+}
+
+/// Some icons come with plain colors, which would give them bright edges.
+fn multiply(px: &mut [u8]) {
+    let all = px.as_chunks_mut::<4>().0;
+    if all.iter().any(|p| p[..3].iter().any(|c| *c > p[3])) {
+        for [b, g, r, a] in all {
+            for c in [b, g, r] {
+                *c = ((*c as u32 * *a as u32 + 127) / 255) as u8;
+            }
+        }
     }
 }
 
@@ -149,6 +163,16 @@ mod tests {
         assert!(is_program("Steam", "Valve.Steam.Client"));
         assert!(!is_program("Uninstall Steam", "x") && !is_program("7-Zip Help", "{6D80}\\7-Zip\\7-zip.chm"));
         assert!(!is_program("Visit us", "https://example.org"));
+    }
+
+    #[test]
+    fn colors_end_up_multiplied() {
+        let mut plain = [255, 200, 0, 128, 10, 10, 10, 255];
+        multiply(&mut plain);
+        assert_eq!(plain, [128, 100, 0, 128, 10, 10, 10, 255]);
+        let before = plain;
+        multiply(&mut plain);
+        assert_eq!(plain, before);
     }
 
     #[test]

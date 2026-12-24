@@ -265,6 +265,7 @@ pub fn run(config: Config) -> Result<()> {
     };
     e.share();
     let result = e.main_loop();
+    start::leave();
     shell::leave();
     e.screens.clear();
     if let Some(d) = &e.desktop {
@@ -527,6 +528,7 @@ impl Engine {
             self.color = Some((source, color));
         }
         lights::show(self.color.as_ref().and_then(|c| c.1).filter(|_| self.config.general.lights));
+        start::color(self.color.as_ref().and_then(|c| c.1));
         shell::wish(shell::Wish {
             taskbar: t.clone(),
             windows: w.clone(),
@@ -658,7 +660,7 @@ impl Engine {
         island::configure(&self.config.island);
         strip::configure(self.config.taskbar.music);
         switcher::configure(&self.config.switcher);
-        start::configure(&self.config.start);
+        start::configure(&self.config.start, self.config.island.hours24);
         tap::configure(self.config.switcher.on, self.config.start.on);
         update::keep(self.config.general.update);
     }

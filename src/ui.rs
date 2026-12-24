@@ -278,6 +278,7 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     None if words == ["settings"] => {
                         let _ = PostMessageW(Some(hwnd), WM_TRAY, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
                     }
+                    None if words == ["start"] => crate::start::toggle(),
                     None if words[0] == "pick" => picker::command(words.get(1).unwrap_or(&"open")),
                     None => return LRESULT(0),
                 }

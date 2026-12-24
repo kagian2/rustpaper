@@ -92,7 +92,9 @@ fn start(args: &[String]) -> Result<()> {
     let command = cmd::parse(&borrowed);
     let settings = borrowed == ["settings"];
     let pick = matches!(borrowed[..], ["pick"] | ["pick", "next" | "previous" | "take" | "close"]);
-    if !words.is_empty() && command.is_none() && !settings && !pick {
+    // Opens or closes the Start menu, to try it without the Windows key.
+    let menu = borrowed == ["start"];
+    if !words.is_empty() && command.is_none() && !settings && !pick && !menu {
         bail!("unknown command\n\n{}", cmd::HELP);
     }
 
@@ -101,7 +103,7 @@ fn start(args: &[String]) -> Result<()> {
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return forward(&if words.is_empty() { vec!["settings".into()] } else { words });
         }
-        if pick || command == Some(cmd::Cmd::Quit) {
+        if pick || menu || command == Some(cmd::Cmd::Quit) {
             return Ok(());
         }
         log::info!("RustPaper {}", env!("CARGO_PKG_VERSION"));

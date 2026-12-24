@@ -2,6 +2,7 @@
 //! and pictures with Direct2D, into a window that is clear where nothing is.
 
 use anyhow::{Context, Result};
+use crate::island::Spring;
 use windows::Win32::{
     Foundation::*,
     Graphics::{
@@ -13,7 +14,7 @@ use windows::Win32::{
         Dxgi::{Common::*, *},
     },
 };
-use windows_core::{Interface, w};
+use windows_core::{Interface, PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub struct Canvas {
@@ -38,6 +39,11 @@ pub fn rect(x: f32, y: f32, w: f32, h: f32) -> D2D_RECT_F {
 
 pub fn faded(c: D2D1_COLOR_F, a: f32) -> D2D1_COLOR_F {
     D2D1_COLOR_F { a: c.a * a.clamp(0.0, 1.0), ..c }
+}
+
+/// The family drawn for small text, or the one for large.
+fn cut(size: f32) -> PCWSTR {
+    if size < 20.0 { w!("Segoe UI Variable Text") } else { w!("Segoe UI Variable Display") }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -72,6 +78,35 @@ impl Layer {
             root.AddVisual(&back, true, None)?;
             Ok(Self { canvas, dev, root, back, _target: target, size: (w as f32, h as f32) })
         }
+    }
+
+    /// Fades and rises with `s`, 0 is gone and `down` pixels lower, 1 is
+    /// there. The compositor does it alone; returns how many seconds it takes.
+    pub fn rise(&self, mut s: Spring, down: f32) -> Result<f32> {
+        const STEP: f32 = 1.0 / 60.0;
+        let mut long = 0.0;
+        unsafe {
+            let (fade, slide) = (self.dev.CreateAnimation()?, self.dev.CreateAnimation()?);
+            let add = |a: &IDCompositionAnimation, from: f32, p: f32, v: f32, q: f32, u: f32| {
+                let d = (q - p) / STEP;
+                a.AddCubic(from as f64, p, v, (3.0 * d - 2.0 * v - u) / STEP, (v + u - 2.0 * d) / (STEP * STEP))
+            };
+            while !s.still() && long < 2.0 {
+                let was = s;
+                s.step(STEP);
+                add(&slide, long, (1.0 - was.at) * down, -was.speed * down, (1.0 - s.at) * down, -s.speed * down)?;
+                // It swings past the end a little, which fading must not.
+                let [(p, v), (q, u)] = [was, s].map(|s| if (0.0..1.0).contains(&s.at) { (s.at, s.speed) } else { (s.at.clamp(0.0, 1.0), 0.0) });
+                add(&fade, long, p, v, q, u)?;
+                long += STEP;
+            }
+            slide.End(long as f64, (1.0 - s.to) * down)?;
+            fade.End(long as f64, s.to)?;
+            self.root.SetOffsetY(&slide)?;
+            self.root.cast::<IDCompositionVisual3>()?.SetOpacity(&fade)?;
+            self.dev.Commit()?;
+        }
+        Ok(long)
     }
 
     /// Shrunk by `k` around the middle, `down` pixels lower, and see-through.
@@ -262,11 +297,22 @@ impl Canvas {
     }
 
     pub fn text(&self, text: &str, size: f32, bold: bool, align: Align, r: D2D_RECT_F, c: D2D1_COLOR_F) -> Result<()> {
+        let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+        self.write_in(&self.face(w!("Segoe UI Variable Display"), size, weight)?, text, align, r, c)
+    }
+
+    /// Like [`Canvas::text`], with the cut of the font made for its size.
+    pub fn line(&self, text: &str, size: f32, weight: i32, align: Align, r: D2D_RECT_F, c: D2D1_COLOR_F) -> Result<()> {
+        self.write_in(&self.face(cut(size), size, DWRITE_FONT_WEIGHT(weight))?, text, align, r, c)
+    }
+
+    fn face(&self, family: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
+        let (style, wide) = (DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
+        Ok(unsafe { self.write.CreateTextFormat(family, None, weight, style, wide, size, w!(""))? })
+    }
+
+    fn write_in(&self, f: &IDWriteTextFormat, text: &str, align: Align, r: D2D_RECT_F, c: D2D1_COLOR_F) -> Result<()> {
         unsafe {
-            let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
-            let f = self.write.CreateTextFormat(
-                w!("Segoe UI Variable Display"), None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""),
-            )?;
             f.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
             f.SetTextAlignment(match align {
@@ -275,11 +321,11 @@ impl Canvas {
                 Align::Right => DWRITE_TEXT_ALIGNMENT_TRAILING,
             })?;
             let cut = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_CHARACTER, ..Default::default() };
-            f.SetTrimming(&cut, &self.write.CreateEllipsisTrimmingSign(&f)?)?;
+            f.SetTrimming(&cut, &self.write.CreateEllipsisTrimmingSign(f)?)?;
             let text: Vec<u16> = text.encode_utf16().collect();
             let brush = self.brush(c)?;
             self.dc.DrawText(
-                &text, &f, &r, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL,
+                &text, f, &r, &brush, D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT, DWRITE_MEASURING_MODE_NATURAL,
             );
         }
         Ok(())
@@ -314,13 +360,36 @@ impl Canvas {
 
     /// How wide a text gets.
     pub fn width(&self, text: &str, size: f32) -> Result<f32> {
+        self.measure(&self.face(w!("Segoe UI Variable Display"), size, DWRITE_FONT_WEIGHT_NORMAL)?, text)
+    }
+
+    /// How wide a [`Canvas::line`] gets.
+    pub fn line_width(&self, text: &str, size: f32, weight: i32) -> Result<f32> {
+        self.measure(&self.face(cut(size), size, DWRITE_FONT_WEIGHT(weight))?, text)
+    }
+
+    /// Draw something see-through as a whole, and `down` lower.
+    pub fn veil(&self, alpha: f32, down: f32, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        if alpha >= 1.0 && down == 0.0 {
+            return draw();
+        }
         unsafe {
-            let f = self.write.CreateTextFormat(
-                w!("Segoe UI Variable Display"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""),
-            )?;
+            let base = self.base();
+            self.dc.SetTransform(&Matrix3x2 { M32: base.M32 + down * self.scale, ..base });
+            let all = rect(-9999.0, -9999.0, 19999.0, 19999.0);
+            self.dc.PushLayer(&D2D1_LAYER_PARAMETERS1 { contentBounds: all, maskTransform: Matrix3x2::identity(), opacity: alpha.clamp(0.0, 1.0), ..Default::default() }, None);
+            let drawn = draw();
+            self.dc.PopLayer();
+            self.dc.SetTransform(&base);
+            drawn
+        }
+    }
+
+    fn measure(&self, f: &IDWriteTextFormat, text: &str) -> Result<f32> {
+        unsafe {
             let text: Vec<u16> = text.encode_utf16().collect();
             let mut m = DWRITE_TEXT_METRICS::default();
-            self.write.CreateTextLayout(&text, &f, 9999.0, 99.0)?.GetMetrics(&mut m)?;
+            self.write.CreateTextLayout(&text, f, 9999.0, 99.0)?.GetMetrics(&mut m)?;
             Ok(m.widthIncludingTrailingWhitespace)
         }
     }

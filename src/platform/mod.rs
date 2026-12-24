@@ -77,10 +77,16 @@ pub fn power_source() -> PowerSource {
     }
 }
 
+static NAMED: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("RUSTPAPER_FRONT").ok());
+
+/// A test is running beside the user, who keeps the keyboard.
+pub fn tested() -> bool {
+    NAMED.is_some()
+}
+
 /// The window in use. Tests name one with `RUSTPAPER_FRONT`, as they cannot
 /// and should not take the keyboard from the user.
 pub fn front() -> HWND {
-    static NAMED: std::sync::LazyLock<Option<String>> = std::sync::LazyLock::new(|| std::env::var("RUSTPAPER_FRONT").ok());
     unsafe {
         match &*NAMED {
             Some(n) => FindWindowW(None, &windows_core::HSTRING::from(n)).unwrap_or_default(),
