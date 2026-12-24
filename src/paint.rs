@@ -358,11 +358,6 @@ impl Canvas {
         Ok(())
     }
 
-    /// How wide a text gets.
-    pub fn width(&self, text: &str, size: f32) -> Result<f32> {
-        self.measure(&self.face(w!("Segoe UI Variable Display"), size, DWRITE_FONT_WEIGHT_NORMAL)?, text)
-    }
-
     /// How wide a [`Canvas::line`] gets.
     pub fn line_width(&self, text: &str, size: f32, weight: i32) -> Result<f32> {
         self.measure(&self.face(cut(size), size, DWRITE_FONT_WEIGHT(weight))?, text)

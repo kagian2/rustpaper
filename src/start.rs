@@ -830,7 +830,9 @@ impl Menu {
             let drawn = c.line(&self.typed, 34.0, LIGHT, Align::Left, rect(from, head.top, wide + 40.0, 56.0), WHITE);
             unsafe { c.dc.PopAxisAlignedClip() };
             drawn?;
-            c.pill(rect(from + wide + 3.0, head.top + 11.0, 2.0, 36.0), 1.0, self.accent)?;
+            // On whole pixels, or it looks smeared.
+            let x = ((from + wide + 3.0) * c.scale).round() / c.scale;
+            c.pill(rect(x, head.top + 11.0, 2.0, 36.0), 0.0, self.accent)?;
         } else {
             let over = self.under(c, Spot::All, BACK, 10.0)?;
             c.glyph('\u{E76B}', 15.0, BACK, faded(WHITE, if over { 0.95 } else { 0.6 }))?;
