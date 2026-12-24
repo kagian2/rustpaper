@@ -167,6 +167,13 @@ fn replace(from: &Path, home: &Path, exe: &Path) -> Result<()> {
 
 /// Delete what the last update replaced.
 pub fn tidy() {
+    // Copies of the taskbar library; the one Explorer uses cannot be deleted.
+    for f in std::fs::read_dir(local_dir()).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if name.starts_with("taskbar-") && name.ends_with(".dll") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
     let Ok(exe) = std::env::current_exe() else { return };
     let Some(home) = exe.parent() else { return };
     for name in ["rustpaper.exe", "rustpaper_taskbar.dll", "README.md", "LICENSE"] {
