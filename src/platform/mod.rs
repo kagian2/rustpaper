@@ -190,11 +190,12 @@ pub fn widgets_left() -> bool {
     advanced(w!("TaskbarDa"), 1) != 0
 }
 
+const ADVANCED: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+
 fn advanced(name: PCWSTR, usual: u32) -> u32 {
     let (mut v, mut size) = (usual, 4u32);
     unsafe {
-        let path = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
-        let _ = RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut size));
+        let _ = RegGetValueW(HKEY_CURRENT_USER, ADVANCED, name, RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut size));
     }
     v
 }
@@ -210,6 +211,13 @@ pub fn monitor_at(x: i32, y: i32) -> RECT {
 /// The taskbar's icons start at the left instead of the middle.
 pub fn icons_left() -> bool {
     advanced(w!("TaskbarAl"), 1) == 0
+}
+
+/// Windows' own setting; Explorer follows it at once.
+pub fn set_icons_left(left: bool) -> anyhow::Result<()> {
+    let v = !left as u32;
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, ADVANCED, w!("TaskbarAl"), REG_DWORD.0, Some(&v as *const _ as _), 4).ok()? };
+    Ok(())
 }
 
 /// A maximized window fills the main monitor.

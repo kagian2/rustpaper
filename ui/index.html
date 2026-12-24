@@ -282,6 +282,7 @@ input[type=color]::-webkit-color-swatch { border: 1px solid var(--line); border-
     <section class="card">
       <h2>Taskbar</h2>
       <label class="row">Style <select data-key="taskbar.style"><option value="off">Windows default</option><option value="clear">Clear</option><option value="blur">Blur</option><option value="tint">Tint</option><option value="dock">Dark dock</option><option value="glass">Liquid glass</option></select></label>
+      <label class="row">Icons <select id="icons"><option value="left">Left</option><option value="center">Center</option></select></label>
       <div data-if="taskbar.style off">
         <div data-if="taskbar.style dock">
         <label class="row">Color from the wallpaper <input type="checkbox" data-auto="taskbar.color"></label>
@@ -289,10 +290,10 @@ input[type=color]::-webkit-color-swatch { border: 1px solid var(--line); border-
         </div>
         <div data-if="taskbar.style glass dock"><label class="slide"><span>Color strength <output class="num"></output></span><input type="range" min="0" max="100" step="5" data-key="taskbar.opacity" data-unit="%"></label></div>
         <div data-if="taskbar.style blur clear">
-        <label class="slide"><span>Space around it <output class="num"></output></span><input type="range" min="0" max="16" data-key="taskbar.margin" data-unit=" px" data-zero="None"></label>
-        <label class="slide"><span>Corners <output class="num"></output></span><input type="range" min="0" max="30" data-key="taskbar.radius" data-unit=" px" data-zero="Square"></label>
+        <label class="slide"><span>Space around it <output class="num"></output></span><input type="range" min="0" max="16" data-key="taskbar.margin" data-unit=" px" data-zero="None, edge to edge"></label>
+        <div data-if="taskbar.margin 0"><label class="slide"><span>Corners <output class="num"></output></span><input type="range" min="0" max="30" data-key="taskbar.radius" data-unit=" px" data-zero="Square"></label></div>
         </div>
-        <label class="row">Default style behind maximized windows <input type="checkbox" data-key="taskbar.solid"></label>
+        <label class="row">Windows default while a window is maximized <input type="checkbox" data-key="taskbar.solid"></label>
       </div>
       <label class="row">Show what is playing <input type="checkbox" data-key="taskbar.music"></label>
       <p class="hint">Click the song to pause it, scroll on it for the next one</p>
@@ -753,7 +754,7 @@ function drawColors() {
   }
   for (const part of $$('[data-if]')) {
     const [name, ...off] = part.dataset.if.split(' '), [section, key] = name.split('.');
-    part.hidden = off.includes(state.config[section][key]);
+    part.hidden = off.includes(String(state.config[section][key]));
   }
 }
 
@@ -1088,10 +1089,10 @@ for (const input of $$('[data-key]')) {
   };
   input.onchange = () => {
     send({ do: 'change', section, key, value: value() });
-    // Glass is all about its edge, so it starts as a floating bar.
+    // Glass covers the whole bar until told otherwise; the dock floats.
     const bar = state.config.taskbar;
-    const float = { glass: [5, 22], dock: [6, 14] }[value()];
-    if (input.dataset.key === 'taskbar.style' && float && !bar.margin && !bar.radius) {
+    const float = { glass: [0, 0], dock: [6, 14] }[value()];
+    if (input.dataset.key === 'taskbar.style' && float && (value() === 'glass' || !bar.margin)) {
       send({ do: 'change', section, key: 'margin', value: float[0] });
       send({ do: 'change', section, key: 'radius', value: float[1] });
     }
@@ -1182,6 +1183,7 @@ chrome.webview.addEventListener('message', ({ data }) => {
     showValue(input);
   }
   for (const e of $$('.autostart')) e.checked = data.autostart;
+  $('#icons').value = data.icons_left ? 'left' : 'center';
   $('#pause').textContent = data.paused ? 'Resume wallpapers' : 'Pause wallpapers';
   $('#notice').textContent = data.notice;
   $('#version').textContent = 'RustPaper ' + data.version;
@@ -1195,6 +1197,7 @@ for (const tab of $$('[role=tab]')) tab.onclick = () => {
   $('#find').hidden = $('#group').hidden = tab.id !== 'tab-library';
 };
 $('#group').onchange = $('#find').oninput = drawLibrary;
+$('#icons').onchange = e => send({ do: 'icons', left: e.target.value === 'left' });
 for (const b of $$('.autostart')) b.onchange = () => send({ do: 'autostart', on: b.checked });
 for (const b of $$('[data-do]')) b.onclick = () => send({ do: b.dataset.do });
 for (const b of $$('[data-tag]')) b.onclick = () => send({ do: 'shop', tag: b.dataset.tag });

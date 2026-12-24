@@ -9,8 +9,7 @@
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicIsize, AtomicU32, Ordering::SeqCst},
-        mpsc::{Receiver, Sender, channel},
+        mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     time::{Duration, Instant},
 };
@@ -22,7 +21,7 @@ use windows::Win32::{
     System::{LibraryLoader::GetModuleHandleW, Threading::*},
     UI::WindowsAndMessaging::*,
 };
-use windows_core::{Interface, w};
+use windows_core::{BOOL, Interface, w};
 use crate::{config::Flow, glass::{Dwm, Picture, unseen}};
 
 /// Seconds.
@@ -30,13 +29,19 @@ const LENGTH: f32 = 0.36;
 /// Width of what arrives at the taskbar.
 const NECK: f32 = 44.0;
 
-/// The window that is moving, or 0.
-static MOVING: AtomicIsize = AtomicIsize::new(0);
-/// The number of the newest animation; older ones end at once.
-static NEWEST: AtomicU32 = AtomicU32::new(0);
+/// The windows that are moving, some more than once.
+static MOVING: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
-pub fn moving() -> isize {
-    MOVING.load(SeqCst)
+/// Whether a window is on its way, or about to be.
+pub fn moving(window: isize) -> bool {
+    MOVING.lock().unwrap().contains(&window)
+}
+
+fn done(window: isize) {
+    let mut all = MOVING.lock().unwrap();
+    if let Some(i) = all.iter().position(|w| *w == window) {
+        all.swap_remove(i);
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -68,7 +73,14 @@ fn row(y: f32, t: f32, from: [f32; 4], to: (f32, f32)) -> (f32, f32, f32) {
     (mix(l, to.0 - NECK / 2.0), mix(r, to.0 + NECK / 2.0), at)
 }
 
-type Job = (isize, Move, u32, Flow, u32);
+struct Job {
+    window: isize,
+    what: Move,
+    /// 1 is as fast as usual.
+    speed: f32,
+    motion: Flow,
+}
+
 static JOBS: Mutex<Option<Sender<Job>>> = Mutex::new(None);
 
 /// Make what takes long to make, so the first animation starts at once.
@@ -81,39 +93,77 @@ pub fn prepare() {
             if let Err(e) = run(get) {
                 log::warn!("window animations: {e:#}");
             }
+            MOVING.lock().unwrap().clear();
         });
     }
 }
 
 /// Animate a window in the background, `speed` percent as fast as usual.
-pub fn play(window: isize, what: Move, speed: u32, motion: Flow) {
+/// False when nothing can.
+pub fn play(window: isize, what: Move, speed: u32, motion: Flow) -> bool {
     prepare();
     // Its own picture moving is no reason to move it again.
-    if matches!(what, Move::Glide(_)) && moving() == window {
-        return;
+    if matches!(what, Move::Glide(_)) && moving(window) {
+        return true;
     }
-    MOVING.store(window, SeqCst);
-    let number = NEWEST.fetch_add(1, SeqCst) + 1;
-    let sent = JOBS.lock().unwrap().as_ref().is_some_and(|j| j.send((window, what, speed, motion, number)).is_ok());
+    MOVING.lock().unwrap().push(window);
+    let job = Job { window, what, speed: speed.clamp(30, 300) as f32 / 100.0, motion };
+    let sent = JOBS.lock().unwrap().as_ref().is_some_and(|j| j.send(job).is_ok());
     if !sent {
-        MOVING.store(0, SeqCst);
+        done(window);
     }
+    sent
+}
+
+/// End all animations; every window is back in place after this.
+pub fn stop() {
+    drop(JOBS.lock().unwrap().take());
+    let until = Instant::now() + Duration::from_millis(400);
+    while !MOVING.lock().unwrap().is_empty() && Instant::now() < until {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    repair();
 }
 
 fn run(jobs: Receiver<Job>) -> Result<()> {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
-    let mut stage = Stage::new()?;
-    for (window, what, speed, motion, number) in jobs {
-        let start = Instant::now();
-        let r = unsafe { stage.perform(HWND(window as _), what, speed.clamp(30, 300) as f32 / 100.0, motion, number) };
-        if NEWEST.load(SeqCst) == number {
-            MOVING.store(0, SeqCst);
+    let mut shop = Shop::new()?;
+    // Several can move at once, as when everything is minimized.
+    let mut acts: Vec<Act> = Vec::new();
+    loop {
+        let next = match acts.iter().map(|a| a.end).min() {
+            Some(end) => jobs.recv_timeout(end.saturating_duration_since(Instant::now())),
+            None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
+        };
+        match next {
+            Ok(job) => {
+                let window = job.window;
+                let old = acts.iter().position(|a| a.window.0 as isize == window).map(|i| acts.swap_remove(i));
+                let (what, began) = (job.what, Instant::now());
+                match shop.start(job, old) {
+                    Ok(act) => {
+                        log::debug!("{what:?}: ready after {:?}", began.elapsed());
+                        acts.push(act);
+                    }
+                    Err(e) => {
+                        log::debug!("{what:?}: {e:#}");
+                        done(window);
+                    }
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                for a in acts {
+                    shop.finish(a);
+                }
+                return Ok(());
+            }
         }
-        match r {
-            Ok(ready) => log::debug!("{what:?}: ready after {ready:?}, done in {:?}", start.elapsed()),
-            Err(e) => log::debug!("{what:?}: {e:#}"),
+        let now = Instant::now();
+        while let Some(i) = acts.iter().position(|a| a.end <= now) {
+            shop.finish(acts.swap_remove(i));
         }
         unsafe {
             let mut msg = MSG::default();
@@ -121,73 +171,157 @@ fn run(jobs: Receiver<Job>) -> Result<()> {
                 DispatchMessageW(&msg);
             }
             // The driver restarted; everything made with it is void.
-            if stage.device.GetDeviceRemovedReason().is_err() {
-                stage = Stage::new()?;
+            if shop.device.GetDeviceRemovedReason().is_err() {
+                for a in acts.drain(..) {
+                    shop.finish(a);
+                }
+                shop = Shop::new()?;
             }
         }
     }
-    Ok(())
 }
 
 /// Keeps a window invisible for as long as this lives.
 struct Hidden {
     window: HWND,
-    /// Its own see-through setting, if it had one.
-    before: Option<(COLORREF, u8, LAYERED_WINDOW_ATTRIBUTES_FLAGS)>,
+    before: Before,
     /// Stay able to hide at once: a minimized window that comes back is busy,
     /// and would only take on the style after it has been seen.
     ready: bool,
 }
 
+/// How see-through a window was. It is also written on the window itself, so
+/// that it can be put back even when RustPaper crashed meanwhile.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Before {
+    Solid,
+    Layered { key: u32, alpha: u8, flags: u32 },
+}
+
+const HIDDEN: windows_core::PCWSTR = w!("RustPaperHidden");
 const READY: windows_core::PCWSTR = w!("RustPaperReady");
+
+impl Before {
+    fn pack(self) -> isize {
+        match self {
+            Self::Solid => 1,
+            Self::Layered { key, alpha, flags } => 2 | (flags as isize & 0xff) << 8 | (alpha as isize) << 16 | (key as isize) << 24,
+        }
+    }
+
+    fn unpack(v: isize) -> Self {
+        match v & 0xff {
+            2 => Self::Layered { key: (v >> 24) as u32, alpha: (v >> 16) as u8, flags: (v >> 8) as u32 & 0xff },
+            _ => Self::Solid,
+        }
+    }
+
+    unsafe fn restore(self, window: HWND, ready: bool) {
+        unsafe {
+            match self {
+                Self::Layered { key, alpha, flags } => {
+                    let _ = SetLayeredWindowAttributes(window, COLORREF(key), alpha, LAYERED_WINDOW_ATTRIBUTES_FLAGS(flags));
+                }
+                Self::Solid => {
+                    let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
+                    if !(ready && SetPropW(window, READY, Some(HANDLE(1 as _))).is_ok()) {
+                        solid(window);
+                    }
+                }
+            }
+            let _ = RemovePropW(window, HIDDEN);
+        }
+    }
+}
+
+unsafe fn solid(window: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        SetWindowLongPtrW(window, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+    }
+}
 
 impl Hidden {
     fn new(window: HWND) -> Result<Self> {
         unsafe {
             let ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
-            let ours = !RemovePropW(window, READY).unwrap_or_default().is_invalid();
-            let before = if ours {
-                None
-            } else if ex as u32 & WS_EX_LAYERED.0 != 0 {
+            let ours = !GetPropW(window, READY).is_invalid();
+            let before = if !ours && ex as u32 & WS_EX_LAYERED.0 != 0 {
                 let (mut key, mut alpha, mut flags) = Default::default();
                 // Fails for windows that draw their own transparency.
                 GetLayeredWindowAttributes(window, Some(&mut key), Some(&mut alpha), Some(&mut flags))?;
-                Some((key, alpha, flags))
+                Before::Layered { key: key.0, alpha, flags: flags.0 }
             } else {
-                SetWindowLongPtrW(window, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
-                None
+                Before::Solid
             };
+            // First of all, and refused where the rest would be too.
+            SetPropW(window, HIDDEN, Some(HANDLE(before.pack() as _)))?;
             let hidden = Self { window, before, ready: false };
+            let _ = RemovePropW(window, READY);
+            if ex as u32 & WS_EX_LAYERED.0 == 0 {
+                SetWindowLongPtrW(window, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+            }
             SetLayeredWindowAttributes(window, COLORREF(0), 0, LWA_ALPHA)?;
             Ok(hidden)
         }
     }
 }
 
-impl Drop for Hidden {
-    fn drop(&mut self) {
-        unsafe {
-            if let Some((key, alpha, flags)) = self.before {
-                let _ = SetLayeredWindowAttributes(self.window, key, alpha, flags);
-                return;
-            }
-            let _ = SetLayeredWindowAttributes(self.window, COLORREF(0), 255, LWA_ALPHA);
-            if self.ready && SetPropW(self.window, READY, Some(HANDLE(1 as _))).is_ok() {
-                return;
-            }
-            let ex = GetWindowLongPtrW(self.window, GWL_EXSTYLE);
-            SetWindowLongPtrW(self.window, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+/// Let a minimized window hide at once when it comes back, see `Hidden`.
+pub fn ready(window: HWND) {
+    unsafe {
+        let ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        if ex as u32 & WS_EX_LAYERED.0 == 0 && !moving(window.0 as isize) && SetPropW(window, READY, Some(HANDLE(1 as _))).is_ok() {
+            SetWindowLongPtrW(window, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+            let _ = SetLayeredWindowAttributes(window, COLORREF(0), 255, LWA_ALPHA);
         }
     }
 }
 
-/// Take back what keeps a minimized window ready.
+impl Drop for Hidden {
+    fn drop(&mut self) {
+        unsafe { self.before.restore(self.window, self.ready) };
+    }
+}
+
+/// Take back what keeps a minimized window ready, or hides it for no reason.
 pub fn forget(window: HWND) {
+    if moving(window.0 as isize) {
+        return;
+    }
     unsafe {
-        if MOVING.load(SeqCst) != window.0 as isize && !RemovePropW(window, READY).unwrap_or_default().is_invalid() {
-            let ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
-            SetWindowLongPtrW(window, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+        let hidden = GetPropW(window, HIDDEN);
+        if !hidden.is_invalid() {
+            log::info!("a window was left invisible");
+            Before::unpack(hidden.0 as isize).restore(window, false);
         }
+        if !RemovePropW(window, READY).unwrap_or_default().is_invalid() {
+            solid(window);
+        }
+    }
+}
+
+/// Whether nothing moves a window that is hidden.
+pub fn stray(window: HWND) -> bool {
+    !unsafe { GetPropW(window, HIDDEN) }.is_invalid() && !moving(window.0 as isize)
+}
+
+/// Bring back whatever an earlier RustPaper, or a crash, left invisible.
+pub fn repair() {
+    unsafe extern "system" fn each(window: HWND, _: LPARAM) -> BOOL {
+        unsafe {
+            let hidden = GetPropW(window, HIDDEN);
+            if !hidden.is_invalid() {
+                Before::unpack(hidden.0 as isize).restore(window, false);
+            }
+            if !RemovePropW(window, READY).unwrap_or_default().is_invalid() {
+                solid(window);
+            }
+        }
+        true.into()
+    }
+    unsafe {
+        let _ = EnumWindows(Some(each), LPARAM(0));
     }
 }
 
@@ -214,14 +348,34 @@ pub fn place(window: HWND) -> Option<Place> {
     (r.right - r.left > 40 && r.bottom - r.top > 40 && r.left > -30000).then_some(Place { seen: r, all, border })
 }
 
+/// Where a window that is minimized comes back.
+pub fn normal_place(window: HWND) -> Option<Place> {
+    let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+    unsafe { GetWindowPlacement(window, &mut p) }.ok()?;
+    let all = p.rcNormalPosition;
+    let info = |monitor| {
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let _ = unsafe { GetMonitorInfoW(monitor, &mut info) };
+        info
+    };
+    let m = info(unsafe { MonitorFromRect(&all, MONITOR_DEFAULTTONEAREST) });
+    // Maximized, or as large as a restored window is, without its border.
+    let seen = if p.showCmd == SW_SHOWMAXIMIZED.0 as u32 || p.flags.contains(WPF_RESTORETOMAXIMIZED) {
+        m.rcWork
+    } else {
+        // It counts from the corner of the work area.
+        let main = info(unsafe { MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY) });
+        let (x, y) = (main.rcWork.left - main.rcMonitor.left, main.rcWork.top - main.rcMonitor.top);
+        RECT { left: all.left + x, top: all.top + y, right: all.right + x, bottom: all.bottom + y }
+    };
+    (seen.right - seen.left > 40 && seen.bottom - seen.top > 40).then_some(Place { seen, all: seen, border: (0, 0) })
+}
+
 /// A part of the picture, what moves it, and how far down it belongs.
 type Strip = (Picture, IDCompositionVisual2, IDCompositionMatrixTransform, f32);
 
-/// The clear window everything moves in.
+/// The clear window one animation moves in.
 struct Stage {
-    device: ID3D11Device,
-    dwm: Dwm,
-    dev: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
     root: IDCompositionVisual2,
     over: HWND,
@@ -235,8 +389,55 @@ impl Drop for Stage {
     }
 }
 
-impl Stage {
+/// An animation under way.
+struct Act {
+    window: HWND,
+    what: Move,
+    motion: Flow,
+    stage: Stage,
+    strips: Vec<Strip>,
+    hidden: Option<Hidden>,
+    /// When it began, had it begun at the very start of the movement.
+    began: Instant,
+    length: Duration,
+    end: Instant,
+}
+
+impl Act {
+    /// How far into the taskbar the window is by now, from 0 to 1.
+    fn sunk(&self) -> f32 {
+        let t = (self.began.elapsed().as_secs_f32() / self.length.as_secs_f32()).min(1.0);
+        match self.what {
+            Move::Glide(_) => 0.0,
+            what => sunk(what, self.motion, t),
+        }
+    }
+}
+
+/// What all animations share.
+struct Shop {
+    device: ID3D11Device,
+    dwm: Dwm,
+    dev: IDCompositionDesktopDevice,
+    /// Stages nobody uses now.
+    spare: Vec<Stage>,
+}
+
+impl Shop {
     fn new() -> Result<Self> {
+        unsafe {
+            let device = crate::paint::device()?;
+            let dev: IDCompositionDesktopDevice = DCompositionCreateDevice3(&device.cast::<IDXGIDevice>()?)?;
+            let mut shop = Self { device, dwm: Dwm::get()?, dev, spare: Vec::new() };
+            shop.spare = vec![shop.stage()?, shop.stage()?];
+            Ok(shop)
+        }
+    }
+
+    fn stage(&mut self) -> Result<Stage> {
+        if let Some(s) = self.spare.pop() {
+            return Ok(s);
+        }
         unsafe {
             let me = GetModuleHandleW(None)?;
             RegisterClassW(&WNDCLASSW {
@@ -246,50 +447,95 @@ impl Stage {
             let over = CreateWindowExW(ex, w!("RustPaperGenie"), None, WS_POPUP, 0, 0, 1, 1, None, None, Some(me.into()), None)?;
             let _ = SetLayeredWindowAttributes(over, COLORREF(0), 255, LWA_ALPHA);
             unseen(over);
-            let device = crate::paint::device()?;
-            let dev: IDCompositionDesktopDevice = DCompositionCreateDevice3(&device.cast::<IDXGIDevice>()?)?;
-            let target = dev.CreateTargetForHwnd(over, true)?;
-            let root = dev.CreateVisual()?;
+            let target = self.dev.CreateTargetForHwnd(over, true)?;
+            let root = self.dev.CreateVisual()?;
             target.SetRoot(&root)?;
-            Ok(Self { device, dwm: Dwm::get()?, dev, _target: target, root, over })
+            Ok(Stage { _target: target, root, over })
         }
     }
 
-    /// How long it took to begin.
-    unsafe fn perform(&mut self, window: HWND, what: Move, speed: f32, motion: Flow, number: u32) -> Result<Duration> {
-        let mut strips = Vec::new();
-        let mut hidden = None;
-        let result = unsafe { self.show(window, what, speed, motion, number, &mut strips, &mut hidden) };
-        if let Some(h) = &mut hidden {
-            h.ready = matches!(what, Move::Pour(..)) && unsafe { IsIconic(window) }.as_bool();
+    /// Begin, taking over from `old`, which moved the same window.
+    fn start(&mut self, job: Job, old: Option<Act>) -> Result<Act> {
+        let window = HWND(job.window as _);
+        // A window that turns around goes on from where it is.
+        let sunk = old.as_ref().map(|a| a.sunk());
+        let stage = match self.stage() {
+            Ok(s) => s,
+            Err(e) => {
+                if let Some(o) = old {
+                    self.finish(o);
+                }
+                return Err(e);
+            }
+        };
+        let now = Instant::now();
+        let mut act =
+            Act { window, what: job.what, motion: job.motion, stage, strips: Vec::new(), hidden: None, began: now, length: Duration::ZERO, end: now };
+        let mut old = old;
+        if let Some(o) = &mut old {
+            act.hidden = o.hidden.take();
+        }
+        let result = unsafe { self.show(&mut act, job.speed, sunk) };
+        // Its picture goes once the new one is there.
+        if let Some(o) = old {
+            self.clear(o);
+        }
+        match result {
+            Ok(()) => Ok(act),
+            Err(e) => {
+                // Counted out by whoever asked.
+                act.hidden = None;
+                self.clear_stage(act.stage, act.strips);
+                Err(e)
+            }
+        }
+    }
+
+    /// The window is where it goes, or gone.
+    fn finish(&mut self, mut act: Act) {
+        if let Some(h) = &mut act.hidden {
+            h.ready = matches!(act.what, Move::Pour(..)) && unsafe { IsIconic(act.window) }.as_bool();
         }
         // The real one is back before its picture goes.
-        drop(hidden);
-        unsafe {
-            if result.is_ok() && !matches!(what, Move::Pour(..)) {
+        act.hidden = None;
+        if !matches!(act.what, Move::Pour(..)) {
+            unsafe {
                 let _ = DwmFlush();
             }
-            let _ = ShowWindow(self.over, SW_HIDE);
-            let _ = self.root.RemoveAllVisuals();
-            let _ = self.dev.Commit();
         }
-        result
+        self.clear(act);
     }
 
-    unsafe fn show(
-        &mut self, window: HWND, what: Move, speed: f32, motion: Flow, number: u32, strips: &mut Vec<Strip>, hidden: &mut Option<Hidden>,
-    ) -> Result<Duration> {
-        let began = Instant::now();
+    fn clear(&mut self, act: Act) {
+        done(act.window.0 as isize);
+        self.clear_stage(act.stage, act.strips);
+    }
+
+    fn clear_stage(&mut self, stage: Stage, strips: Vec<Strip>) {
+        unsafe {
+            let _ = ShowWindow(stage.over, SW_HIDE);
+            let _ = stage.root.RemoveAllVisuals();
+            let _ = self.dev.Commit();
+        }
+        drop(strips);
+        if self.spare.len() < 3 {
+            self.spare.push(stage);
+        }
+    }
+
+    unsafe fn show(&mut self, act: &mut Act, speed: f32, sunk_by: Option<f32>) -> Result<()> {
+        let (window, what, motion, over) = (act.window, act.what, act.motion, act.stage.over);
+        let asked = Instant::now();
         // In its new place it would flash up before it gets there.
-        if !matches!(what, Move::Pour(..)) {
-            *hidden = Some(Hidden::new(window)?);
+        if act.hidden.is_none() && !matches!(what, Move::Pour(..)) {
+            act.hidden = Some(Hidden::new(window)?);
         }
         let here = |not: Option<Place>| -> Result<Place> {
             loop {
                 if let Some(r) = place(window).filter(|r| Some(r.seen) != not.map(|n| n.seen)) {
                     return Ok(r);
                 }
-                ensure!(began.elapsed() < Duration::from_millis(80), "the window did not appear");
+                ensure!(asked.elapsed() < Duration::from_millis(80), "the window did not appear");
                 std::thread::sleep(Duration::from_millis(1));
             }
         };
@@ -320,68 +566,65 @@ impl Stage {
                 let (y0, y1) = (h * i / count, h * (i + 1) / count);
                 // They overlap a little, or lines show between them.
                 let more = if i + 1 < count { 2 } else { 0 };
-                let p = self.dwm.picture(self.over, window, RECT { left: x, top: y + y0, right: x + w, bottom: y + y1 + more }, &self.dev).context("no picture")?;
+                let p = self.dwm.picture(over, window, RECT { left: x, top: y + y0, right: x + w, bottom: y + y1 + more }, &self.dev).context("no picture")?;
                 let holder = self.dev.CreateVisual()?;
                 holder.AddVisual(&p.visual, true, None)?;
-                self.root.AddVisual(&holder, false, None)?;
+                act.stage.root.AddVisual(&holder, false, None)?;
                 let matrix = self.dev.CreateMatrixTransform()?;
                 holder.SetTransform(&matrix)?;
-                strips.push((p, holder, matrix, y0 as f32));
+                act.strips.push((p, holder, matrix, y0 as f32));
             }
             let local = |r: RECT| [r.left - m.left, r.top - m.top, r.right - m.left, r.bottom - m.top].map(|v| v as f32);
             let (from, to) = (local(from), local(to));
             let point = ((point.0 - m.left) as f32, (point.1 - m.top) as f32);
             let (w, h) = (w as f32, h as f32);
-            let length = LENGTH / speed;
+            let first = sunk_by.map_or(0.0, |s| resume(what, motion, s));
+            let length = LENGTH / speed * (1.0 - first);
+            let part = |t: f32| first + (1.0 - first) * t;
             // Scale and place of a strip at any time from 0 to 1.
             let path = |y: f32, t: f32| -> [f32; 4] {
+                let t = part(t);
                 if pours {
-                    let t = if let Move::Rise(_) = what { (1.0 - t).powi(2) } else { t };
-                    let (l, r, at) = row(y, t, from, point);
+                    let (l, r, at) = row(y, sunk(what, motion, t), from, point);
                     return [(r - l) / w, 1.0, l, at];
                 }
                 let [l, top, r, b] = match what {
                     Move::Glide(_) => glide(t, from, to),
-                    Move::Pour(..) => shrink(leave(t), from, point),
-                    Move::Rise(_) => shrink(1.0 - arrive(t), from, point),
+                    _ => shrink(sunk(what, motion, t), from, point),
                 };
                 [(r - l) / w, (b - top) / h, l, top]
             };
-            for (_, holder, matrix, y) in strips.iter() {
+            let fades = !pours && !matches!(what, Move::Glide(_));
+            let seen = |t: f32| 1.0 - smooth((sunk(what, motion, part(t)) - 0.3) / 0.7);
+            for (_, holder, matrix, y) in act.strips.iter() {
                 let at = path(*y, 0.0);
                 for (k, (row, column)) in ELEMENTS.into_iter().enumerate() {
                     matrix.SetMatrixElement2(row, column, at[k])?;
                 }
-                if let Move::Rise(_) = what {
-                    holder.cast::<IDCompositionVisual3>()?.SetOpacity2(if pours { 1.0 } else { 0.0 })?;
+                if fades {
+                    holder.cast::<IDCompositionVisual3>()?.SetOpacity2(seen(0.0))?;
                 }
             }
             self.dev.Commit()?;
-            let _ = SetWindowPos(self.over, Some(HWND_TOPMOST), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-            if hidden.is_none() {
-                *hidden = Hidden::new(window).ok();
+            let _ = SetWindowPos(over, Some(HWND_TOPMOST), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if act.hidden.is_none() {
+                act.hidden = Hidden::new(window).ok();
             }
-            for (_, holder, matrix, y) in strips.iter() {
+            for (_, holder, matrix, y) in act.strips.iter() {
                 for (k, (row, column)) in ELEMENTS.into_iter().enumerate() {
                     matrix.SetMatrixElement(row, column, &self.curve(length, |t| path(*y, t)[k])?)?;
                 }
-                let seen: Option<fn(f32) -> f32> = match what {
-                    Move::Pour(..) if !pours => Some(|t| 1.0 - smooth((t - 0.45) / 0.55)),
-                    Move::Rise(_) if !pours => Some(|t| smooth(t / 0.3)),
-                    _ => None,
-                };
-                if let Some(seen) = seen {
+                if fades {
                     holder.cast::<IDCompositionVisual3>()?.SetOpacity(&self.curve(length, seen)?)?;
                 }
             }
             self.dev.Commit()?;
-            let (ready, end) = (began.elapsed(), Instant::now() + Duration::from_secs_f32(length));
-            // Another window may want to move meanwhile.
-            while Instant::now() < end && NEWEST.load(SeqCst) == number {
-                std::thread::sleep(Duration::from_millis(4));
-            }
-            let _ = DwmFlush();
-            Ok(ready)
+            let now = Instant::now();
+            act.length = Duration::from_secs_f32(LENGTH / speed);
+            act.began = now.checked_sub(act.length.mul_f32(first)).unwrap_or(now);
+            // One picture later than the compositor, which begins at the next.
+            act.end = now + Duration::from_secs_f32(length) + Duration::from_millis(12);
+            Ok(())
         }
     }
 
@@ -415,10 +658,35 @@ fn arrive(t: f32) -> f32 {
     1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4)
 }
 
-/// Sets off gently and speeds away.
+/// Sets off at once and speeds away.
 fn leave(t: f32) -> f32 {
     let t = t.clamp(0.0, 1.0);
-    t * t * (2.2 - 1.2 * t)
+    t * (0.4 + 0.6 * t)
+}
+
+/// How far into the taskbar a window is at time `t` of its way, 0 to 1.
+fn sunk(what: Move, motion: Flow, t: f32) -> f32 {
+    match (what, motion) {
+        (Move::Rise(_), Flow::Genie) => (1.0 - t).powi(2),
+        (Move::Rise(_), Flow::Smooth) => 1.0 - arrive(t),
+        (_, Flow::Genie) => t,
+        (_, Flow::Smooth) => leave(t),
+    }
+}
+
+/// The time at which a window is that far.
+fn resume(what: Move, motion: Flow, far: f32) -> f32 {
+    if matches!(what, Move::Glide(_)) {
+        return 0.0;
+    }
+    let up = matches!(what, Move::Rise(_));
+    let (mut a, mut b) = (0.0, 1.0);
+    for _ in 0..16 {
+        let t = (a + b) / 2.0;
+        if (sunk(what, motion, t) < far) != up { a = t } else { b = t }
+    }
+    // Never all of it: something should be seen to move.
+    f32::min(a, 0.85)
 }
 
 /// A window on its way into the taskbar: 0 is in place, 1 is gone.
@@ -463,6 +731,24 @@ mod tests {
         assert_eq!(shrink(leave(0.0), from, (300.0, 1080.0)), from);
         let [l, t, r, b] = shrink(leave(1.0), from, (300.0, 1080.0));
         assert!(((l + r) / 2.0 - 300.0).abs() < 0.1 && (r - l - 2.0 * NECK).abs() < 0.1 && b == 1080.0 && t > 1000.0);
+    }
+
+    #[test]
+    fn turning_around_goes_on_from_there() {
+        for motion in [Flow::Smooth, Flow::Genie] {
+            for what in [Move::Rise((0, 0)), Move::Pour(Place { seen: RECT::default(), all: RECT::default(), border: (0, 0) }, (0, 0))] {
+                for far in [0.2, 0.5, 0.7] {
+                    assert!((sunk(what, motion, resume(what, motion, far)) - far).abs() < 0.01, "{what:?} {motion:?} {far}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn what_a_window_was_fits_on_it() {
+        for b in [Before::Solid, Before::Layered { key: 0xffeedd, alpha: 200, flags: 3 }] {
+            assert_eq!(Before::unpack(b.pack()), b);
+        }
     }
 
     #[test]

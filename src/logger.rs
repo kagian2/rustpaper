@@ -28,7 +28,10 @@ pub fn start() {
     if log::set_boxed_logger(Box::new(Logger { file, began: Instant::now() })).is_ok() {
         log::set_max_level(LevelFilter::Debug);
     }
-    std::panic::set_hook(Box::new(|info| log::error!("crashed: {info}")));
+    std::panic::set_hook(Box::new(|info| {
+        log::error!("crashed: {info}");
+        crate::genie::repair();
+    }));
 }
 
 impl Log for Logger {

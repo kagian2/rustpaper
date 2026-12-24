@@ -459,6 +459,10 @@ fn from_page(message: &str) -> Result<()> {
             return Ok(());
         }
         "autostart" => Cmd::Autostart(m["on"] == true),
+        "icons" => {
+            crate::platform::set_icons_left(m["left"] == true)?;
+            Cmd::Report
+        }
         "pause" => Cmd::Pause(None),
         "next" => Cmd::Next,
         "shop" => {

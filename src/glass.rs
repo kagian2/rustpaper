@@ -133,6 +133,21 @@ const SPARE: i32 = 40;
 struct Shape {
     size: (i32, i32),
     radius: f32,
+    /// From edge to edge of the screen, so only its top is an edge.
+    full: bool,
+    /// How much picture there is on the left and above. None from beyond the
+    /// screen: that is black, and blur would spread it into the pane.
+    spare: (i32, i32),
+}
+
+/// The part of the screen a pane at `at` shows.
+fn behind(at: RECT, screen: RECT) -> RECT {
+    RECT {
+        left: (at.left - SPARE).max(screen.left),
+        top: (at.top - SPARE).max(screen.top),
+        right: (at.right + SPARE).min(screen.right),
+        bottom: (at.bottom + SPARE).min(screen.bottom),
+    }
 }
 
 /// Shared by all panes; making it takes a fifth of a second.
@@ -168,6 +183,8 @@ struct Pane {
     at: RECT,
     /// Where the pictures are aimed: the place it comes to rest at.
     rest: RECT,
+    /// What is behind there.
+    from: RECT,
     without: Vec<isize>,
     shown: bool,
     /// Aiming again although nothing changed, see `SETTLE`.
@@ -182,7 +199,7 @@ impl Pane {
             let Workshop { dwm, device, dev } = shop.clone();
             let me = GetModuleHandleW(None)?;
             RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: me.into(), lpszClassName: w!("RustPaperGlass"), ..Default::default() });
-            let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
+            let ex = WS_EX_NOREDIRECTIONBITMAP | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
             let hwnd = CreateWindowExW(ex, w!("RustPaperGlass"), None, WS_POPUP, 0, 0, 1, 1, None, None, Some(me.into()), None)?;
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             unseen(hwnd);
@@ -207,7 +224,7 @@ impl Pane {
             root.AddVisual(&light, true, &glass)?;
             Ok(Self {
                 hwnd, dwm, dev, _target: target, live: None, inner, shift, edge, blur, canvas, shape: None,
-                at: RECT::default(), rest: RECT::default(), without: Vec::new(), shown: false, again: SETTLE.len(), since: Instant::now(),
+                at: RECT::default(), rest: RECT::default(), from: RECT::default(), without: Vec::new(), shown: false, again: SETTLE.len(), since: Instant::now(),
             })
         }
     }
@@ -220,12 +237,14 @@ impl Pane {
         }
     }
 
-    /// Put the pane at `at`, on its way to or from `rest`.
-    fn show(&mut self, at: RECT, rest: RECT, radius: f32, w: &Wish, without: Vec<isize>) -> Result<()> {
+    /// Put the pane at `at`, on its way to or from `rest` on `screen`.
+    /// A `radius` of `None` fills it from edge to edge.
+    fn show(&mut self, at: RECT, rest: RECT, screen: RECT, radius: Option<f32>, w: &Wish, without: Vec<isize>) -> Result<()> {
         let size = (at.right - at.left, at.bottom - at.top);
-        let shape = Shape { size, radius };
+        let from = behind(rest, screen);
+        let shape = Shape { size, radius: radius.unwrap_or(0.0), full: radius.is_none(), spare: (rest.left - from.left, rest.top - from.top) };
         let (moved, new) = (self.at != at, self.shape.as_ref() != Some(&(shape, w.look.clone(), w.color)));
-        let away = self.rest != rest;
+        let away = self.rest != rest || self.from != from;
         // A menu or a hint that opens in front only has to be left out too.
         let covered = self.without != without;
         unsafe {
@@ -233,7 +252,7 @@ impl Pane {
                 self.cut(shape, w).context("cut")?;
                 self.shape = Some((shape, w.look.clone(), w.color));
             }
-            (self.at, self.rest, self.without) = (at, rest, without);
+            (self.at, self.rest, self.from, self.without) = (at, rest, from, without);
             if moved || away || new || covered || self.due() {
                 // What to leave out only works once the compositor has shown the
                 // pane, which can take most of a second.
@@ -265,10 +284,9 @@ impl Pane {
     }
 
     unsafe fn aim(&mut self, fresh: bool) -> Result<()> {
-        let (at, size) = (self.rest, (self.at.right - self.at.left, self.at.bottom - self.at.top));
+        let from = self.from;
         let hidden: Vec<HWND> = self.without.iter().map(|h| HWND(*h as _)).collect();
-        let from = RECT { left: at.left - SPARE, top: at.top - SPARE, right: at.right + SPARE, bottom: at.bottom + SPARE };
-        let big = SIZE { cx: size.0 + 2 * SPARE, cy: size.1 + 2 * SPARE };
+        let big = SIZE { cx: from.right - from.left, cy: from.bottom - from.top };
         unsafe {
             // One that is already there does not turn to another place.
             let new = if fresh || self.live.is_none() {
@@ -295,7 +313,7 @@ impl Pane {
         let (w, h) = (s.size.0 as f32, s.size.1 as f32);
         unsafe {
             shape(&self.edge, [0.0, 0.0, w, h], s.radius)?;
-            self.inner.SetTransform2(&lens((w, h), wish.look.bend))?;
+            self.inner.SetTransform2(&lens((w, h), wish.look.bend, s.spare))?;
             self.blur.SetStandardDeviation2(0.6 + wish.look.frost.min(100) as f32 * 0.16)?;
         }
         let canvas = &mut self.canvas;
@@ -304,12 +322,24 @@ impl Pane {
         let tint = D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: wish.look.tint.min(100) as f32 / 100.0 };
         canvas.frame(|| unsafe {
             canvas.pill(rect(0.0, 0.0, w, h), s.radius, tint)?;
-            let line = |inset: f32, wide: f32, stops: &[(f32, f32)], to: Vector2| -> Result<()> {
+            let brush = |stops: &[(f32, f32)], to: Vector2| -> Result<ID2D1LinearGradientBrush> {
                 let stops: Vec<_> = stops.iter().map(|&(position, a)| D2D1_GRADIENT_STOP { position, color: faded(WHITE, a) }).collect();
                 let target: &ID2D1RenderTarget = &canvas.dc;
                 let stops = target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
                 let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: 0.0, Y: 0.0 }, endPoint: to };
-                let brush = target.CreateLinearGradientBrush(&ends, None, &stops)?;
+                Ok(target.CreateLinearGradientBrush(&ends, None, &stops)?)
+            };
+            if s.full {
+                let across = |y: f32, wide: f32, stops: &[(f32, f32)]| -> Result<()> {
+                    let brush = brush(stops, Vector2 { X: w, Y: 0.0 })?;
+                    canvas.dc.DrawLine(Vector2 { X: 0.0, Y: y }, Vector2 { X: w, Y: y }, &brush, wide, None);
+                    Ok(())
+                };
+                across(0.5, 1.0, &[(0.0, 0.42), (0.35, 0.24), (0.7, 0.2), (1.0, 0.34)])?;
+                return across(2.0, 2.0, &[(0.0, 0.08), (1.0, 0.06)]);
+            }
+            let line = |inset: f32, wide: f32, stops: &[(f32, f32)], to: Vector2| -> Result<()> {
+                let brush = brush(stops, to)?;
                 let r = (s.radius - inset).max(0.0);
                 let shape = D2D1_ROUNDED_RECT { rect: rect(inset, inset, w - 2.0 * inset, h - 2.0 * inset), radiusX: r, radiusY: r };
                 canvas.dc.DrawRoundedRectangle(&shape, &brush, wide, None);
@@ -351,12 +381,12 @@ fn shape(c: &IDCompositionRectangleClip, [l, t, r, b]: [f32; 4], round: f32) -> 
 
 /// How the picture lies in the pane: a little larger than what is behind, as
 /// under a lens.
-fn lens((w, h): (f32, f32), bend: u32) -> Matrix3x2 {
+fn lens((w, h): (f32, f32), bend: u32, spare: (i32, i32)) -> Matrix3x2 {
     let k = 1.0 + 0.35 * bend.min(100) as f32 / 100.0;
-    let (cx, cy, spare) = (w / 2.0, h / 2.0, SPARE as f32);
+    let (cx, cy) = (w / 2.0, h / 2.0);
     // Along its length a bar would show things far from where they are.
     let kx = 1.0 + (k - 1.0) * (h / w).min(1.0);
-    Matrix3x2 { M11: kx, M12: 0.0, M21: 0.0, M22: k, M31: cx - kx * (cx + spare), M32: cy - k * (cy + spare) }
+    Matrix3x2 { M11: kx, M12: 0.0, M21: 0.0, M22: k, M31: cx - kx * (cx + spare.0 as f32), M32: cy - k * (cy + spare.1 as f32) }
 }
 
 #[repr(C)]
@@ -382,8 +412,14 @@ thread_local! {
     static DIRTY: Cell<bool> = const { Cell::new(false) };
 }
 
-unsafe extern "system" fn event(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
-    if object == OBJID_WINDOW.0 && child == 0 && is_bar(hwnd) {
+unsafe extern "system" fn event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
+    let matters = match event {
+        EVENT_SYSTEM_FOREGROUND => true,
+        // Some window went above or below others.
+        EVENT_OBJECT_REORDER => hwnd == unsafe { GetDesktopWindow() },
+        _ => object == OBJID_WINDOW.0 && child == 0 && is_bar(hwnd),
+    };
+    if matters {
         DIRTY.set(true);
     }
 }
@@ -404,8 +440,18 @@ fn bars() -> Vec<HWND> {
     all
 }
 
-fn hook(event_: u32, process: u32) -> HWINEVENTHOOK {
-    unsafe { SetWinEventHook(event_, event_, None, Some(event), process, 0, WINEVENT_OUTOFCONTEXT) }
+fn hook(from: u32, to: u32, process: u32) -> HWINEVENTHOOK {
+    // Our own changes to the order are no news.
+    unsafe { SetWinEventHook(from, to, None, Some(event), process, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) }
+}
+
+/// Whether something else is where the middle of a taskbar is, as a game in
+/// full screen is.
+fn covered(bar: HWND, r: RECT) -> bool {
+    unsafe {
+        let top = GetWindowLongPtrW(bar, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
+        !top && GetAncestor(WindowFromPoint(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }), GA_ROOT) != bar
+    }
 }
 
 /// Whether Windows draws the title bar of this window, and not the app.
@@ -500,17 +546,18 @@ impl Glass {
                 let m = info.rcMonitor;
                 let seen = r.bottom.min(m.bottom) - r.top.max(m.top);
                 // Hidden by itself, all but a thin line of it.
-                if !there || seen < 8 {
+                if !there || seen < 8 || covered(bar, r) {
                     pane.hide();
                     continue;
                 }
                 let scale = GetDpiForWindow(bar).max(96) as f32 / 96.0;
                 let (x, y) = ((margin as f32 * 2.0 * scale) as i32, (margin as f32 / 2.0 * scale) as i32);
                 let at = RECT { left: r.left + x, top: r.top + y, right: r.right - x, bottom: r.bottom - y };
-                let radius = (radius as f32 * scale).min((at.bottom - at.top) as f32 / 2.0);
+                let radius = (margin > 0).then(|| (radius as f32 * scale).min((at.bottom - at.top) as f32 / 2.0));
                 let up = (r.bottom - m.bottom).max(0) - (m.top - r.top).max(0);
                 let rest = RECT { top: at.top - up, bottom: at.bottom - up, ..at };
-                pane.show(at, rest, radius, w, vec![key, pane.hwnd.0 as isize])?;
+                pane.show(at, rest, m, radius, w, vec![key, pane.hwnd.0 as isize])?;
+                // Directly below the bar, whatever comes to the front.
                 if GetWindow(bar, GW_HWNDNEXT).ok() != Some(pane.hwnd) {
                     let _ = SetWindowPos(pane.hwnd, Some(bar), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
@@ -540,7 +587,14 @@ fn run() {
             if on {
                 let explorer = bars().first().map_or(0, |b| process(*b));
                 if hooks.as_ref().map(|h| h.0) != Some(explorer) {
-                    let all = if explorer == 0 { vec![] } else { vec![hook(EVENT_OBJECT_LOCATIONCHANGE, explorer)] };
+                    let mut all = vec![
+                        hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0),
+                        hook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, 0),
+                    ];
+                    if explorer != 0 {
+                        all.push(hook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, explorer));
+                        all.push(hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, explorer));
+                    }
                     hooks = Some((explorer, Hooks(all)));
                 }
             } else {
@@ -554,7 +608,8 @@ fn run() {
             }
             let wait = match on {
                 true if g.settling() => 30,
-                true => 200,
+                // Events tell everything; this is only to be sure.
+                true => 4000,
                 false => u32::MAX,
             };
             let until = Instant::now() + std::time::Duration::from_millis(wait as u64);
@@ -568,8 +623,6 @@ fn run() {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_WISH {
                         g.failed = false;
-                    }
-                    if msg.message == WM_WISH {
                         DIRTY.set(true);
                     }
                     DispatchMessageW(&msg);
@@ -590,11 +643,21 @@ mod tests {
     #[test]
     fn a_lens_grows_from_the_middle() {
         let at = |m: Matrix3x2, y: f32| y * m.M22 + m.M32;
-        let (flat, bent) = (lens((800.0, 48.0), 0), lens((800.0, 48.0), 100));
+        let (flat, bent) = (lens((800.0, 48.0), 0, (SPARE, SPARE)), lens((800.0, 48.0), 100, (SPARE, SPARE)));
         assert_eq!((at(flat, SPARE as f32), at(flat, SPARE as f32 + 48.0)), (0.0, 48.0));
         assert!((at(bent, SPARE as f32 + 24.0) - 24.0).abs() < 1e-3 && at(bent, SPARE as f32) < -4.0);
         // It still covers the whole pane.
         assert!(at(bent, 0.0) < 0.0 && at(bent, 48.0 + 2.0 * SPARE as f32) > 48.0);
+    }
+
+    #[test]
+    fn nothing_from_beyond_the_screen() {
+        let screen = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let from = behind(RECT { left: 0, top: 1032, right: 1920, bottom: 1080 }, screen);
+        assert_eq!(from, RECT { left: 0, top: 1032 - SPARE, right: 1920, bottom: 1080 });
+        // At the bottom edge the picture still reaches the end of the pane.
+        let m = lens((1920.0, 48.0), 100, (0, SPARE));
+        assert!((48 + SPARE) as f32 * m.M22 + m.M32 >= 48.0 && m.M31 <= 0.0);
     }
 
     /// A stand-in taskbar slides in at the bottom of the monitor at `RP_AT`
@@ -613,7 +676,7 @@ mod tests {
             let bar = CreateWindowExW(ex, w!("Shell_SecondaryTrayWnd"), None, WS_POPUP, x, end - 2, wide, 48, None, None, Some(me.into()), None).unwrap();
             let _ = SetLayeredWindowAttributes(bar, COLORREF(0), 1, LWA_ALPHA);
             let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
-            let w = Wish { bar: Some((5, 22)), color: [40, 30, 30], look: config::Glass::default() };
+            let w = Wish { bar: Some(std::env::var("RP_FLOAT").map_or((0, 0), |_| (5, 22))), color: [40, 30, 30], look: config::Glass::default() };
             let mut g = Glass::default();
             let mut slide = |from: i32, to: i32, hold: u64| {
                 let start = Instant::now();
