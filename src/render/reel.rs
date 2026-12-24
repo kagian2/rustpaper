@@ -60,6 +60,8 @@ struct Inbox {
     fresh: bool,
     /// Where the round before this one began.
     before: f64,
+    /// The time of the first picture, which is not always 0.
+    start: f64,
     /// Pictures before this only lead up to the place to continue from.
     from: f64,
     /// The picture's size or colors changed.
@@ -79,10 +81,14 @@ impl IMFSourceReaderCallback_Impl for Arrivals_Impl {
         }
         i.changed |= flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32 != 0;
         if let Some(s) = sample.as_ref() {
-            if std::mem::take(&mut i.fresh) {
-                i.round -= time as f64 / 1e7;
+            let time = time as f64 / 1e7;
+            if i.end == 0.0 && i.from == 0.0 {
+                i.start = time;
             }
-            let at = i.round + time as f64 / 1e7;
+            if std::mem::take(&mut i.fresh) {
+                (i.round, i.start) = (i.round - time, time);
+            }
+            let at = i.round + time;
             let length = unsafe { s.GetSampleDuration() }.unwrap_or(333_333) as f64 / 1e7;
             i.end = i.end.max(at + length);
             if at + length > i.from {
@@ -312,6 +318,11 @@ impl Reel {
         let at = self.now.borrow().as_ref().map_or(0.0, |s| s.at);
         let i = self.inbox.lock().unwrap();
         at - if at >= i.round { i.round } else { i.before }
+    }
+
+    /// The time the file gives its first picture.
+    pub fn start(&self) -> f64 {
+        self.inbox.lock().unwrap().start
     }
 
     /// Film time of the next picture, once there is one.

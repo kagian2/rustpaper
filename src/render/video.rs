@@ -330,7 +330,8 @@ impl Video {
             let want = fit::Want { film: self.path.clone(), from, size: self.full(from), fps: self.fps };
             fit::want(self.id, (self.file == self.path).then_some(want));
         }
-        let at = r.position();
+        // Copies count from their first picture on.
+        let at = r.position() - r.start();
         let Some((file, reel)) = &mut self.coming else { return Ok(false) };
         let Some(new) = reel else {
             // Early in the film, so the end does not come in between.
@@ -631,6 +632,45 @@ mod tests {
                 (cpu() - before) / secs * 100.0, (b.0 - a.0) as f64 / secs, (b.1 - a.1) as f64 / secs, b.2 - a.2, b.3 * 1000.0
             );
         }
+    }
+
+    /// The same picture of `RP_FILM` from the media engine, from the reel and
+    /// from the copy `RP_COPY`: how alike they are, and saved to `RP_SHOTS`.
+    #[test]
+    #[ignore]
+    fn all_ways_look_the_same() {
+        use windows::Win32::Graphics::Direct3D11::{ID3D11RenderTargetView, ID3D11Texture2D};
+        let var = |k: &str| PathBuf::from(std::env::var(k).unwrap());
+        let (film, size) = (var("RP_FILM"), (2560, 1440));
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap() };
+        let gpu = Gpu::new().unwrap();
+        let texture = |t: &ID3D11RenderTargetView| unsafe { t.GetResource().unwrap().cast::<ID3D11Texture2D>().unwrap() };
+        let all = RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 };
+        let d = Decoder::new(&gpu.video, &film, 0.0).unwrap();
+        while !d.tick().unwrap() {
+            std::thread::sleep(ASK);
+        }
+        let part = MFVideoNormalizedRect { left: 0.0, top: 0.0, right: 1.0, bottom: 1.0 };
+        let old = gpu.offscreen(size.0, size.1, |t| unsafe {
+            d.engine.TransferVideoFrame(&texture(t), Some(&part), &all, None).unwrap();
+        }).unwrap();
+        for file in [film, var("RP_COPY")] {
+            let r = Reel::get(&gpu.video, &file, 0.0).unwrap();
+            r.play(1, Some(true));
+            while r.tick(0.001).unwrap() == 0 {
+                std::thread::sleep(ASK);
+            }
+            let s = r.shape();
+            let src = RECT { left: 0, top: 0, right: s.size.0 as i32, bottom: s.size.1 as i32 };
+            let mut p = Projector::new(&gpu, s, size, DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709).unwrap();
+            let new = gpu.offscreen(size.0, size.1, |t| {
+                r.picture(|x, layer| p.show(x, layer, src, all, &texture(t), 0)).unwrap();
+            }).unwrap();
+            println!("{:.3} against {:.3}, {}: {:.1} dB", r.at(), d.at.get(), file.display(), fit::likeness(&old, &new));
+            let name = file.file_stem().unwrap().to_string_lossy().into_owned() + "-seen.png";
+            new.save(var("RP_SHOTS").join(name)).unwrap();
+        }
+        old.save(var("RP_SHOTS").join("engine-seen.png")).unwrap();
     }
 
     #[test]

@@ -10,7 +10,7 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     sync::{
-        Condvar, Mutex,
+        Condvar, LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
     },
     time::{Duration, SystemTime},
@@ -36,8 +36,10 @@ use crate::{
 
 /// Room for the copies; the ones not used for longest go first.
 const ROOM: u64 = 3 << 30;
-/// Nobody touched the PC for this long.
-const IDLE: Duration = Duration::from_secs(60);
+/// Nobody touched the PC for this many seconds. Tests, which share it with
+/// somebody, say how many with `RUSTPAPER_IDLE`.
+static IDLE: LazyLock<u32> =
+    LazyLock::new(|| std::env::var("RUSTPAPER_IDLE").ok().and_then(|s| s.parse().ok()).unwrap_or(60));
 /// Copies with more than this share of the pixels are not worth it.
 const WORTH: f64 = 0.7;
 
@@ -167,7 +169,7 @@ fn quiet() -> bool {
         windows::Win32::System::SystemInformation::GetTickCount().wrapping_sub(last.dwTime)
     };
     let monitors: Vec<_> = platform::monitors().iter().map(|m| m.rect).collect();
-    idle as u128 >= IDLE.as_millis()
+    idle >= *IDLE * 1000
         && platform::power_source() != PowerSource::Battery
         && !platform::fullscreen_app(&monitors)
         && !platform::game_in_front()
@@ -309,18 +311,44 @@ pub fn work(args: &[&str]) -> Result<()> {
 
 const FIRST: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
-/// The next picture and its time, None at the end.
-fn next(r: &IMFSourceReader) -> Result<Option<(IMFSample, i64)>> {
-    loop {
-        let (mut flags, mut time, mut sample) = (0, 0, None);
-        unsafe { r.ReadSample(FIRST, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))? };
-        if let Some(s) = sample {
-            return Ok(Some((s, time)));
+/// A film read from start to end.
+struct Film {
+    reader: IMFSourceReader,
+    kind: IMFMediaType,
+    /// Decoders tell where the picture really is with the first one.
+    shape: reel::Shape,
+    first: Option<(IMFSample, i64)>,
+}
+
+impl Film {
+    fn open(gpu: &Gpu, path: &Path) -> Result<Self> {
+        let reader = reel::reader(&gpu.video, path, None)?;
+        let first = Self::read(&reader, true)?;
+        ensure!(first.is_some(), "the film has no pictures");
+        let kind = unsafe { reader.GetCurrentMediaType(FIRST)? };
+        let shape = reel::shape(&kind)?;
+        Ok(Self { reader, kind, shape, first })
+    }
+
+    fn read(r: &IMFSourceReader, begins: bool) -> Result<Option<(IMFSample, i64)>> {
+        loop {
+            let (mut flags, mut time, mut sample) = (0, 0, None);
+            unsafe { r.ReadSample(FIRST, 0, None, Some(&mut flags), Some(&mut time), Some(&mut sample))? };
+            let has = |f: MF_SOURCE_READER_FLAG| flags & f.0 as u32 != 0;
+            ensure!(!has(MF_SOURCE_READERF_ERROR), "the film is damaged");
+            ensure!(begins || !has(MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED), "a film that changes its size");
+            if let Some(s) = sample {
+                return Ok(Some((s, time)));
+            }
+            if has(MF_SOURCE_READERF_ENDOFSTREAM) {
+                return Ok(None);
+            }
         }
-        if flags & MF_SOURCE_READERF_ENDOFSTREAM.0 as u32 != 0 {
-            return Ok(None);
-        }
-        ensure!(flags & MF_SOURCE_READERF_ERROR.0 as u32 == 0, "the film is damaged");
+    }
+
+    /// The next picture and its time, None at the end.
+    fn next(&mut self) -> Result<Option<(IMFSample, i64)>> {
+        if self.first.is_some() { Ok(self.first.take()) } else { Self::read(&self.reader, false) }
     }
 }
 
@@ -336,9 +364,8 @@ fn full((w, h): Size) -> RECT {
 /// Returns the times of the pictures that went into the copy.
 fn encode(gpu: &Gpu, film: &Path, to: &Path, size: Size, fps: u32) -> Result<Vec<i64>> {
     unsafe {
-        let r = reel::reader(&gpu.video, film, None)?;
-        let from = r.GetCurrentMediaType(FIRST)?;
-        let shape = reel::shape(&from)?;
+        let mut film = Film::open(gpu, film)?;
+        let (from, shape) = (film.kind.clone(), film.shape);
         let pair = |a: u32, b: u32| (a as u64) << 32 | b as u64;
         let rate = from.GetUINT64(&MF_MT_FRAME_RATE).unwrap_or(pair(30, 1));
         let speed = ((rate >> 32) as f64 / (rate as u32).max(1) as f64).clamp(1.0, 240.0);
@@ -425,7 +452,7 @@ fn encode(gpu: &Gpu, film: &Path, to: &Path, size: Size, fps: u32) -> Result<Vec
         // Written once the next one is known, as it lasts until then.
         let mut held: Option<(IMFSample, i64)> = None;
         let mut end = 0;
-        while let Some((s, time)) = next(&r)? {
+        while let Some((s, time)) = film.next()? {
             end = time + length as i64;
             if kept.last().is_some_and(|&was| (time - was) as f64 <= step) {
                 continue;
@@ -448,7 +475,7 @@ fn encode(gpu: &Gpu, film: &Path, to: &Path, size: Size, fps: u32) -> Result<Vec
                 h.SetSampleDuration(time - was)?;
                 writer.WriteSample(stream, &h).context("encoding")?;
             }
-            held.as_ref().unwrap().0.SetSampleTime(time)?;
+            held.as_ref().unwrap().0.SetSampleTime(time - kept.first().unwrap_or(&time))?;
             kept.push(time);
         }
         let (h, was) = held.context("the film has no pictures")?;
@@ -463,24 +490,18 @@ fn encode(gpu: &Gpu, film: &Path, to: &Path, size: Size, fps: u32) -> Result<Vec
 /// Look at pictures of both: a driver may do anything, but nobody should see
 /// a difference.
 fn compare(gpu: &Gpu, film: &Path, copy: &Path, size: Size, kept: &[i64]) -> Result<()> {
-    let open = |p: &Path| -> Result<_> {
-        let r = reel::reader(&gpu.video, p, None)?;
-        let shape = reel::shape(&unsafe { r.GetCurrentMediaType(FIRST)? })?;
-        Ok((r, shape))
-    };
-    let ((a, from), (b, to)) = (open(film)?, open(copy)?);
+    let (mut a, mut b) = (Film::open(gpu, film)?, Film::open(gpu, copy)?);
+    let (from, to) = (a.shape, b.shape);
     ensure!((to.size, to.colors) == (size, from.colors), "the copy came out as {to:?}, from {from:?}");
     let mut paint = Projector::new(gpu, from, size, from.colors)?;
     let mut again = Projector::new(gpu, to, size, from.colors)?;
     let every = (kept.len() / 8).max(1);
     let (mut worst, mut count) = (f64::MAX, 0);
-    let mut start = None;
-    while let Some((s, time)) = next(&b)? {
-        let first = *start.get_or_insert(time);
+    while let Some((s, time)) = b.next()? {
         let Some(&wanted) = kept.get(count) else { bail!("the copy has too many pictures") };
-        ensure!((time - first - (wanted - kept[0])).abs() < 20_000, "a picture at the wrong time");
+        ensure!((time - (wanted - kept[0])).abs() < 20_000, "a picture at the wrong time");
         let original = loop {
-            let (s, t) = next(&a)?.context("the copy is longer than the film")?;
+            let (s, t) = a.next()?.context("the copy is longer than the film")?;
             if t == wanted {
                 break s;
             }
@@ -504,7 +525,7 @@ fn compare(gpu: &Gpu, film: &Path, copy: &Path, size: Size, kept: &[i64]) -> Res
 }
 
 /// Peak signal to noise, in dB. Above 40 nobody can tell.
-fn likeness(a: &[u8], b: &[u8]) -> f64 {
+pub fn likeness(a: &[u8], b: &[u8]) -> f64 {
     let sum: u64 = a.iter().zip(b).map(|(x, y)| (x.abs_diff(*y) as u64).pow(2)).sum();
     10.0 * (255.0 * 255.0 * a.len() as f64 / sum.max(1) as f64).log10()
 }
