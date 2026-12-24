@@ -179,6 +179,12 @@ pub fn game_in_front() -> bool {
     }
 }
 
+/// A game has the screen for itself, so nothing can be shown above it. Asks
+/// another program, which may take a while. False for borderless games.
+pub fn exclusive_game() -> bool {
+    unsafe { matches!(SHQueryUserNotificationState(), Ok(QUNS_RUNNING_D3D_FULL_SCREEN)) }
+}
+
 /// The weather and news button sits at the left end of the taskbar.
 pub fn widgets_left() -> bool {
     advanced(w!("TaskbarDa"), 1) != 0

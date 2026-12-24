@@ -74,6 +74,11 @@ impl Layer {
         }
     }
 
+    pub fn resize(&mut self, (w, h): (u32, u32)) -> Result<()> {
+        self.size = (w as f32, h as f32);
+        self.canvas.resize((w, h))
+    }
+
     /// Shrunk by `k` around the middle, `down` pixels lower, and see-through.
     pub fn pose(&self, k: f32, down: f32, alpha: f32) -> Result<()> {
         let (w, h) = self.size;
