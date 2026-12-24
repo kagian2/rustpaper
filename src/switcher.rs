@@ -324,7 +324,9 @@ impl Item {
 }
 
 struct Shown {
-    // Dropped in this order: pictures that outlive the layer can crash.
+    // Dropped in this order: what outlives the layer crashes.
+    /// Names and icons, which only change when an icon arrives.
+    names: Option<ID2D1CommandList>,
     items: Vec<Item>,
     /// What it took the place of, until that is off the screen.
     gone: Vec<Item>,
@@ -332,8 +334,6 @@ struct Shown {
     cards: Vec<Card>,
     scale: f32,
     size: (i32, i32),
-    /// Names and icons, which only change when an icon arrives.
-    names: Option<ID2D1CommandList>,
     /// Where the light around the chosen card is.
     ring: [Spring; 4],
     seen: Spring,
@@ -865,6 +865,19 @@ mod tests {
             assert!(s.items.iter().all(|i| i.picture.is_some()));
             let dir = std::path::PathBuf::from(std::env::var("RP_SHOTS").unwrap());
             s.layer.canvas.snapshot().unwrap().save(dir.join("switcher.png")).unwrap();
+            // Made anew while open, and taken apart: once a crash.
+            let icon = Icon { px: vec![200; 32 * 32 * 4], w: 32, h: 32 };
+            ICONS.lock().unwrap().1.insert(("test".into(), SMALL), icon);
+            ICONS.lock().unwrap().0.extend(all.iter().map(|h| (h.0 as isize, "test".to_string())));
+            for i in 0..40 {
+                let mut n = Shown::new(paint::warm(&mut kept).unwrap(), hwnd, &all[i % 2..], screen(all[0]), 0, &Default::default(), Some(s)).unwrap();
+                n.step(0.0, 1).unwrap();
+                assert!(n.load_icons());
+                while n.step(1.0 / 60.0, 1).unwrap() {}
+                drop(n);
+                s = Shown::new(paint::warm(&mut kept).unwrap(), hwnd, &all, screen(all[0]), 0, &Default::default(), None).unwrap();
+                s.step(0.0, 0).unwrap();
+            }
         }
     }
 
