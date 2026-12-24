@@ -1,10 +1,14 @@
-//! Liquid glass behind the taskbar and on title bars.
+//! Liquid glass behind the taskbar.
 //!
 //! The desktop compositor can give us a live picture of everything behind a
-//! window. A pane shows that picture several times, each one cut a little
-//! smaller and stretched a little less, which bends it towards the edges like
-//! thick glass. The compositor does all of this by itself: nothing is captured
-//! and no frame is drawn here unless a pane changes its size.
+//! window. A pane shows that picture a little larger and frosted, with light on
+//! its edge. The compositor does all of this by itself: nothing is captured and
+//! no frame is drawn here unless a pane changes its size.
+//!
+//! Every live picture makes the compositor draw the desktop once more at each
+//! refresh. With ten of them, for a lens that bends towards its edges, a fast
+//! screen lost most of its refreshes, so there is one, and only while the bar
+//! is in sight. Title bars use what Windows has for them, see `shell`.
 
 use std::time::Instant;
 use std::{
@@ -26,17 +30,12 @@ use windows::Win32::{
 use windows_core::{HRESULT, Interface, PCSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::{colors::Rgb, config, genie, paint::{self, Canvas, WHITE, faded, rect}, platform::{self, class_name}, shell};
-
-/// What title bars are painted with below the glass; the glass shows only
-/// what is brighter, which is their text and buttons.
-pub const TITLE: Rgb = [14, 14, 16];
+use crate::{colors::Rgb, config, paint::{self, Canvas, WHITE, faded, rect}, platform::{self, class_name}};
 
 #[derive(Clone, PartialEq)]
 pub struct Wish {
     /// Space around the taskbar and its corners.
     pub bar: Option<(u32, u32)>,
-    pub titles: bool,
     pub color: Rgb,
     pub look: config::Glass,
 }
@@ -44,26 +43,15 @@ pub struct Wish {
 static WISH: Mutex<Option<Wish>> = Mutex::new(None);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 const WM_WISH: u32 = WM_APP + 30;
-const WM_WAKE: u32 = WM_APP + 31;
 /// When a new picture is aimed again, in milliseconds after the first time.
 const SETTLE: [u64; 5] = [40, 120, 300, 700, 1300];
-
-/// A window starts or ends an animation: its title goes, or comes back.
-pub fn wake() {
-    let id = THREAD.load(SeqCst);
-    if id != 0 {
-        unsafe {
-            let _ = PostThreadMessageW(id, WM_WAKE, WPARAM(0), LPARAM(0));
-        }
-    }
-}
 
 pub fn wish(new: Wish) {
     let mut now = WISH.lock().unwrap();
     if now.as_ref() == Some(&new) {
         return;
     }
-    let on = new.bar.is_some() || new.titles;
+    let on = new.bar.is_some();
     *now = Some(new);
     drop(now);
     match THREAD.load(SeqCst) {
@@ -138,24 +126,13 @@ impl Drop for Picture {
     }
 }
 
-const RINGS: usize = 10;
 /// Taken into the picture on each side, so blur has something to reach for.
 const SPARE: i32 = 40;
 
-struct Ring {
-    live: Option<Picture>,
-    /// Moves the picture when the pane is not where it was aimed for.
-    shift: IDCompositionVisual2,
-    inner: IDCompositionVisual2,
-    clip: IDCompositionRectangleClip,
-}
-
-/// Which corners are round: the whole shape, or only its top.
 #[derive(Clone, Copy, PartialEq)]
 struct Shape {
     size: (i32, i32),
     radius: f32,
-    top_only: bool,
 }
 
 /// Shared by all panes; making it takes a fifth of a second.
@@ -179,15 +156,14 @@ struct Pane {
     dwm: Dwm,
     dev: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
-    root: IDCompositionVisual2,
-    rings: Vec<Ring>,
+    live: Option<Picture>,
+    inner: IDCompositionVisual2,
+    /// Moves the picture when the pane is not where it was aimed for.
+    shift: IDCompositionVisual2,
     /// Cuts the glass out, and frosts all of it at once.
     edge: IDCompositionRectangleClip,
     blur: IDCompositionGaussianBlurEffect,
     canvas: Canvas,
-    light: IDCompositionVisual2,
-    /// The title bar whose text shows on the glass.
-    text: Option<(HWND, RECT, Picture, IDCompositionVisual2)>,
     shape: Option<(Shape, config::Glass, Rgb)>,
     at: RECT,
     /// Where the pictures are aimed: the place it comes to rest at.
@@ -223,23 +199,14 @@ impl Pane {
             soft.SetEffect(&blur.cast::<IDCompositionEffect>()?)?;
             glass.AddVisual(&soft, true, None)?;
             root.AddVisual(&glass, true, None)?;
-            let mut rings = Vec::new();
-            let mut last: Option<IDCompositionVisual> = None;
-            for _ in 0..RINGS {
-                let (outer, inner, shift) = (dev.CreateVisual()?, dev.CreateVisual()?, dev.CreateVisual()?);
-                inner.AddVisual(&shift, true, None)?;
-                let clip = make3.CreateRectangleClip()?;
-                outer.SetClip(&clip)?;
-                outer.AddVisual(&inner, true, None)?;
-                soft.AddVisual(&outer, true, last.as_ref())?;
-                last = Some(outer.cast()?);
-                rings.push(Ring { live: None, inner, shift, clip });
-            }
+            let (inner, shift) = (dev.CreateVisual()?, dev.CreateVisual()?);
+            inner.AddVisual(&shift, true, None)?;
+            soft.AddVisual(&inner, true, None)?;
             let light = dev.CreateVisual()?;
             light.SetContent(canvas.swap())?;
             root.AddVisual(&light, true, &glass)?;
             Ok(Self {
-                hwnd, dwm, dev, _target: target, root, rings, edge, blur, canvas, light, text: None, shape: None,
+                hwnd, dwm, dev, _target: target, live: None, inner, shift, edge, blur, canvas, shape: None,
                 at: RECT::default(), rest: RECT::default(), without: Vec::new(), shown: false, again: SETTLE.len(), since: Instant::now(),
             })
         }
@@ -254,35 +221,30 @@ impl Pane {
     }
 
     /// Put the pane at `at`, on its way to or from `rest`.
-    fn show(&mut self, at: RECT, rest: RECT, radius: f32, title: Option<HWND>, w: &Wish, without: Vec<isize>) -> Result<()> {
+    fn show(&mut self, at: RECT, rest: RECT, radius: f32, w: &Wish, without: Vec<isize>) -> Result<()> {
         let size = (at.right - at.left, at.bottom - at.top);
-        let shape = Shape { size, radius, top_only: title.is_some() };
-        let (moved, new) = (self.at != at,  self.shape.as_ref() != Some(&(shape, w.look.clone(), w.color)));
-        let away = self.rest != rest || self.without != without;
+        let shape = Shape { size, radius };
+        let (moved, new) = (self.at != at, self.shape.as_ref() != Some(&(shape, w.look.clone(), w.color)));
+        let away = self.rest != rest;
+        // A menu or a hint that opens in front only has to be left out too.
+        let covered = self.without != without;
         unsafe {
             if new {
                 self.cut(shape, w).context("cut")?;
                 self.shape = Some((shape, w.look.clone(), w.color));
             }
-            let old = self.text.as_ref().map(|t| (t.0, t.1.right - t.1.left, t.1.bottom - t.1.top));
-            let relabel = old != title.map(|t| (t, size.0, size.1));
             (self.at, self.rest, self.without) = (at, rest, without);
-            if relabel {
-                self.label(title)?;
-            }
-            if moved || away || new || relabel || self.due() {
+            if moved || away || new || covered || self.due() {
                 // What to leave out only works once the compositor has shown the
                 // pane, which can take most of a second.
-                let fresh = away || new || relabel;
+                let fresh = away || new;
                 // Aiming is slow, so not while it slides.
-                if fresh || !moved && self.due() {
-                    (self.again, self.since) = if fresh { (0, Instant::now()) } else { (self.again + 1, self.since) };
+                if fresh || !moved && (covered || self.due()) {
+                    (self.again, self.since) = if fresh || covered { (0, Instant::now()) } else { (self.again + 1, self.since) };
                     self.aim(fresh)?;
                 }
-                for r in &self.rings {
-                    r.shift.SetOffsetX2((rest.left - at.left) as f32)?;
-                    r.shift.SetOffsetY2((rest.top - at.top) as f32)?;
-                }
+                self.shift.SetOffsetX2((rest.left - at.left) as f32)?;
+                self.shift.SetOffsetY2((rest.top - at.top) as f32)?;
                 self.dev.Commit()?;
                 let _ = SetWindowPos(self.hwnd, None, at.left, at.top, size.0, size.1, SWP_NOACTIVATE | SWP_NOZORDER);
             }
@@ -308,25 +270,21 @@ impl Pane {
         let from = RECT { left: at.left - SPARE, top: at.top - SPARE, right: at.right + SPARE, bottom: at.bottom + SPARE };
         let big = SIZE { cx: size.0 + 2 * SPARE, cy: size.1 + 2 * SPARE };
         unsafe {
-            let mut new = Vec::new();
-            if fresh {
-                // One that is already there does not turn to another place, so
-                // each gets a new one.
-                for _ in &self.rings {
-                    let (mut raw, mut id) = (std::ptr::null_mut(), 0);
-                    (self.dwm.make)(self.hwnd, self.dev.as_raw(), &mut raw, &mut id).ok()?;
-                    new.push(Picture { visual: IDCompositionVisual2::from_raw(raw), id });
-                }
-            }
-            // Each call waits for the next picture of the compositor.
-            let ids: Vec<isize> = if fresh { new.iter().map(|p| p.id).collect() } else { self.rings.iter().filter_map(|r| Some(r.live.as_ref()?.id)).collect() };
-            for id in ids {
-                (self.dwm.aim)(id, std::ptr::null(), 0, hidden.as_ptr(), hidden.len() as u32, &from, &big, 1).ok()?;
-            }
-            for (r, new) in self.rings.iter_mut().zip(new) {
-                r.shift.RemoveAllVisuals()?;
-                r.shift.AddVisual(&new.visual, true, None)?;
-                r.live = Some(new);
+            // One that is already there does not turn to another place.
+            let new = if fresh || self.live.is_none() {
+                let (mut raw, mut id) = (std::ptr::null_mut(), 0);
+                (self.dwm.make)(self.hwnd, self.dev.as_raw(), &mut raw, &mut id).ok()?;
+                Some(Picture { visual: IDCompositionVisual2::from_raw(raw), id })
+            } else {
+                None
+            };
+            let Some(id) = new.as_ref().or(self.live.as_ref()).map(|p| p.id) else { return Ok(()) };
+            // Waits for the next picture of the compositor.
+            (self.dwm.aim)(id, std::ptr::null(), 0, hidden.as_ptr(), hidden.len() as u32, &from, &big, 1).ok()?;
+            if let Some(new) = new {
+                self.shift.RemoveAllVisuals()?;
+                self.shift.AddVisual(&new.visual, true, None)?;
+                self.live = Some(new);
             }
         }
         Ok(())
@@ -335,19 +293,9 @@ impl Pane {
     /// Shape the lens and draw the light on its edge.
     unsafe fn cut(&mut self, s: Shape, wish: &Wish) -> Result<()> {
         let (w, h) = (s.size.0 as f32, s.size.1 as f32);
-        for (k, r) in self.rings.iter().enumerate() {
-            let (outline, m) = ring(k, (w, h), wish.look.bend, s.top_only);
-            // The outermost goes on past the edge, for the blur to use.
-            let more = if k == 0 { SPARE as f32 / 2.0 } else { 0.0 };
-            let [l, t, right, b] = outline;
-            unsafe {
-                shape(&r.clip, [l - more, t - more, right + more, b + more], (s.radius - l).max(0.0) + more, s.top_only)?;
-                r.inner.SetTransform2(&m)?;
-            }
-        }
         unsafe {
-            shape(&self.edge, [0.0, 0.0, w, h], s.radius, s.top_only)?;
-            // A little always, so the steps of the lens do not show.
+            shape(&self.edge, [0.0, 0.0, w, h], s.radius)?;
+            self.inner.SetTransform2(&lens((w, h), wish.look.bend))?;
             self.blur.SetStandardDeviation2(0.6 + wish.look.frost.min(100) as f32 * 0.16)?;
         }
         let canvas = &mut self.canvas;
@@ -355,9 +303,7 @@ impl Pane {
         let c = wish.color.map(|v| v as f32 / 255.0);
         let tint = D2D1_COLOR_F { r: c[0], g: c[1], b: c[2], a: wish.look.tint.min(100) as f32 / 100.0 };
         canvas.frame(|| unsafe {
-            // Without round lower corners the shape simply goes on below.
-            let tall = if s.top_only { h + s.radius + 4.0 } else { h };
-            canvas.pill(rect(0.0, 0.0, w, tall), s.radius, tint)?;
+            canvas.pill(rect(0.0, 0.0, w, h), s.radius, tint)?;
             let line = |inset: f32, wide: f32, stops: &[(f32, f32)], to: Vector2| -> Result<()> {
                 let stops: Vec<_> = stops.iter().map(|&(position, a)| D2D1_GRADIENT_STOP { position, color: faded(WHITE, a) }).collect();
                 let target: &ID2D1RenderTarget = &canvas.dc;
@@ -365,48 +311,16 @@ impl Pane {
                 let ends = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES { startPoint: Vector2 { X: 0.0, Y: 0.0 }, endPoint: to };
                 let brush = target.CreateLinearGradientBrush(&ends, None, &stops)?;
                 let r = (s.radius - inset).max(0.0);
-                let shape = D2D1_ROUNDED_RECT { rect: rect(inset, inset, w - 2.0 * inset, tall - 2.0 * inset), radiusX: r, radiusY: r };
+                let shape = D2D1_ROUNDED_RECT { rect: rect(inset, inset, w - 2.0 * inset, h - 2.0 * inset), radiusX: r, radiusY: r };
                 canvas.dc.DrawRoundedRectangle(&shape, &brush, wide, None);
                 Ok(())
             };
             // Light from the upper left, and a weaker reflection opposite.
             line(0.5, 1.0, &[(0.0, 0.62), (0.3, 0.2), (0.7, 0.12), (1.0, 0.42)], Vector2 { X: w, Y: h * 2.0 })?;
-            line(2.0, 2.0, &[(0.0, 0.16), (0.5, 0.0), (1.0, 0.07)], Vector2 { X: 0.0, Y: tall })
+            line(2.0, 2.0, &[(0.0, 0.16), (0.5, 0.0), (1.0, 0.07)], Vector2 { X: 0.0, Y: h })
         })
     }
 
-    /// Lift the text and buttons of a window's title bar onto the glass.
-    unsafe fn label(&mut self, of: Option<HWND>) -> Result<()> {
-        unsafe {
-            if let Some((_, _, _, v)) = self.text.take() {
-                let _ = self.root.RemoveVisual(&v);
-            }
-            let Some(of) = of else { return Ok(()) };
-            // The picture counts from the invisible border around the window.
-            let mut all = RECT::default();
-            GetWindowRect(of, &mut all)?;
-            let (x, y) = (self.at.left - all.left, self.at.top - all.top);
-            let from = RECT { left: x, top: y, right: x + self.at.right - self.at.left, bottom: y + self.at.bottom - self.at.top };
-            let live = self.dwm.picture(self.hwnd, of, from, &self.dev)?;
-            let holder = self.dev.CreateVisual()?;
-            holder.AddVisual(&live.visual, true, None)?;
-            let matrix = self.dev.cast::<IDCompositionDevice3>()?.CreateColorMatrixEffect()?;
-            // Bright becomes solid, the color below becomes clear.
-            let base = TITLE.iter().map(|v| *v as f32 / 255.0).sum::<f32>();
-            let (gain, up) = (0.62, 1.9);
-            let m = D2D_MATRIX_5X4_F {
-                Anonymous: D2D_MATRIX_5X4_F_0 {
-                    m: [up, 0., 0., gain, 0., up, 0., gain, 0., 0., up, gain, 0., 0., 0., 0., 0., 0., 0., -(base + 0.03) * gain],
-                },
-            };
-            matrix.SetMatrix(&m)?;
-            matrix.SetClampOutput(true)?;
-            holder.SetEffect(&matrix.cast::<IDCompositionEffect>()?)?;
-            self.root.AddVisual(&holder, true, &self.light)?;
-            self.text = Some((of, from, live, holder));
-        }
-        Ok(())
-    }
 }
 
 impl Drop for Pane {
@@ -417,8 +331,7 @@ impl Drop for Pane {
     }
 }
 
-fn shape(c: &IDCompositionRectangleClip, [l, t, r, b]: [f32; 4], round: f32, top_only: bool) -> Result<()> {
-    let low = if top_only { 0.0 } else { round };
+fn shape(c: &IDCompositionRectangleClip, [l, t, r, b]: [f32; 4], round: f32) -> Result<()> {
     unsafe {
         c.SetLeft2(l)?;
         c.SetTop2(t)?;
@@ -428,28 +341,22 @@ fn shape(c: &IDCompositionRectangleClip, [l, t, r, b]: [f32; 4], round: f32, top
         c.SetTopLeftRadiusY2(round)?;
         c.SetTopRightRadiusX2(round)?;
         c.SetTopRightRadiusY2(round)?;
-        c.SetBottomLeftRadiusX2(low)?;
-        c.SetBottomLeftRadiusY2(low)?;
-        c.SetBottomRightRadiusX2(low)?;
-        c.SetBottomRightRadiusY2(low)?;
+        c.SetBottomLeftRadiusX2(round)?;
+        c.SetBottomLeftRadiusY2(round)?;
+        c.SetBottomRightRadiusX2(round)?;
+        c.SetBottomRightRadiusY2(round)?;
     }
     Ok(())
 }
 
-/// Outline of ring `k` from the edge inwards, and how the picture lies in it.
-fn ring(k: usize, (w, h): (f32, f32), bend: u32, top_only: bool) -> ([f32; 4], Matrix3x2) {
-    let t = k as f32 / (RINGS - 1) as f32;
-    let deep = (h * 0.32).min(18.0);
-    let (inset, shift) = (deep * t, h * 0.45 * bend.min(100) as f32 / 100.0 * (1.0 - t) * (1.0 - t));
-    let low = if top_only { inset * 0.5 } else { inset };
-    let outline = [inset, inset, w - inset, h - low];
-    let (cx, cy) = (w / 2.0, h / 2.0);
-    // At its outline a ring shows what lies `shift` further in.
-    let scale = |half: f32| (half - inset).max(1.0) / (half - inset - shift).max(half * 0.12).max(1.0);
-    let (sx, sy) = (scale(cx), scale(cy));
-    let spare = SPARE as f32;
-    let m = Matrix3x2 { M11: sx, M12: 0.0, M21: 0.0, M22: sy, M31: cx - sx * (cx + spare), M32: cy - sy * (cy + spare) };
-    (outline, m)
+/// How the picture lies in the pane: a little larger than what is behind, as
+/// under a lens.
+fn lens((w, h): (f32, f32), bend: u32) -> Matrix3x2 {
+    let k = 1.0 + 0.35 * bend.min(100) as f32 / 100.0;
+    let (cx, cy, spare) = (w / 2.0, h / 2.0, SPARE as f32);
+    // Along its length a bar would show things far from where they are.
+    let kx = 1.0 + (k - 1.0) * (h / w).min(1.0);
+    Matrix3x2 { M11: kx, M12: 0.0, M21: 0.0, M22: k, M31: cx - kx * (cx + spare), M32: cy - k * (cy + spare) }
 }
 
 #[repr(C)]
@@ -473,15 +380,10 @@ pub fn unseen(hwnd: HWND) {
 
 thread_local! {
     static DIRTY: Cell<bool> = const { Cell::new(false) };
-    static FRONT: Cell<isize> = const { Cell::new(0) };
 }
 
-unsafe extern "system" fn event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
-    if object != OBJID_WINDOW.0 || child != 0 {
-        return;
-    }
-    let ours = event != EVENT_OBJECT_LOCATIONCHANGE || hwnd.0 as isize == FRONT.get() || is_bar(hwnd);
-    if ours {
+unsafe extern "system" fn event(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if object == OBJID_WINDOW.0 && child == 0 && is_bar(hwnd) {
         DIRTY.set(true);
     }
 }
@@ -506,30 +408,27 @@ fn hook(event_: u32, process: u32) -> HWINEVENTHOOK {
     unsafe { SetWinEventHook(event_, event_, None, Some(event), process, 0, WINEVENT_OUTOFCONTEXT) }
 }
 
-/// The title bar of a window on the screen, as far as one sees it. `None`
-/// where the app draws its own.
-fn title_bar(h: HWND) -> Option<RECT> {
+/// Whether Windows draws the title bar of this window, and not the app.
+pub fn has_title(h: HWND) -> bool {
     unsafe {
-        if h.is_invalid() || !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
-            return None;
-        }
         let style = WINDOW_STYLE(GetWindowLongPtrW(h, GWL_STYLE) as u32);
         let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(h, GWL_EXSTYLE) as u32);
         if !style.contains(WS_CAPTION) || style.contains(WS_CHILD) || ex.contains(WS_EX_TOOLWINDOW) {
-            return None;
+            return false;
         }
         let mut frame = RECT::default();
-        DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut _ as _, size_of::<RECT>() as u32).ok()?;
+        if DwmGetWindowAttribute(h, DWMWA_EXTENDED_FRAME_BOUNDS, &mut frame as *mut _ as _, size_of::<RECT>() as u32).is_err() {
+            return false;
+        }
         let mut info = TITLEBARINFO { cbSize: size_of::<TITLEBARINFO>() as u32, ..Default::default() };
-        GetTitleBarInfo(h, &mut info).ok()?;
+        if GetTitleBarInfo(h, &mut info).is_err() {
+            return false;
+        }
         let mut client = POINT::default();
         let _ = ClientToScreen(h, &mut client);
         let bottom = info.rcTitleBar.bottom;
         let high = bottom - frame.top;
-        if client.y < bottom - 1 || !(16..=90).contains(&high) || frame.right - frame.left < 120 {
-            return None;
-        }
-        Some(RECT { bottom, ..frame })
+        client.y >= bottom - 1 && (16..=90).contains(&high)
     }
 }
 
@@ -555,9 +454,6 @@ fn process(h: HWND) -> u32 {
 struct Glass {
     shop: Option<Workshop>,
     bars: Vec<(isize, Pane)>,
-    title: Option<Pane>,
-    followed: u32,
-    follow: Option<Hooks>,
     failed: bool,
 }
 
@@ -567,12 +463,11 @@ impl Glass {
             log::info!("glass: the graphics driver restarted");
             *self = Self::default();
         }
-        self.taskbars(w)?;
-        self.title(w)
+        self.taskbars(w)
     }
 
     fn settling(&self) -> bool {
-        self.bars.iter().map(|b| &b.1).chain(&self.title).any(|p| p.shown && p.again < SETTLE.len())
+        self.bars.iter().any(|(_, p)| p.shown && p.again < SETTLE.len())
     }
 
     fn pane(&mut self) -> Result<Pane> {
@@ -615,7 +510,7 @@ impl Glass {
                 let radius = (radius as f32 * scale).min((at.bottom - at.top) as f32 / 2.0);
                 let up = (r.bottom - m.bottom).max(0) - (m.top - r.top).max(0);
                 let rest = RECT { top: at.top - up, bottom: at.bottom - up, ..at };
-                pane.show(at, rest, radius, None, w, vec![key, pane.hwnd.0 as isize])?;
+                pane.show(at, rest, radius, w, vec![key, pane.hwnd.0 as isize])?;
                 if GetWindow(bar, GW_HWNDNEXT).ok() != Some(pane.hwnd) {
                     let _ = SetWindowPos(pane.hwnd, Some(bar), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
                 }
@@ -624,54 +519,6 @@ impl Glass {
         Ok(())
     }
 
-    fn title(&mut self, w: &Wish) -> Result<()> {
-        if !w.titles {
-            self.title = None;
-            self.follow = None;
-            return Ok(());
-        }
-        let front = platform::front();
-        FRONT.set(front.0 as isize);
-        let id = process(front);
-        if self.followed != id || self.follow.is_none() {
-            self.followed = id;
-            self.follow = Some(Hooks(if id == 0 { vec![] } else { vec![hook(EVENT_OBJECT_LOCATIONCHANGE, id)] }));
-        }
-        let bar = title_bar(front);
-        let bar = bar.filter(|_| genie::moving() != front.0 as isize && id != std::process::id() && !shell::dragged(front));
-        let Some(at) = bar else {
-            if let Some(p) = &mut self.title {
-                p.hide();
-            }
-            return Ok(());
-        };
-        if self.title.is_none() {
-            self.title = Some(self.pane()?);
-        }
-        let Some(pane) = &mut self.title else { return Ok(()) };
-        unsafe {
-            // Everything in front of the window is not behind the glass.
-            let mut without = vec![front.0 as isize, pane.hwnd.0 as isize];
-            let mut h = front;
-            while let Ok(above) = GetWindow(h, GW_HWNDPREV)
-                && without.len() < 200
-            {
-                if IsWindowVisible(above).as_bool() && above != pane.hwnd {
-                    without.push(above.0 as isize);
-                }
-                h = above;
-            }
-            let scale = GetDpiForWindow(front).max(96) as f32 / 96.0;
-            let round = if IsZoomed(front).as_bool() { 0.0 } else { 8.0 * scale };
-            pane.show(at, at, round, Some(front), w, without)?;
-            // Right above the window, below everything that was above it.
-            if GetWindow(front, GW_HWNDPREV).ok() != Some(pane.hwnd) {
-                let above = GetWindow(front, GW_HWNDPREV).unwrap_or(HWND_TOP);
-                let _ = SetWindowPos(pane.hwnd, Some(above), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            }
-        }
-        Ok(())
-    }
 }
 
 fn run() {
@@ -680,7 +527,7 @@ fn run() {
         let mut msg = MSG::default();
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
         THREAD.store(GetCurrentThreadId(), SeqCst);
-        // Following a dragged window late would show.
+        // Following the bar late would show.
         let _ = windows::Win32::System::Threading::SetThreadPriority(
             windows::Win32::System::Threading::GetCurrentThread(),
             windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
@@ -689,14 +536,11 @@ fn run() {
         let mut hooks: Option<(u32, Hooks)> = None;
         loop {
             let Some(w) = WISH.lock().unwrap().clone() else { return };
-            let on = (w.bar.is_some() || w.titles) && !g.failed;
+            let on = w.bar.is_some() && !g.failed;
             if on {
                 let explorer = bars().first().map_or(0, |b| process(*b));
                 if hooks.as_ref().map(|h| h.0) != Some(explorer) {
-                    let mut all = vec![hook(EVENT_SYSTEM_FOREGROUND, 0), hook(EVENT_SYSTEM_MINIMIZESTART, 0)];
-                    if explorer != 0 {
-                        all.push(hook(EVENT_OBJECT_LOCATIONCHANGE, explorer));
-                    }
+                    let all = if explorer == 0 { vec![] } else { vec![hook(EVENT_OBJECT_LOCATIONCHANGE, explorer)] };
                     hooks = Some((explorer, Hooks(all)));
                 }
             } else {
@@ -705,13 +549,11 @@ fn run() {
             if let Err(e) = g.update(&w) {
                 log::warn!("glass: {e:#}");
                 // The driver may have restarted; once more, then give up.
-                let again = !g.bars.is_empty() || g.title.is_some();
+                let again = !g.bars.is_empty();
                 g = Glass { failed: !again, ..Default::default() };
             }
             let wait = match on {
-                _ if genie::moving() != 0 => 15,
                 true if g.settling() => 30,
-                true if g.title.is_some() && shell::dragged(platform::front()) => 60,
                 true => 200,
                 false => u32::MAX,
             };
@@ -722,12 +564,12 @@ fn run() {
                 if left == 0 {
                     break;
                 }
-                MsgWaitForMultipleObjectsEx(None, if on { left } else { u32::MAX }, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+                platform::rest(if on { left } else { u32::MAX });
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_WISH {
                         g.failed = false;
                     }
-                    if matches!(msg.message, WM_WISH | WM_WAKE) {
+                    if msg.message == WM_WISH {
                         DIRTY.set(true);
                     }
                     DispatchMessageW(&msg);
@@ -746,69 +588,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_middle_is_flat_and_the_edge_bends() {
-        let size = (800.0, 48.0);
-        let (outline, m) = ring(RINGS - 1, size, 60, false);
-        assert!((m.M11 - 1.0).abs() < 1e-4 && (m.M22 - 1.0).abs() < 1e-4);
-        assert_eq!((m.M31, m.M32), (-(SPARE as f32), -(SPARE as f32)));
-        assert!(outline[1] > 0.0 && outline[3] < 48.0);
-        let all: Vec<_> = (0..RINGS).map(|k| ring(k, size, 60, false)).collect();
-        assert!(all.windows(2).all(|r| r[0].0[1] < r[1].0[1] && r[0].1.M22 > r[1].1.M22));
-        assert!(all.iter().all(|r| r.1.M22.is_finite() && r.1.M22 < 10.0));
-    }
-
-    #[test]
-    fn no_bend_is_a_plain_window() {
-        for k in 0..RINGS {
-            assert!((ring(k, (300.0, 32.0), 0, true).1.M22 - 1.0).abs() < 1e-4);
-        }
-    }
-
-    /// Shows glass on the title bar of the window called `RP_TITLE`.
-    #[test]
-    #[ignore]
-    fn glass_on_a_title() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let h = FindWindowW(None, &windows_core::HSTRING::from(std::env::var("RP_TITLE").unwrap())).unwrap();
-            for (a, c) in [(DWMWA_CAPTION_COLOR, crate::colors::bgr(TITLE)), (DWMWA_TEXT_COLOR, 0xffffff)] {
-                DwmSetWindowAttribute(h, a, &c as *const _ as _, 4).unwrap();
-            }
-            let w = Wish { bar: None, titles: true, color: [40, 30, 30], look: config::Glass::default() };
-            let at = title_bar(h).unwrap();
-            let shop = Workshop::new().unwrap();
-            let mut all = vec![Pane::new(&shop).unwrap()];
-            let _ = ShowWindow(all[0].hwnd, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(all[0].hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-            // Two bars and the title itself, as in use.
-            for (y, high, radius, text) in [(40, 48, 24.0, false), (100, 48, 24.0, false), (0, at.bottom - at.top, 8.0, true)] {
-                let mut q = Pane::new(&shop).unwrap();
-                let list = vec![q.hwnd.0 as isize, h.0 as isize];
-                let x = if y == 100 { 90 } else { 0 };
-                let to = RECT { left: at.left + x, right: at.right + x, top: at.top + y, bottom: at.top + y + high };
-                q.show(to, to, radius, text.then_some(h), &w, list).unwrap();
-                for _ in 0..2 {
-                    let _ = SetWindowPos(q.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                }
-                all.push(q);
-            }
-            for step in 0..60 {
-                if step == 30 {
-                    let _ = SetWindowPos(h, None, at.left + 53, at.top + 20, 330, 150, SWP_NOZORDER | SWP_NOACTIVATE);
-                    std::thread::sleep(std::time::Duration::from_millis(60));
-                }
-                for q in &mut all[1..] {
-                    let (mut to, without) = (q.at, q.without.clone());
-                    let (radius, text) = (q.shape.as_ref().unwrap().0.radius, q.text.as_ref().map(|t| t.0));
-                    if step == 30 {
-                        to = if text.is_some() { title_bar(h).unwrap() } else { RECT { left: to.left + 60, right: to.right + 20, ..to } };
-                    }
-                    q.show(to, to, radius, text, &w, without).unwrap();
-                }
-                std::thread::sleep(std::time::Duration::from_millis(30));
-            }
-        }
+    fn a_lens_grows_from_the_middle() {
+        let at = |m: Matrix3x2, y: f32| y * m.M22 + m.M32;
+        let (flat, bent) = (lens((800.0, 48.0), 0), lens((800.0, 48.0), 100));
+        assert_eq!((at(flat, SPARE as f32), at(flat, SPARE as f32 + 48.0)), (0.0, 48.0));
+        assert!((at(bent, SPARE as f32 + 24.0) - 24.0).abs() < 1e-3 && at(bent, SPARE as f32) < -4.0);
+        // It still covers the whole pane.
+        assert!(at(bent, 0.0) < 0.0 && at(bent, 48.0 + 2.0 * SPARE as f32) > 48.0);
     }
 
     /// A stand-in taskbar slides in at the bottom of the monitor at `RP_AT`
@@ -827,7 +613,7 @@ mod tests {
             let bar = CreateWindowExW(ex, w!("Shell_SecondaryTrayWnd"), None, WS_POPUP, x, end - 2, wide, 48, None, None, Some(me.into()), None).unwrap();
             let _ = SetLayeredWindowAttributes(bar, COLORREF(0), 1, LWA_ALPHA);
             let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
-            let w = Wish { bar: Some((5, 22)), titles: false, color: [40, 30, 30], look: config::Glass::default() };
+            let w = Wish { bar: Some((5, 22)), color: [40, 30, 30], look: config::Glass::default() };
             let mut g = Glass::default();
             let mut slide = |from: i32, to: i32, hold: u64| {
                 let start = Instant::now();

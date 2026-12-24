@@ -30,6 +30,8 @@ pub struct Config {
     pub island: Island,
     pub picker: Picker,
     pub taskbar: Taskbar,
+    pub switcher: Switcher,
+    pub start: Start,
     pub windows: Windows,
     pub glass: Glass,
     pub general: General,
@@ -177,6 +179,19 @@ pub enum Bar {
     Blur,
     /// Liquid glass; see [`Glass`].
     Glass,
+    /// A dark bar that floats above the edge.
+    Dock,
+}
+
+/// How windows go into the taskbar and come back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Flow {
+    /// Shrink towards their button and fade.
+    #[default]
+    Smooth,
+    /// Pour like liquid.
+    Genie,
 }
 
 /// Title bars, where the app lets Windows draw them.
@@ -235,11 +250,37 @@ pub struct Taskbar {
     pub radius: u32,
     /// The Windows look while a maximized window is on the main monitor.
     pub solid: bool,
+    /// Cover, title and artist of what is playing, on the taskbar.
+    pub music: bool,
+}
+
+/// Our own Alt+Tab.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Switcher {
+    pub on: bool,
+    /// Percent.
+    pub size: u32,
+}
+
+impl Default for Switcher {
+    fn default() -> Self {
+        Self { on: false, size: 100 }
+    }
+}
+
+/// Our own Start menu, on the Windows key.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Start {
+    pub on: bool,
+    /// Programs that come first, the way `icons.rs` names them.
+    pub pins: Vec<String>,
 }
 
 impl Default for Taskbar {
     fn default() -> Self {
-        Self { style: Bar::Off, color: "auto".into(), opacity: 45, margin: 0, radius: 0, solid: false }
+        Self { style: Bar::Off, color: "auto".into(), opacity: 45, margin: 0, radius: 0, solid: false, music: false }
     }
 }
 
@@ -266,8 +307,11 @@ pub struct Windows {
     pub corners: Corners,
     /// How solid windows are while another one is in use, in percent.
     pub fade: u32,
-    /// Windows pour into the taskbar and out of it, and glide when maximized.
+    /// How solid File Explorer is, also while in use.
+    pub explorer: u32,
+    /// Windows move into the taskbar and out of it, and glide when maximized.
     pub animate: bool,
+    pub motion: Flow,
     /// How fast, in percent.
     pub speed: u32,
     /// Windows' accent color and lock screen follow the wallpaper.
@@ -283,7 +327,9 @@ impl Default for Windows {
             color: "auto".into(),
             corners: Corners::Default,
             fade: 100,
+            explorer: 100,
             animate: false,
+            motion: Flow::Smooth,
             speed: 100,
             accent: false,
             lock: false,

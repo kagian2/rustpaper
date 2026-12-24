@@ -20,7 +20,7 @@ use crate::{
     geom::{Rect, visible_fraction},
     governor::{self, PauseReason, RenderDecision, SystemState},
     gpu::Gpu,
-    extras, island, library, picker,
+    extras, island, library, picker, start, strip, switcher, tap,
     platform::{self, Monitor, desktop::Desktop},
     render::{self, Frame, Wallpaper, web::Browser},
     shop,
@@ -656,6 +656,10 @@ impl Engine {
         ui::set_keys(&self.config.keys);
         picker::configure(Some(self.config.motion.hold), None);
         island::configure(&self.config.island);
+        strip::configure(self.config.taskbar.music);
+        switcher::configure(&self.config.switcher);
+        start::configure(&self.config.start);
+        tap::configure(self.config.switcher.on, self.config.start.on);
         update::keep(self.config.general.update);
     }
 

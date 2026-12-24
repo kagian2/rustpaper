@@ -22,6 +22,19 @@ impl From<RECT> for Rect {
     }
 }
 
+/// Sleep until this thread gets a message, an event of a hook, or `ms` pass.
+/// `MsgWaitForMultipleObjectsEx` sleeps through hook events, so a window that
+/// was maximized would only be noticed at the next look around.
+pub fn rest(ms: u32) {
+    unsafe {
+        let timer = if ms == u32::MAX { 0 } else { SetTimer(None, 0, ms, None) };
+        let _ = WaitMessage();
+        if timer != 0 {
+            let _ = KillTimer(None, timer);
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Monitor {
     /// GDI device name, like `\\.\DISPLAY1`.
@@ -151,6 +164,35 @@ pub fn fullscreen_app(monitors: &[Rect]) -> bool {
     }
 }
 
+/// The window in use fills its monitor without a frame, like a game does.
+/// Quick enough to ask between two keys.
+pub fn game_in_front() -> bool {
+    unsafe {
+        let fg = GetForegroundWindow();
+        let mut r = RECT::default();
+        if fg.is_invalid() || IsZoomed(fg).as_bool() || GetWindowRect(fg, &mut r).is_err() {
+            return false;
+        }
+        let m = monitor_at((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        let fills = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
+        fills && !matches!(class_name(fg).as_str(), "Progman" | "WorkerW")
+    }
+}
+
+/// The weather and news button sits at the left end of the taskbar.
+pub fn widgets_left() -> bool {
+    advanced(w!("TaskbarDa"), 1) != 0
+}
+
+fn advanced(name: PCWSTR, usual: u32) -> u32 {
+    let (mut v, mut size) = (usual, 4u32);
+    unsafe {
+        let path = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
+        let _ = RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut size));
+    }
+    v
+}
+
 pub fn monitor_at(x: i32, y: i32) -> RECT {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe {
@@ -161,12 +203,7 @@ pub fn monitor_at(x: i32, y: i32) -> RECT {
 
 /// The taskbar's icons start at the left instead of the middle.
 pub fn icons_left() -> bool {
-    let (mut v, mut size) = (1u32, 4u32);
-    unsafe {
-        let path = w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced");
-        let _ = RegGetValueW(HKEY_CURRENT_USER, path, w!("TaskbarAl"), RRF_RT_REG_DWORD, None, Some(&mut v as *mut _ as _), Some(&mut size));
-    }
-    v == 0
+    advanced(w!("TaskbarAl"), 1) == 0
 }
 
 /// A maximized window fills the main monitor.

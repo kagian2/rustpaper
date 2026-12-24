@@ -68,13 +68,17 @@ The wallpapers come from [MotionBGs](https://motionbgs.com). Your PC downloads t
 
 All of this is off until you turn it on, and turning it off brings back what you had.
 
-- **Taskbar** (Windows 11): clear, blurred, tinted or liquid glass, with a color you choose or one from the wallpaper. Tinted or glass, it can also float with round corners.
-- **App windows**: colored borders, colored or liquid glass title bars, corner shape and see-through windows that are not in use. Windows pour into the taskbar when minimized, rise out of it when restored and glide when maximized, at the speed you choose.
-- **Liquid glass**: bends and frosts what is really behind it, live. You choose how much it bends, frosts and tints. Title bars that an app draws itself, as Chrome, Discord and Explorer do, stay as they are.
+- **Taskbar** (Windows 11): clear, blurred, tinted, liquid glass or a dark dock that floats above the edge, with a color you choose or one from the wallpaper. It can also show the song that is playing: click to pause, scroll for the next one.
+- **App windows**: colored borders, colored or glass title bars, corner shape and see-through windows that are not in use. Windows shrink or pour into the taskbar when minimized, come back out of it and glide when maximized, at the speed you choose and the full refresh rate of the screen. File Explorer can be see-through. Programs that run as administrator keep the animations of Windows.
+- **Alt+Tab**: live pictures of all windows in one panel. A short tap switches at once. The arrow keys and the mouse choose too, and Delete closes a window.
+- **Start menu**: a small one on the Windows key. Type to find a program, Enter starts it, a right click puts it first. The Start button still opens the one of Windows.
+- **Glass**: the taskbar frosts and magnifies what is really behind it, live, and you choose how much. Title bars get the frosted glass of Windows, which costs the graphics card next to nothing. Title bars that an app draws itself, as Chrome, Discord and Explorer do, stay as they are.
 - **Accent color and lock screen** follow the wallpaper.
 - **Keyboard and PC lights** follow it too, through [OpenRGB](https://openrgb.org) with its server turned on.
 
 The taskbar style works by loading a small library, `rustpaper_taskbar.dll`, into Explorer. Some antivirus programs may ask about that. Nothing is loaded while the style is set to the Windows default.
+
+Alt+Tab and the Start menu listen to the keyboard while they are on. They only look for their own keys; nothing you type is stored or sent anywhere.
 
 ## Making it yours
 
@@ -140,7 +144,7 @@ cargo build --release --workspace
 cargo test --workspace
 ```
 
-`src/engine.rs` is the render loop, `src/governor.rs` decides who may draw, `src/render/` has one file per kind of wallpaper, and `src/platform/desktop.rs` gets windows behind the icons. `src/shell.rs` looks after windows and colors, `src/genie.rs` animates them, `src/glass.rs` makes the glass, and `taskbar/` is the library that runs in Explorer.
+`src/engine.rs` is the render loop, `src/governor.rs` decides who may draw, `src/render/` has one file per kind of wallpaper, and `src/platform/desktop.rs` gets windows behind the icons. `src/shell.rs` looks after windows and colors, `src/genie.rs` animates them, `src/glass.rs` makes the glass, `src/switcher.rs`, `src/start.rs` and `src/strip.rs` are Alt+Tab, the Start menu and the song on the taskbar, `src/tap.rs` listens for their keys, and `taskbar/` is the library that runs in Explorer.
 
 ## License
 

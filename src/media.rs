@@ -51,6 +51,7 @@ static BUTTONS: Mutex<Option<Sender<Button>>> = Mutex::new(None);
 /// Who wants to know, as bits.
 pub const ISLAND: u8 = 1;
 pub const WALLPAPER: u8 = 2;
+pub const STRIP: u8 = 4;
 static WANTED: AtomicU8 = AtomicU8::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 

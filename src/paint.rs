@@ -47,6 +47,53 @@ pub enum Align {
     Right,
 }
 
+/// A canvas that the compositor fades and moves as a whole.
+pub struct Layer {
+    pub canvas: Canvas,
+    pub dev: IDCompositionDesktopDevice,
+    pub root: IDCompositionVisual2,
+    pub back: IDCompositionVisual2,
+    _target: IDCompositionTarget,
+    size: (f32, f32),
+}
+
+impl Layer {
+    /// Covers all of `hwnd`, which is `w` by `h` pixels. Quick with a device
+    /// from [`warm`].
+    pub fn new(device: ID3D11Device, hwnd: HWND, (w, h): (u32, u32), scale: f32) -> Result<Self> {
+        unsafe {
+            let dev: IDCompositionDesktopDevice = DCompositionCreateDevice3(&device.cast::<IDXGIDevice>()?)?;
+            let target = dev.CreateTargetForHwnd(hwnd, true)?;
+            let root = dev.CreateVisual()?;
+            target.SetRoot(&root)?;
+            let canvas = Canvas::bare(device, (w, h), scale)?;
+            let back = dev.CreateVisual()?;
+            back.SetContent(canvas.swap())?;
+            root.AddVisual(&back, true, None)?;
+            Ok(Self { canvas, dev, root, back, _target: target, size: (w as f32, h as f32) })
+        }
+    }
+
+    /// Shrunk by `k` around the middle, `down` pixels lower, and see-through.
+    pub fn pose(&self, k: f32, down: f32, alpha: f32) -> Result<()> {
+        let (w, h) = self.size;
+        unsafe {
+            self.root.SetTransform2(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: w * (1.0 - k) / 2.0, M32: h * (1.0 - k) / 2.0 + down })?;
+            self.root.cast::<IDCompositionVisual3>()?.SetOpacity2(alpha.clamp(0.0, 1.0))?;
+            self.dev.Commit()?;
+        }
+        Ok(())
+    }
+}
+
+/// The device in `kept`, or a new one if there is none or the driver restarted.
+pub fn warm(kept: &mut Option<ID3D11Device>) -> Result<ID3D11Device> {
+    if kept.as_ref().is_none_or(|d| unsafe { d.GetDeviceRemovedReason() }.is_err()) {
+        *kept = Some(device()?);
+    }
+    kept.clone().context("no device")
+}
+
 /// A graphics device of its own, for one thread. Takes a while.
 pub fn device() -> Result<ID3D11Device> {
     let mut d3d = None;
@@ -236,6 +283,46 @@ impl Canvas {
             );
         }
         Ok(())
+    }
+
+    /// A line around the inside of `r`.
+    pub fn outline(&self, r: D2D_RECT_F, radius: f32, wide: f32, c: D2D1_COLOR_F) -> Result<()> {
+        let h = wide / 2.0;
+        let r = D2D_RECT_F { left: r.left + h, top: r.top + h, right: r.right - h, bottom: r.bottom - h };
+        unsafe { self.dc.DrawRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius - h, radiusY: radius - h }, &self.brush(c)?, wide, None) };
+        Ok(())
+    }
+
+    /// A symbol from the icon font of Windows, in the middle of `r`.
+    pub fn glyph(&self, code: char, size: f32, r: D2D_RECT_F, c: D2D1_COLOR_F) -> Result<()> {
+        unsafe {
+            let mut fonts = None;
+            self.write.GetSystemFontCollection(&mut fonts, false)?;
+            let (mut at, mut there) = (0, windows_core::BOOL(0));
+            fonts.context("no fonts")?.FindFamilyName(w!("Segoe Fluent Icons"), &mut at, &mut there)?;
+            let family = if there.as_bool() { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
+            let f = self.write.CreateTextFormat(
+                family, None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""),
+            )?;
+            f.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            f.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
+            let text: Vec<u16> = code.to_string().encode_utf16().collect();
+            self.dc.DrawText(&text, &f, &r, &self.brush(c)?, D2D1_DRAW_TEXT_OPTIONS_NONE, DWRITE_MEASURING_MODE_NATURAL);
+        }
+        Ok(())
+    }
+
+    /// How wide a text gets.
+    pub fn width(&self, text: &str, size: f32) -> Result<f32> {
+        unsafe {
+            let f = self.write.CreateTextFormat(
+                w!("Segoe UI Variable Display"), None, DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""),
+            )?;
+            let text: Vec<u16> = text.encode_utf16().collect();
+            let mut m = DWRITE_TEXT_METRICS::default();
+            self.write.CreateTextLayout(&text, &f, 9999.0, 99.0)?.GetMetrics(&mut m)?;
+            Ok(m.widthIncludingTrailingWhitespace)
+        }
     }
 
     /// A triangle with soft corners, pointing right, or left for `size` < 0.

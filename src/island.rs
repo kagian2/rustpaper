@@ -84,7 +84,7 @@ impl Spring {
         }
     }
 
-    fn still(&self) -> bool {
+    pub fn still(&self) -> bool {
         self.at == self.to && self.speed == 0.0
     }
 }
@@ -100,9 +100,9 @@ thread_local! {
     static MOUSE: RefCell<Mouse> = RefCell::default();
 }
 
-struct Paint {
-    canvas: Canvas,
-    cover: Option<(u32, ID2D1BitmapBrush, D2D1_COLOR_F)>,
+pub struct Paint {
+    pub canvas: Canvas,
+    pub cover: Option<(u32, ID2D1BitmapBrush, D2D1_COLOR_F)>,
 }
 
 impl std::ops::Deref for Paint {
@@ -114,7 +114,7 @@ impl std::ops::Deref for Paint {
 }
 
 impl Paint {
-    fn load_cover(&mut self, t: Option<&Track>) -> Result<()> {
+    pub fn load_cover(&mut self, t: Option<&Track>) -> Result<()> {
         let Some((id, image)) = t.and_then(|t| Some((t.cover_id, t.cover.as_ref()?))) else {
             self.cover = None;
             return Ok(());
@@ -147,7 +147,7 @@ impl Paint {
         Ok(())
     }
 
-    fn draw_cover(&self, x: f32, y: f32, size: f32, radius: f32, alpha: f32) -> Result<()> {
+    pub fn draw_cover(&self, x: f32, y: f32, size: f32, radius: f32, alpha: f32) -> Result<()> {
         let r = rect(x, y, size, size);
         let Some((_, brush, _)) = &self.cover else {
             self.pill(r, radius, faded(WHITE, 0.16 * alpha))?;

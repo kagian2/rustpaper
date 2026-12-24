@@ -2,13 +2,14 @@
 //!
 //! The desktop compositor can show live pictures of any window in ours, also
 //! of one that is made invisible. So the real window hides for a moment while
-//! its picture, cut into thin strips, moves in a clear window above. The
-//! compositor does all the drawing.
+//! its picture moves in a clear window above. The whole movement is handed to
+//! the compositor in advance, which then draws it at every refresh of the
+//! screen, however busy this program or the PC is.
 
 use std::{
     sync::{
         Mutex,
-        atomic::{AtomicIsize, Ordering::SeqCst},
+        atomic::{AtomicIsize, AtomicU32, Ordering::SeqCst},
         mpsc::{Receiver, Sender, channel},
     },
     time::{Duration, Instant},
@@ -22,16 +23,17 @@ use windows::Win32::{
     UI::WindowsAndMessaging::*,
 };
 use windows_core::{Interface, w};
-use windows_numerics::Matrix3x2;
+use crate::{config::Flow, glass::{Dwm, Picture, unseen}};
 
-use crate::glass::{Dwm, Picture, unseen};
-
+/// Seconds.
 const LENGTH: f32 = 0.36;
 /// Width of what arrives at the taskbar.
 const NECK: f32 = 44.0;
 
 /// The window that is moving, or 0.
 static MOVING: AtomicIsize = AtomicIsize::new(0);
+/// The number of the newest animation; older ones end at once.
+static NEWEST: AtomicU32 = AtomicU32::new(0);
 
 pub fn moving() -> isize {
     MOVING.load(SeqCst)
@@ -66,7 +68,7 @@ fn row(y: f32, t: f32, from: [f32; 4], to: (f32, f32)) -> (f32, f32, f32) {
     (mix(l, to.0 - NECK / 2.0), mix(r, to.0 + NECK / 2.0), at)
 }
 
-type Job = (isize, Move, u32);
+type Job = (isize, Move, u32, Flow, u32);
 static JOBS: Mutex<Option<Sender<Job>>> = Mutex::new(None);
 
 /// Make what takes long to make, so the first animation starts at once.
@@ -84,16 +86,18 @@ pub fn prepare() {
 }
 
 /// Animate a window in the background, `speed` percent as fast as usual.
-pub fn play(window: isize, what: Move, speed: u32) {
+pub fn play(window: isize, what: Move, speed: u32, motion: Flow) {
     prepare();
-    if MOVING.compare_exchange(0, window, SeqCst, SeqCst).is_err() {
+    // Its own picture moving is no reason to move it again.
+    if matches!(what, Move::Glide(_)) && moving() == window {
         return;
     }
-    let sent = JOBS.lock().unwrap().as_ref().is_some_and(|j| j.send((window, what, speed)).is_ok());
+    MOVING.store(window, SeqCst);
+    let number = NEWEST.fetch_add(1, SeqCst) + 1;
+    let sent = JOBS.lock().unwrap().as_ref().is_some_and(|j| j.send((window, what, speed, motion, number)).is_ok());
     if !sent {
         MOVING.store(0, SeqCst);
     }
-    crate::glass::wake();
 }
 
 fn run(jobs: Receiver<Job>) -> Result<()> {
@@ -101,13 +105,14 @@ fn run(jobs: Receiver<Job>) -> Result<()> {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
     let mut stage = Stage::new()?;
-    for (window, what, speed) in jobs {
+    for (window, what, speed, motion, number) in jobs {
         let start = Instant::now();
-        let r = unsafe { stage.perform(HWND(window as _), what, speed.clamp(30, 300) as f32 / 100.0) };
-        MOVING.store(0, SeqCst);
-        crate::glass::wake();
+        let r = unsafe { stage.perform(HWND(window as _), what, speed.clamp(30, 300) as f32 / 100.0, motion, number) };
+        if NEWEST.load(SeqCst) == number {
+            MOVING.store(0, SeqCst);
+        }
         match r {
-            Ok((ready, pictures)) => log::debug!("{what:?}: ready after {ready:?}, {pictures} pictures in {:?}", start.elapsed()),
+            Ok(ready) => log::debug!("{what:?}: ready after {ready:?}, done in {:?}", start.elapsed()),
             Err(e) => log::debug!("{what:?}: {e:#}"),
         }
         unsafe {
@@ -209,6 +214,9 @@ pub fn place(window: HWND) -> Option<Place> {
     (r.right - r.left > 40 && r.bottom - r.top > 40 && r.left > -30000).then_some(Place { seen: r, all, border })
 }
 
+/// A part of the picture, what moves it, and how far down it belongs.
+type Strip = (Picture, IDCompositionVisual2, IDCompositionMatrixTransform, f32);
+
 /// The clear window everything moves in.
 struct Stage {
     device: ID3D11Device,
@@ -247,11 +255,11 @@ impl Stage {
         }
     }
 
-    /// How long it took to begin, and how many pictures were shown.
-    unsafe fn perform(&mut self, window: HWND, what: Move, speed: f32) -> Result<(Duration, u32)> {
+    /// How long it took to begin.
+    unsafe fn perform(&mut self, window: HWND, what: Move, speed: f32, motion: Flow, number: u32) -> Result<Duration> {
         let mut strips = Vec::new();
         let mut hidden = None;
-        let result = unsafe { self.show(window, what, speed, &mut strips, &mut hidden) };
+        let result = unsafe { self.show(window, what, speed, motion, number, &mut strips, &mut hidden) };
         if let Some(h) = &mut hidden {
             h.ready = matches!(what, Move::Pour(..)) && unsafe { IsIconic(window) }.as_bool();
         }
@@ -269,8 +277,8 @@ impl Stage {
     }
 
     unsafe fn show(
-        &mut self, window: HWND, what: Move, speed: f32, strips: &mut Vec<(Picture, IDCompositionVisual2, i32)>, hidden: &mut Option<Hidden>,
-    ) -> Result<(Duration, u32)> {
+        &mut self, window: HWND, what: Move, speed: f32, motion: Flow, number: u32, strips: &mut Vec<Strip>, hidden: &mut Option<Hidden>,
+    ) -> Result<Duration> {
         let began = Instant::now();
         // In its new place it would flash up before it gets there.
         if !matches!(what, Move::Pour(..)) {
@@ -305,63 +313,127 @@ impl Stage {
             let m = info.rcMonitor;
             // The picture is as large as the window is now.
             let (w, h) = (to.right - to.left, to.bottom - to.top);
-            let count = if matches!(what, Move::Glide(_)) { 1 } else { (h / 6).clamp(16, 180) };
+            let pours = motion == Flow::Genie && !matches!(what, Move::Glide(_));
+            // More strips are a finer curve, but each is work for the compositor.
+            let count = if pours { (h / 30).clamp(10, 26) } else { 1 };
             for i in 0..count {
                 let (y0, y1) = (h * i / count, h * (i + 1) / count);
-                let p = self.dwm.picture(self.over, window, RECT { left: x, top: y + y0, right: x + w, bottom: y + y1 }, &self.dev).context("no picture")?;
+                // They overlap a little, or lines show between them.
+                let more = if i + 1 < count { 2 } else { 0 };
+                let p = self.dwm.picture(self.over, window, RECT { left: x, top: y + y0, right: x + w, bottom: y + y1 + more }, &self.dev).context("no picture")?;
                 let holder = self.dev.CreateVisual()?;
                 holder.AddVisual(&p.visual, true, None)?;
-                self.root.AddVisual(&holder, true, None)?;
-                strips.push((p, holder, y0));
+                self.root.AddVisual(&holder, false, None)?;
+                let matrix = self.dev.CreateMatrixTransform()?;
+                holder.SetTransform(&matrix)?;
+                strips.push((p, holder, matrix, y0 as f32));
             }
             let local = |r: RECT| [r.left - m.left, r.top - m.top, r.right - m.left, r.bottom - m.top].map(|v| v as f32);
             let (from, to) = (local(from), local(to));
             let point = ((point.0 - m.left) as f32, (point.1 - m.top) as f32);
-            let start = Instant::now();
-            let (mut count, mut ready) = (0, Duration::ZERO);
-            loop {
-                let t = (start.elapsed().as_secs_f32() * speed / LENGTH).min(1.0);
-                for (_, v, y) in strips.iter() {
-                    let y = *y as f32;
-                    let (l, r, top, tall) = match what {
-                        Move::Glide(_) => {
-                            let [l, top, r, b] = glide(t, from, to);
-                            (l, r, top, (b - top) / h as f32)
-                        }
-                        // Whole pixels, or lines show between the strips.
-                        _ => {
-                            let t = if let Move::Rise(_) = what { (1.0 - t).powi(2) } else { t };
-                            let (l, r, at) = row(y, t, from, point);
-                            (l, r, at.round(), 1.0)
-                        }
-                    };
-                    v.SetTransform2(&Matrix3x2 { M11: (r - l) / w as f32, M12: 0.0, M21: 0.0, M22: tall, M31: l, M32: top })?;
+            let (w, h) = (w as f32, h as f32);
+            let length = LENGTH / speed;
+            // Scale and place of a strip at any time from 0 to 1.
+            let path = |y: f32, t: f32| -> [f32; 4] {
+                if pours {
+                    let t = if let Move::Rise(_) = what { (1.0 - t).powi(2) } else { t };
+                    let (l, r, at) = row(y, t, from, point);
+                    return [(r - l) / w, 1.0, l, at];
                 }
-                self.dev.Commit()?;
-                if count == 0 {
-                    let _ = SetWindowPos(
-                        self.over, Some(HWND_TOPMOST), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOACTIVATE | SWP_SHOWWINDOW,
-                    );
-                    ready = began.elapsed();
-                    if hidden.is_none() {
-                        *hidden = Hidden::new(window).ok();
-                    }
+                let [l, top, r, b] = match what {
+                    Move::Glide(_) => glide(t, from, to),
+                    Move::Pour(..) => shrink(leave(t), from, point),
+                    Move::Rise(_) => shrink(1.0 - arrive(t), from, point),
+                };
+                [(r - l) / w, (b - top) / h, l, top]
+            };
+            for (_, holder, matrix, y) in strips.iter() {
+                let at = path(*y, 0.0);
+                for (k, (row, column)) in ELEMENTS.into_iter().enumerate() {
+                    matrix.SetMatrixElement2(row, column, at[k])?;
                 }
-                count += 1;
-                if DwmFlush().is_err() {
-                    std::thread::sleep(Duration::from_millis(16));
-                }
-                if t >= 1.0 {
-                    return Ok((ready, count));
+                if let Move::Rise(_) = what {
+                    holder.cast::<IDCompositionVisual3>()?.SetOpacity2(if pours { 1.0 } else { 0.0 })?;
                 }
             }
+            self.dev.Commit()?;
+            let _ = SetWindowPos(self.over, Some(HWND_TOPMOST), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            if hidden.is_none() {
+                *hidden = Hidden::new(window).ok();
+            }
+            for (_, holder, matrix, y) in strips.iter() {
+                for (k, (row, column)) in ELEMENTS.into_iter().enumerate() {
+                    matrix.SetMatrixElement(row, column, &self.curve(length, |t| path(*y, t)[k])?)?;
+                }
+                let seen: Option<fn(f32) -> f32> = match what {
+                    Move::Pour(..) if !pours => Some(|t| 1.0 - smooth((t - 0.45) / 0.55)),
+                    Move::Rise(_) if !pours => Some(|t| smooth(t / 0.3)),
+                    _ => None,
+                };
+                if let Some(seen) = seen {
+                    holder.cast::<IDCompositionVisual3>()?.SetOpacity(&self.curve(length, seen)?)?;
+                }
+            }
+            self.dev.Commit()?;
+            let (ready, end) = (began.elapsed(), Instant::now() + Duration::from_secs_f32(length));
+            // Another window may want to move meanwhile.
+            while Instant::now() < end && NEWEST.load(SeqCst) == number {
+                std::thread::sleep(Duration::from_millis(4));
+            }
+            let _ = DwmFlush();
+            Ok(ready)
+        }
+    }
+
+    /// Something that changes over `length` seconds, for the compositor.
+    unsafe fn curve(&self, length: f32, f: impl Fn(f32) -> f32) -> Result<IDCompositionAnimation> {
+        const PARTS: usize = 24;
+        let step = 1.0 / PARTS as f32;
+        let h = length * step;
+        // Per second, from just inside the part, so corners stay corners.
+        let slope = |a: f32, b: f32| (f(b) - f(a)) / ((b - a) * length);
+        let near = step * 0.02;
+        unsafe {
+            let curve = self.dev.CreateAnimation()?;
+            for i in 0..PARTS {
+                let (a, b) = (i as f32 * step, (i + 1) as f32 * step);
+                let (p, q, v, u) = (f(a), f(b), slope(a, a + near), slope(b - near, b));
+                let d = (q - p) / h;
+                curve.AddCubic((a * length) as f64, p, v, (3.0 * d - 2.0 * v - u) / h, (v + u - 2.0 * d) / (h * h))?;
+            }
+            curve.End(length as f64, f(1.0))?;
+            Ok(curve)
         }
     }
 }
 
+/// Of a matrix: how wide, how tall, how far right, how far down.
+const ELEMENTS: [(i32, i32); 4] = [(0, 0), (1, 1), (2, 0), (2, 1)];
+
+/// Quick at once, then a long soft end.
+fn arrive(t: f32) -> f32 {
+    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4)
+}
+
+/// Sets off gently and speeds away.
+fn leave(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    t * t * (2.2 - 1.2 * t)
+}
+
+/// A window on its way into the taskbar: 0 is in place, 1 is gone.
+fn shrink(t: f32, from: [f32; 4], to: (f32, f32)) -> [f32; 4] {
+    let (w, h) = (from[2] - from[0], from[3] - from[1]);
+    let small = NECK * 2.0 / w.max(1.0);
+    let scale = 1.0 + (small - 1.0) * t;
+    let x = (from[0] + from[2]) / 2.0 * (1.0 - t) + to.0 * t;
+    let bottom = from[3] + (to.1 - from[3]) * t;
+    [x - w * scale / 2.0, bottom - h * scale, x + w * scale / 2.0, bottom]
+}
+
 /// Between two places, quick at first and soft at the end.
 fn glide(t: f32, from: [f32; 4], to: [f32; 4]) -> [f32; 4] {
-    let at = 1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4);
+    let at = arrive(t);
     std::array::from_fn(|i| from[i] + (to[i] - from[i]) * at)
 }
 
@@ -383,6 +455,14 @@ mod tests {
         assert!(y >= to.1 && (l - 278.0).abs() < 0.01 && (r - 322.0).abs() < 0.01);
         // Rows stay in order.
         assert!((0..20).all(|t| row(10.0, t as f32 / 20.0, from, to).2 > row(4.0, t as f32 / 20.0, from, to).2));
+    }
+
+    #[test]
+    fn shrinking_starts_in_place_and_ends_at_the_button() {
+        let from = [100.0, 50.0, 900.0, 650.0];
+        assert_eq!(shrink(leave(0.0), from, (300.0, 1080.0)), from);
+        let [l, t, r, b] = shrink(leave(1.0), from, (300.0, 1080.0));
+        assert!(((l + r) / 2.0 - 300.0).abs() < 0.1 && (r - l - 2.0 * NECK).abs() < 0.1 && b == 1080.0 && t > 1000.0);
     }
 
     #[test]

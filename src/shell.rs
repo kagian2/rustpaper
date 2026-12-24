@@ -112,11 +112,18 @@ impl Before {
 struct Touched {
     /// Border, corners and title bar as last set.
     set: (u32, i32, u32, u32),
+    /// Its title bar is acrylic; which backdrop and dark mode it had before.
+    glass: Option<(u32, u32)>,
     /// Percent; moves to its goal in small steps.
     clear: f32,
+    /// A folder window.
+    explorer: bool,
     ours: bool,
     /// Windows' own animations are off, as ours take their place.
     still: bool,
+    /// Not ours to animate: it runs as administrator, or draws its own
+    /// transparency. Windows' own animation stays.
+    native: bool,
     /// Where it is, and where on the taskbar the user clicked for it.
     place: Option<Place>,
     button: Option<i32>,
@@ -176,7 +183,7 @@ fn run() {
             }
             let moving = s.fade();
             let wait = if moving { 10 } else if s.wish.taskbar.style != Bar::Off || s.wish.windows.animate { 500 } else { u32::MAX };
-            MsgWaitForMultipleObjectsEx(None, wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            platform::rest(wait);
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 match msg.message {
                     WM_WISH => {
@@ -211,8 +218,10 @@ fn run() {
 }
 
 unsafe extern "system" fn event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
-    let other = event == EVENT_OBJECT_LOCATIONCHANGE && hwnd != platform::front();
-    if object == OBJID_WINDOW.0 && child == 0 && !hwnd.is_invalid() && !other {
+    // Moves are only reported for the program in use. Which of its windows is in
+    // front may not be known yet, so any will do, but not the parts of one.
+    let part = || event == EVENT_OBJECT_LOCATIONCHANGE && unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd;
+    if object == OBJID_WINDOW.0 && child == 0 && !hwnd.is_invalid() && !part() {
         unsafe {
             let _ = PostThreadMessageW(GetCurrentThreadId(), WM_WINDOW, WPARAM(hwnd.0 as usize), LPARAM(event as isize));
         }
@@ -246,10 +255,36 @@ fn on_taskbar() -> Option<i32> {
     matches!(class_name(under).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd").then_some(x)
 }
 
-fn put(hwnd: HWND, what: DWMWINDOWATTRIBUTE, value: u32) {
+fn put(hwnd: HWND, what: DWMWINDOWATTRIBUTE, value: u32) -> bool {
     // Refused for programs that run as administrator.
+    unsafe { DwmSetWindowAttribute(hwnd, what, &value as *const _ as _, 4) }.is_ok()
+}
+
+/// Let Windows fill a title bar with a blur of what is behind it. It belongs to
+/// the window then, so it moves with it and costs next to nothing.
+fn acrylic(hwnd: HWND, t: &mut Touched, on: bool) {
+    if on == t.glass.is_some() {
+        return;
+    }
+    let get = |what| {
+        let mut v = 0u32;
+        unsafe { DwmGetWindowAttribute(hwnd, what, &mut v as *mut _ as _, 4) }.ok().map(|_| v)
+    };
+    let (backdrop, dark) = if on {
+        let before = (get(DWMWA_SYSTEMBACKDROP_TYPE).unwrap_or(0), get(DWMWA_USE_IMMERSIVE_DARK_MODE).unwrap_or(0));
+        t.glass = Some(before);
+        (DWMSBT_TRANSIENTWINDOW.0 as u32, 1)
+    } else {
+        t.glass.take().unwrap_or_default()
+    };
+    put(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, backdrop);
+    put(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
+}
+
+/// Whether a window mixes itself with the desktop in a way we cannot undo.
+fn draws_through(hwnd: HWND) -> bool {
     unsafe {
-        let _ = DwmSetWindowAttribute(hwnd, what, &value as *const _ as _, 4);
+        GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_LAYERED.0 != 0 && GetLayeredWindowAttributes(hwnd, None, None, None).is_err()
     }
 }
 
@@ -283,7 +318,7 @@ impl Shell {
             true.into()
         }
         let w = &self.wish.windows;
-        if !w.borders && w.titles == Titles::Off && w.corners == Corners::Default && w.fade >= 100 && !w.animate {
+        if !w.borders && w.titles == Titles::Off && w.corners == Corners::Default && w.fade >= 100 && w.explorer >= 100 && !w.animate {
             return self.undo_windows();
         }
         let mut found = Vec::<isize>::new();
@@ -321,7 +356,7 @@ impl Shell {
     fn dress(&mut self, h: isize) {
         let hwnd = HWND(h as _);
         let w = self.wish.windows.clone();
-        let wanted = w.borders || w.titles != Titles::Off || w.corners != Corners::Default || w.fade < 100 || w.animate;
+        let wanted = w.borders || w.titles != Titles::Off || w.corners != Corners::Default || w.fade < 100 || w.explorer < 100 || w.animate;
         if !wanted || !is_app(hwnd) {
             return;
         }
@@ -341,20 +376,25 @@ impl Shell {
         let (title, text) = match w.titles {
             Titles::Off => (DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT),
             Titles::Color => (colors::bgr(mix(color, [18, 18, 20], if front { 0.72 } else { 0.86 })), DWMWA_COLOR_DEFAULT),
-            // The glass above picks the white text out.
-            Titles::Glass => (colors::bgr(glass::TITLE), 0xffffff),
+            Titles::Glass if glass::has_title(hwnd) => (DWMWA_COLOR_NONE, 0xffffff),
+            Titles::Glass => (DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT),
         };
         let new = (border, corners.0, title, text);
         let t = self.windows.entry(h).or_insert(Touched {
             clear: 100.0,
+            explorer: platform::class_name(hwnd) == "CabinetWClass",
             set: (DWMWA_COLOR_DEFAULT, 0, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT),
             ..Default::default()
         });
         if t.still != w.animate {
             t.still = w.animate;
-            put(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, t.still as u32);
+            t.native = draws_through(hwnd) || !put(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, t.still as u32);
+            if t.native {
+                log::debug!("{} keeps Windows' animations", class_name(hwnd));
+            }
         }
         let old = std::mem::replace(&mut t.set, new);
+        acrylic(hwnd, t, title == DWMWA_COLOR_NONE);
         if old.0 != new.0 {
             put(hwnd, DWMWA_BORDER_COLOR, new.0);
         }
@@ -396,11 +436,12 @@ impl Shell {
             (a.0 - b.0).abs() + (a.1 - b.1).abs() > 120
         };
         if let Some(old) = t.place.filter(far)
+            && !t.native
             && may_move()
             && !dragged(hwnd)
             && is_app(hwnd)
         {
-            genie::play(h, Move::Glide(old), self.wish.windows.speed);
+            genie::play(h, Move::Glide(old), self.wish.windows.speed, self.wish.windows.motion);
         }
         if let Some(t) = self.windows.get_mut(&h) {
             t.place = Some(now);
@@ -409,7 +450,7 @@ impl Shell {
 
     /// Where on the taskbar a window goes to or comes from.
     fn button(&mut self, h: isize) -> Option<(i32, i32)> {
-        let t = self.windows.get_mut(&h)?;
+        let t = self.windows.get_mut(&h).filter(|t| !t.native)?;
         let from = t.place?.seen;
         let screen = platform::monitor_at((from.left + from.right) / 2, (from.top + from.bottom) / 2);
         t.button = on_taskbar().or(t.button).filter(|x| (screen.left..screen.right).contains(x));
@@ -421,22 +462,23 @@ impl Shell {
     fn minimize(&mut self, h: isize) {
         let Some(from) = self.windows.get(&h).and_then(|t| t.place) else { return };
         if let Some(to) = self.button(h).filter(|_| self.wish.windows.animate && may_move()) {
-            genie::play(h, Move::Pour(from, to), self.wish.windows.speed);
+            genie::play(h, Move::Pour(from, to), self.wish.windows.speed, self.wish.windows.motion);
         }
     }
 
     fn rise(&mut self, h: isize) {
         if let Some(from) = self.button(h).filter(|_| self.wish.windows.animate && may_move()) {
-            genie::play(h, Move::Rise(from), self.wish.windows.speed);
+            genie::play(h, Move::Rise(from), self.wish.windows.speed, self.wish.windows.motion);
         }
     }
 
     /// Move windows towards how see-through they should be. True while any does.
     fn fade(&mut self) -> bool {
         let idle = self.wish.windows.fade.clamp(30, 100) as f32;
+        let folder = self.wish.windows.explorer.clamp(50, 100) as f32;
         let mut moving = false;
         for (h, t) in &mut self.windows {
-            let to = if *h == self.front { 100.0 } else { idle };
+            let to = if *h == self.front { 100.0 } else { idle }.min(if t.explorer { folder } else { 100.0 });
             if t.clear == to || *h == genie::moving() {
                 continue;
             }
@@ -466,6 +508,7 @@ impl Shell {
                 put(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 0);
                 genie::forget(hwnd);
             }
+            acrylic(hwnd, &mut t, false);
             t.clear = 100.0;
             unsafe { see_through(hwnd, &mut t) };
         }
@@ -478,7 +521,6 @@ impl Shell {
         let style = if off { "off".to_string() } else { self.style() };
         let glass = glass::Wish {
             bar: (!off && t.style == Bar::Glass).then_some((t.margin, t.radius)),
-            titles: self.wish.windows.titles == Titles::Glass,
             color: mix(self.color(if t.style == Bar::Glass { &t.color } else { "auto" }), [16, 16, 19], 0.6),
             look: self.wish.glass.clone(),
         };
@@ -503,6 +545,10 @@ impl Shell {
 
     fn style(&self) -> String {
         let t = &self.wish.taskbar;
+        if t.style == Bar::Dock {
+            let (margin, radius) = if (t.margin, t.radius) == (0, 0) { (6, 14) } else { (t.margin, t.radius) };
+            return format!("tint;#F0131316;{margin};{radius}");
+        }
         let [r, g, b] = match t.color.as_str() {
             "auto" => mix(self.color("auto"), [16, 16, 19], 0.6),
             c => self.color(c),
@@ -577,7 +623,7 @@ fn may_move() -> bool {
 }
 
 /// The user holds the window; it already goes where they pull it.
-pub fn dragged(h: HWND) -> bool {
+fn dragged(h: HWND) -> bool {
     let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
     unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(h, None), &mut info).is_ok() && info.flags.contains(GUI_INMOVESIZE) }
 }
