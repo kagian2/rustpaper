@@ -192,6 +192,10 @@ struct Island {
     /// The last song, still drawn while the pill folds away.
     peek: Option<Instant>,
     minute: (u16, u16),
+    /// When the windows around were last looked at, and what was found.
+    around: Option<Instant>,
+    game: bool,
+    free: bool,
     at_edge: u32,
     region: (i32, i32, i32, i32),
 }
@@ -243,10 +247,15 @@ impl Island {
 
     /// Decide what to show, four times a second. True if that calls for drawing.
     fn look(&mut self) -> Result<bool> {
-        self.settle()?;
+        // What is where takes the most time to find out.
+        let around = self.around.is_none_or(|t| t.elapsed() + Duration::from_millis(20) >= platform::look_every());
+        if around || self.config != config() || self.paint.as_ref().is_none_or(|p| p.lost()) {
+            self.settle()?;
+            let monitors: Vec<Rect> = platform::monitors().iter().map(|m| m.rect).collect();
+            self.game = platform::fullscreen_app(&monitors);
+        }
         let c = self.config.clone();
-        let monitors: Vec<Rect> = platform::monitors().iter().map(|m| m.rect).collect();
-        let quiet = !c.on || ui::away() || platform::fullscreen_app(&monitors);
+        let quiet = !c.on || ui::away() || self.game;
         media::watch(media::ISLAND, c.on && c.music);
         let new = if c.music { media::now() } else { None };
         let song = |t: &Option<Track>| t.as_ref().map(|t| (t.title.clone(), t.artist.clone()));
@@ -264,7 +273,11 @@ impl Island {
         let middle = (self.area.l + self.area.r) / 2;
         let half = (110.0 * s) as i32;
         let place = Rect::new(middle - half, self.area.t, middle + half, self.area.t + ((c.gap as f32 + 36.0) * s) as i32);
-        let free = c.show == Show::Always || platform::opaque_windows().iter().all(|w| w.intersect(place).is_none());
+        if around {
+            self.free = c.show == Show::Always || platform::opaque_windows().iter().all(|w| w.intersect(place).is_none());
+            self.around = Some(Instant::now());
+        }
+        let free = self.free;
         // Resting the cursor against the top edge brings it out.
         let edge = platform::cursor().is_some_and(|(x, y)| y <= self.area.t && (place.l..place.r).contains(&x));
         self.at_edge = if edge { self.at_edge + 1 } else { 0 };
@@ -481,6 +494,9 @@ fn run() -> Result<()> {
             track: None,
             peek: None,
             minute: (99, 99),
+            around: None,
+            game: false,
+            free: false,
             at_edge: 0,
             region: Default::default(),
         };

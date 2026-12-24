@@ -142,7 +142,10 @@ pub fn device() -> Result<ID3D11Device> {
             None,
             D3D_DRIVER_TYPE_HARDWARE,
             HMODULE::default(),
-            D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_SINGLETHREADED,
+            // The driver would start a dozen threads for each device.
+            D3D11_CREATE_DEVICE_BGRA_SUPPORT
+                | D3D11_CREATE_DEVICE_SINGLETHREADED
+                | D3D11_CREATE_DEVICE_PREVENT_INTERNAL_THREADING_OPTIMIZATIONS,
             None,
             D3D11_SDK_VERSION,
             Some(&mut d3d),

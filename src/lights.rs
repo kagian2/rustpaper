@@ -16,6 +16,9 @@ static WANTED: Mutex<Option<Rgb>> = Mutex::new(None);
 static CHANGED: Condvar = Condvar::new();
 static STATUS: Mutex<String> = Mutex::new(String::new());
 
+/// How long to wait for OpenRGB before asking again, at first and at most.
+const PATIENCE: (Duration, Duration) = (Duration::from_secs(15), Duration::from_secs(600));
+
 pub fn show(color: Option<Rgb>) {
     static START: std::sync::Once = std::sync::Once::new();
     let mut now = WANTED.lock().unwrap();
@@ -36,6 +39,7 @@ pub fn status() -> String {
 
 fn run() {
     let mut shown = None;
+    let mut wait = PATIENCE.0;
     loop {
         let wanted = {
             let mut now = WANTED.lock().unwrap();
@@ -58,11 +62,12 @@ fn run() {
             }
         };
         if result.is_ok() {
-            shown = wanted;
+            (shown, wait) = (wanted, PATIENCE.0);
         } else {
-            // It may be started later.
+            // It may be started later, but most people do not have it.
             let now = WANTED.lock().unwrap();
-            drop(CHANGED.wait_timeout(now, Duration::from_secs(15)));
+            let woken = !CHANGED.wait_timeout(now, wait).unwrap().1.timed_out();
+            wait = if woken { PATIENCE.0 } else { (wait * 2).min(PATIENCE.1) };
         }
     }
 }

@@ -500,6 +500,8 @@ pub struct Performance {
     /// Shaders lower their own resolution to stay under this share of the GPU.
     /// 0 turns the limit off.
     pub gpu_budget: u32,
+    /// Make copies of films that fit the screen; see `render/fit.rs`.
+    pub fit: bool,
 }
 
 impl Default for Wallpaper {
@@ -536,6 +538,7 @@ impl Default for Performance {
             pause_on_battery: p.pause_on_battery,
             render_scale: 100,
             gpu_budget: 10,
+            fit: true,
         }
     }
 }

@@ -13,6 +13,7 @@ use std::{
 use anyhow::Result;
 use image::{RgbaImage, imageops::FilterType};
 use windows::{
+    Foundation::TypedEventHandler,
     Media::Control::*,
     Storage::Streams::{DataReader, IRandomAccessStreamReference},
     Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx},
@@ -47,7 +48,9 @@ impl Track {
 }
 
 static NOW: Mutex<Option<Track>> = Mutex::new(None);
-static BUTTONS: Mutex<Option<Sender<Button>>> = Mutex::new(None);
+static BUTTONS: Mutex<Option<Sender<Option<Button>>>> = Mutex::new(None);
+/// How soon a player's news are read when it does not send any itself.
+const SELDOM: Duration = Duration::from_secs(5);
 /// Who wants to know, as bits.
 pub const ISLAND: u8 = 1;
 pub const WALLPAPER: u8 = 2;
@@ -66,7 +69,7 @@ pub fn press(b: Button) {
         t.playing = !t.playing;
     }
     if let Some(s) = &*BUTTONS.lock().unwrap() {
-        let _ = s.send(b);
+        let _ = s.send(Some(b));
     }
 }
 
@@ -80,12 +83,13 @@ pub fn watch(who: u8, on: bool) {
         return;
     }
     let (sender, buttons) = channel();
+    let news = sender.clone();
     *BUTTONS.lock().unwrap() = Some(sender);
     std::thread::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
-        if let Err(e) = follow(&buttons) {
+        if let Err(e) = follow(&news, &buttons) {
             log::warn!("now playing: {e:#}");
         }
         *NOW.lock().unwrap() = None;
@@ -93,17 +97,77 @@ pub fn watch(who: u8, on: bool) {
     });
 }
 
-fn follow(buttons: &Receiver<Button>) -> Result<()> {
+/// Has the player say when something changes, for as long as this exists.
+struct Ears {
+    session: Option<GlobalSystemMediaTransportControlsSession>,
+    tokens: [i64; 3],
+}
+
+impl Ears {
+    fn new(session: Option<GlobalSystemMediaTransportControlsSession>, news: &Sender<Option<Button>>) -> Self {
+        let mut tokens = [0; 3];
+        if let Some(s) = &session {
+            // One closure per kind of news, as each has a type of its own.
+            macro_rules! tell {
+                () => {{
+                    let news = news.clone();
+                    TypedEventHandler::new(move |_, _| {
+                        let _ = news.send(None);
+                        Ok(())
+                    })
+                }};
+            }
+            tokens = [
+                s.MediaPropertiesChanged(&tell!()).unwrap_or(0),
+                s.PlaybackInfoChanged(&tell!()).unwrap_or(0),
+                s.TimelinePropertiesChanged(&tell!()).unwrap_or(0),
+            ];
+        }
+        Self { session, tokens }
+    }
+}
+
+impl Drop for Ears {
+    fn drop(&mut self) {
+        if let Some(s) = &self.session {
+            let _ = s.RemoveMediaPropertiesChanged(self.tokens[0]);
+            let _ = s.RemovePlaybackInfoChanged(self.tokens[1]);
+            let _ = s.RemoveTimelinePropertiesChanged(self.tokens[2]);
+        }
+    }
+}
+
+fn follow(news: &Sender<Option<Button>>, buttons: &Receiver<Option<Button>>) -> Result<()> {
     let manager = GlobalSystemMediaTransportControlsSessionManager::RequestAsync()?.join()?;
+    let other = news.clone();
+    let token = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = other.send(None);
+        Ok(())
+    }))?;
+    let done = listen(&manager, news, buttons);
+    let _ = manager.RemoveCurrentSessionChanged(token);
+    done
+}
+
+fn listen(
+    manager: &GlobalSystemMediaTransportControlsSessionManager,
+    news: &Sender<Option<Button>>,
+    buttons: &Receiver<Option<Button>>,
+) -> Result<()> {
     // Covers often arrive a little after the title.
     let mut tries = 0;
+    let mut ears = Ears::new(None, news);
     while WANTED.load(SeqCst) != 0 {
         let session = manager.GetCurrentSession().ok();
+        if session != ears.session {
+            ears = Ears::new(session.clone(), news);
+        }
         let old = now();
         let new = session.as_ref().and_then(|s| read(s, old.as_ref(), &mut tries).ok()).filter(|t| !t.title.is_empty());
+        let waiting = new.as_ref().is_some_and(|t| t.cover.is_none()) && tries < 5;
         *NOW.lock().unwrap() = new;
-        match buttons.recv_timeout(Duration::from_millis(700)) {
-            Ok(b) => {
+        match buttons.recv_timeout(if waiting { Duration::from_millis(700) } else { SELDOM }) {
+            Ok(Some(b)) => {
                 if let Some(s) = &session {
                     let _ = match b {
                         Button::Previous => s.TrySkipPreviousAsync()?.join(),
@@ -111,6 +175,17 @@ fn follow(buttons: &Receiver<Button>) -> Result<()> {
                         Button::Next => s.TrySkipNextAsync()?.join(),
                     };
                     std::thread::sleep(Duration::from_millis(150));
+                }
+            }
+            // Players send several at once; read them together.
+            Ok(None) => {
+                std::thread::sleep(Duration::from_millis(100));
+                let mut later = None;
+                while let Ok(b) = buttons.try_recv() {
+                    later = later.or(b);
+                }
+                if let Some(b) = later {
+                    let _ = news.send(Some(b));
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}

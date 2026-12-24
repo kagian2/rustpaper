@@ -1,7 +1,9 @@
 //! Wallpaper engines. Each one draws into its own desktop window.
 
+pub mod fit;
 pub mod image;
 pub mod mpv;
+pub mod reel;
 pub mod shader;
 pub mod video;
 pub mod web;
