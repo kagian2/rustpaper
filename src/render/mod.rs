@@ -2,6 +2,7 @@
 
 pub mod image;
 pub mod mpv;
+pub mod reel;
 pub mod shader;
 pub mod video;
 pub mod web;
