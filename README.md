@@ -70,9 +70,9 @@ The wallpapers come from [MotionBGs](https://motionbgs.com). Your PC downloads t
 All of this is off until you turn it on, and turning it off brings back what you had.
 
 - **Taskbar** (Windows 11): clear, blurred, tinted, liquid glass or a dark dock that floats above the edge, with a color you choose or one from the wallpaper. It can also show the song that is playing: click to pause, scroll for the next one.
-- **App windows**: colored borders, colored or glass title bars, corner shape and see-through windows that are not in use. Windows shrink or pour into the taskbar when minimized, come back out of it and glide when maximized, at the speed you choose and the full refresh rate of the screen. File Explorer can be see-through. Programs that run as administrator keep the animations of Windows.
-- **Alt+Tab**: live pictures of all windows in one panel. A short tap switches at once. The arrow keys and the mouse choose too, and Delete closes a window.
-- **Start menu**: a small one on the Windows key. Type to find a program, Enter starts it, a right click puts it first. The Start button still opens the one of Windows.
+- **App windows**: colored borders, colored or glass title bars, corner shape and see-through windows that are not in use. Windows shrink or pour into the taskbar when minimized, at the speed you choose and the full refresh rate of the screen. File Explorer can be see-through. Programs that run as administrator keep the animations of Windows.
+- **Alt+Tab**: live pictures of all windows in one panel, the last used first, also above borderless games. Minimized windows show their last picture. A short tap switches at once. The arrow keys and the mouse choose too, and Delete closes a window.
+- **Start menu**: a clock, the date and twelve programs, on the Windows key. Type to find any other, Enter starts it, a right click pins it. A taskbar that hides itself stays in sight while the menu is open. The Start button still opens the one of Windows.
 - **Glass**: the taskbar frosts and magnifies what is really behind it, live, and you choose how much. Title bars get the frosted glass of Windows, which costs the graphics card next to nothing. Title bars that an app draws itself, as Chrome, Discord and Explorer do, stay as they are.
 - **Accent color and lock screen** follow the wallpaper.
 - **Keyboard and PC lights** follow it too, through [OpenRGB](https://openrgb.org) with its server turned on.

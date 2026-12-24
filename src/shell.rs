@@ -123,8 +123,15 @@ struct Touched {
     /// A folder window.
     explorer: bool,
     ours: bool,
-    /// Windows' own animations are off, as ours take their place.
+    /// It is animated: by us when it minimizes or pours, by Windows
+    /// otherwise, which knows of it before anything can be seen.
     still: bool,
+    /// Windows' own animations are off right now, as ours come next.
+    quiet: bool,
+    /// It is minimized, as far as we were told, and when that or its size
+    /// changed. Windows may still be moving it.
+    gone: bool,
+    changed: Option<Instant>,
     /// Not ours to animate: it runs as administrator, or draws its own
     /// transparency. Windows' own animation stays.
     native: bool,
@@ -140,6 +147,10 @@ struct Shell {
     before: Before,
     windows: HashMap<isize, Touched>,
     front: isize,
+    /// The window in use, while the mouse is where one minimizes it.
+    hovered: isize,
+    /// Where the mouse was last, over which window in use, and since when.
+    mouse: ((i32, i32), isize, Instant),
     /// The style each taskbar has, and who was told.
     taskbar: Option<String>,
     /// Failed tries to get into this Explorer, and when the next one is due.
@@ -175,6 +186,8 @@ fn run() {
             before: Before::load(),
             windows: HashMap::new(),
             front: platform::front().0 as isize,
+            hovered: 0,
+            mouse: ((0, 0), 0, Instant::now()),
             taskbar: None,
             failed: (0, 0, Instant::now()),
             accent: None,
@@ -198,6 +211,7 @@ fn run() {
             let moving = s.fade();
             let watch = s.wish.taskbar.style != Bar::Off || s.wish.windows.animate;
             let left = look.saturating_duration_since(Instant::now()).as_millis() as u32 + 1;
+            let left = s.hover().map_or(left, |ms| left.min(ms));
             platform::rest(if moving { 10 } else if watch { left } else { u32::MAX });
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 match msg.message {
@@ -235,6 +249,9 @@ fn run() {
                 }
                 s.taskbar();
                 s.moved(s.front);
+                if s.settle() {
+                    look = look.min(Instant::now() + Duration::from_millis(200));
+                }
                 for h in s.windows.keys().filter(|h| genie::stray(HWND(**h as _))) {
                     genie::forget(HWND(*h as _));
                 }
@@ -317,6 +334,34 @@ fn acrylic(hwnd: HWND, t: &mut Touched, on: bool) {
     put(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
 }
 
+/// Turn Windows' own animations of a window off or on.
+fn quiet(hwnd: HWND, t: &mut Touched, on: bool) {
+    if t.still && !t.native && t.quiet != on && put(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, on as u32) {
+        t.quiet = on;
+        if on && unsafe { IsIconic(hwnd) }.as_bool() {
+            genie::ready(hwnd);
+        }
+    }
+}
+
+/// Whether the mouse is on the button that minimizes a window.
+fn on_minimize(hwnd: HWND, seen: RECT, (x, y): (i32, i32)) -> bool {
+    let scale = |v: i32| v * unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96) as i32 / 96;
+    let (across, down) = (seen.right - x, y - seen.top);
+    if !(0..scale(200)).contains(&across) || !(0..scale(48)).contains(&down) {
+        return false;
+    }
+    let mut hit = 0;
+    let at = (x as u16 as isize) | (y as u16 as isize) << 16;
+    unsafe { SendMessageTimeoutW(hwnd, WM_NCHITTEST, WPARAM(0), LPARAM(at), SMTO_ABORTIFHUNG, 15, Some(&mut hit)) };
+    match hit as u32 {
+        HTMINBUTTON => true,
+        HTMAXBUTTON | HTCLOSE => false,
+        // Apps that draw their own buttons do not say, but put them where all do.
+        _ => (scale(88)..scale(156)).contains(&across),
+    }
+}
+
 /// Whether a window takes orders from us; those of administrators do not.
 fn obeys(hwnd: HWND) -> bool {
     unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) }.is_ok()
@@ -374,9 +419,13 @@ impl Shell {
     fn window(&mut self, h: isize, event: u32) {
         match event {
             EVENT_OBJECT_DESTROY => drop(self.windows.remove(&h)),
-            EVENT_SYSTEM_MINIMIZESTART => self.minimize(h),
+            EVENT_SYSTEM_MINIMIZESTART => {
+                self.minimize(h);
+                self.changed(h, true);
+            }
             EVENT_SYSTEM_MINIMIZEEND => {
                 self.rise(h);
+                self.changed(h, false);
                 self.dress(h);
             }
             EVENT_OBJECT_LOCATIONCHANGE => self.moved(h),
@@ -435,14 +484,17 @@ impl Shell {
         });
         if t.still != w.animate {
             t.still = w.animate;
+            t.gone = unsafe { IsIconic(hwnd) }.as_bool();
+            let gone = w.motion == config::Flow::Genie && t.gone;
             // Asked first, or it would be left without any animation.
-            t.native = draws_through(hwnd) || !obeys(hwnd) || !put(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, t.still as u32);
+            t.native = draws_through(hwnd) || !obeys(hwnd) || !put(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, (t.still && gone) as u32);
+            t.quiet = t.still && gone && !t.native;
             if t.native {
                 log::debug!("{} keeps Windows' animations", class_name(hwnd));
             }
             if !t.still {
                 genie::forget(hwnd);
-            } else if !t.native && unsafe { IsIconic(hwnd) }.as_bool() {
+            } else if t.quiet {
                 genie::ready(hwnd);
             }
         }
@@ -495,7 +547,7 @@ impl Shell {
             (a.0 - b.0).abs() + (a.1 - b.1).abs() > 120
         };
         if let Some(old) = t.place.filter(far)
-            && !t.native
+            && t.quiet
             && t.framed
             && may_move()
             && !dragged(hwnd)
@@ -504,8 +556,106 @@ impl Shell {
             genie::play(h, Move::Glide(old), self.wish.windows.speed, self.wish.windows.motion);
         }
         if let Some(t) = self.windows.get_mut(&h) {
+            let size = |r: RECT| (r.right - r.left, r.bottom - r.top);
+            let same = t.place.is_some_and(|p| p.all == now.all);
+            if t.place.is_some_and(|p| size(p.all) != size(now.all)) {
+                t.changed = Some(Instant::now());
+            }
             t.place = Some(now);
+            if !same && self.hovered == h {
+                self.unhover();
+            }
         }
+    }
+
+    /// Have everything ready when the mouse gets to where windows minimize.
+    /// Returns when to look at the mouse again, if at all.
+    fn hover(&mut self) -> Option<u32> {
+        let h = self.front;
+        let ours = self.windows.get(&h).filter(|t| self.wish.windows.animate && t.still && !t.native && t.framed);
+        let hwnd = HWND(h as _);
+        // Just minimized, but the word of it is still to come; its picture has
+        // to stay until the animation begins.
+        if self.hovered == h && ours.is_some_and(|t| !t.gone) && unsafe { IsIconic(hwnd) }.as_bool() {
+            return Some(40);
+        }
+        // On its way, or back sooner than we are told.
+        if ours.is_some_and(|t| t.gone || t.changed.is_some_and(|c| c.elapsed() < Duration::from_millis(350))) {
+            self.unhover();
+            return Some(120);
+        }
+        let Some(place) = ours.and_then(|t| t.place).filter(|_| !unsafe { IsIconic(hwnd) }.as_bool()) else {
+            self.unhover();
+            return None;
+        };
+        let mouse = platform::cursor()?;
+        let (was, over, since) = self.mouse;
+        let same = (was, over) == (mouse, h);
+        if !same {
+            // Asked again as long as it moves.
+            self.mouse = (mouse, if genie::moving(h) { 0 } else { h }, Instant::now());
+            let on = platform::tested() && std::env::var_os("RUSTPAPER_HOVER").is_some() || on_minimize(hwnd, place.seen, mouse) || on_taskbar().is_some();
+            if on && self.hovered != h && !genie::moving(h) && may_move() {
+                self.unhover();
+                self.hovered = h;
+                let t = self.windows.get_mut(&h).unwrap();
+                quiet(hwnd, t, true);
+                // Not where the window is round, or lets others through.
+                if t.clear >= 100.0 {
+                    let scale = |v: i32| v * unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96) as i32 / 96;
+                    let (r, edge) = (place.seen, scale(8));
+                    let top = if t.glass.is_some() { scale(40) } else { edge };
+                    let part = RECT { left: r.left + edge, top: r.top + top, right: r.right - edge, bottom: r.bottom - edge };
+                    if part.right > part.left && part.bottom > part.top {
+                        genie::wait(Some((hwnd, place, part)));
+                    }
+                }
+            } else if !on {
+                self.unhover();
+            }
+        }
+        // Nobody gets anywhere and clicks sooner than this.
+        Some(if !same || since.elapsed() < Duration::from_secs(1) { 40 } else { 120 })
+    }
+
+    fn changed(&mut self, h: isize, gone: bool) {
+        if let Some(t) = self.windows.get_mut(&h) {
+            (t.gone, t.changed) = (gone, Some(Instant::now()));
+        }
+    }
+
+    fn unhover(&mut self) {
+        let h = std::mem::take(&mut self.hovered);
+        if h == 0 {
+            return;
+        }
+        genie::wait(None);
+        self.mouse.1 = 0;
+        let hwnd = HWND(h as _);
+        if let Some(t) = self.windows.get_mut(&h).filter(|_| !unsafe { IsIconic(hwnd) }.as_bool() && !genie::moving(h)) {
+            quiet(hwnd, t, false);
+        }
+    }
+
+    /// Windows moves all windows but those about to minimize, and those that
+    /// have to pour out of the taskbar again. Only once an animation is over:
+    /// this would cut it off. True if one is still under way.
+    fn settle(&mut self) -> bool {
+        let pours = self.wish.windows.motion == config::Flow::Genie;
+        let mut later = false;
+        for (h, t) in &mut self.windows {
+            let hwnd = HWND(*h as _);
+            let gone = unsafe { IsIconic(hwnd) }.as_bool();
+            t.gone = gone;
+            if t.quiet != (gone && pours) && *h != self.hovered && t.still && !t.native {
+                if genie::moving(*h) {
+                    later = true;
+                } else {
+                    quiet(hwnd, t, gone && pours);
+                }
+            }
+        }
+        later
     }
 
     /// Where a window is or was, and the point of the taskbar it goes to or
@@ -514,7 +664,8 @@ impl Shell {
         if !self.wish.windows.animate || !may_move() {
             return None;
         }
-        let t = self.windows.get_mut(&h).filter(|t| !t.native)?;
+        // Windows does it, if we did not see it coming.
+        let t = self.windows.get_mut(&h).filter(|t| t.quiet)?;
         // One that was minimized all the time was not seen anywhere yet.
         let from = t.place.or_else(|| genie::normal_place(HWND(h as _)))?;
         let r = from.seen;

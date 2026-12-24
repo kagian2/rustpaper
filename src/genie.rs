@@ -81,7 +81,13 @@ struct Job {
     motion: Flow,
 }
 
-static JOBS: Mutex<Option<Sender<Job>>> = Mutex::new(None);
+enum Order {
+    Play(Job),
+    /// Have a picture of this part of a window ready behind it, or none.
+    Wait(Option<(isize, RECT, RECT)>),
+}
+
+static JOBS: Mutex<Option<Sender<Order>>> = Mutex::new(None);
 
 /// Make what takes long to make, so the first animation starts at once.
 pub fn prepare() {
@@ -108,11 +114,29 @@ pub fn play(window: isize, what: Move, speed: u32, motion: Flow) -> bool {
     }
     MOVING.lock().unwrap().push(window);
     let job = Job { window, what, speed: speed.clamp(30, 300) as f32 / 100.0, motion };
-    let sent = JOBS.lock().unwrap().as_ref().is_some_and(|j| j.send(job).is_ok());
+    let sent = JOBS.lock().unwrap().as_ref().is_some_and(|j| j.send(Order::Play(job)).is_ok());
     if !sent {
         done(window);
     }
     sent
+}
+
+/// This window is about to minimize. It is gone some pictures before anyone is
+/// told, which looks like a flicker, so its picture already waits behind it.
+/// `place` is where it is, without the pixels that others might see through.
+pub fn wait(window: Option<(HWND, Place, RECT)>) {
+    let order = window.map(|(h, place, part)| {
+        let from = RECT {
+            left: part.left - place.all.left,
+            top: part.top - place.all.top,
+            right: part.right - place.all.left,
+            bottom: part.bottom - place.all.top,
+        };
+        (h.0 as isize, part, from)
+    });
+    if let Some(j) = JOBS.lock().unwrap().as_ref() {
+        let _ = j.send(Order::Wait(order));
+    }
 }
 
 /// End all animations; every window is back in place after this.
@@ -125,7 +149,7 @@ pub fn stop() {
     repair();
 }
 
-fn run(jobs: Receiver<Job>) -> Result<()> {
+fn run(jobs: Receiver<Order>) -> Result<()> {
     unsafe {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
     }
@@ -138,7 +162,15 @@ fn run(jobs: Receiver<Job>) -> Result<()> {
             None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
         match next {
-            Ok(job) => {
+            Ok(Order::Wait(what)) => {
+                shop.away();
+                if let Some((window, part, from)) = what
+                    && let Err(e) = shop.wait(HWND(window as _), part, from)
+                {
+                    log::debug!("no picture behind the window: {e:#}");
+                }
+            }
+            Ok(Order::Play(job)) => {
                 let window = job.window;
                 let old = acts.iter().position(|a| a.window.0 as isize == window).map(|i| acts.swap_remove(i));
                 let (what, began) = (job.what, Instant::now());
@@ -152,12 +184,19 @@ fn run(jobs: Receiver<Job>) -> Result<()> {
                         done(window);
                     }
                 }
+                if shop.behind.as_ref().is_some_and(|b| b.0.0 as isize == window) {
+                    // Until the moving one is surely on the screen. It has
+                    // hardly moved by then.
+                    std::thread::sleep(Duration::from_millis(16));
+                    shop.away();
+                }
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 for a in acts {
                     shop.finish(a);
                 }
+                shop.away();
                 return Ok(());
             }
         }
@@ -421,6 +460,8 @@ struct Shop {
     dev: IDCompositionDesktopDevice,
     /// Stages nobody uses now.
     spare: Vec<Stage>,
+    /// Waits behind a window that may minimize next, see `wait`.
+    behind: Option<(HWND, Stage, Picture)>,
 }
 
 impl Shop {
@@ -428,7 +469,7 @@ impl Shop {
         unsafe {
             let device = crate::paint::device()?;
             let dev: IDCompositionDesktopDevice = DCompositionCreateDevice3(&device.cast::<IDXGIDevice>()?)?;
-            let mut shop = Self { device, dwm: Dwm::get()?, dev, spare: Vec::new() };
+            let mut shop = Self { device, dwm: Dwm::get()?, dev, spare: Vec::new(), behind: None };
             shop.spare = vec![shop.stage()?, shop.stage()?];
             Ok(shop)
         }
@@ -451,6 +492,36 @@ impl Shop {
             let root = self.dev.CreateVisual()?;
             target.SetRoot(&root)?;
             Ok(Stage { _target: target, root, over })
+        }
+    }
+
+    fn wait(&mut self, window: HWND, part: RECT, from: RECT) -> Result<()> {
+        let stage = self.stage()?;
+        let result = unsafe {
+            self.dwm.picture(stage.over, window, from, &self.dev).and_then(|p| {
+                stage.root.AddVisual(&p.visual, true, None)?;
+                self.dev.Commit()?;
+                let (w, h) = (part.right - part.left, part.bottom - part.top);
+                SetWindowPos(stage.over, Some(window), part.left, part.top, w, h, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+                Ok(p)
+            })
+        };
+        match result {
+            Ok(p) => {
+                self.behind = Some((window, stage, p));
+                Ok(())
+            }
+            Err(e) => {
+                self.clear_stage(stage, Vec::new());
+                Err(e)
+            }
+        }
+    }
+
+    fn away(&mut self) {
+        if let Some((_, stage, picture)) = self.behind.take() {
+            self.clear_stage(stage, Vec::new());
+            drop(picture);
         }
     }
 
@@ -494,7 +565,7 @@ impl Shop {
     /// The window is where it goes, or gone.
     fn finish(&mut self, mut act: Act) {
         if let Some(h) = &mut act.hidden {
-            h.ready = matches!(act.what, Move::Pour(..)) && unsafe { IsIconic(act.window) }.as_bool();
+            h.ready = act.motion == Flow::Genie && matches!(act.what, Move::Pour(..)) && unsafe { IsIconic(act.window) }.as_bool();
         }
         // The real one is back before its picture goes.
         act.hidden = None;
