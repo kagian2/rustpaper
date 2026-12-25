@@ -81,8 +81,18 @@ struct Job {
     motion: Flow,
 }
 
+/// Windows that change places together, see `tile.rs`.
+#[derive(Clone, Copy, Debug)]
+pub struct Shift {
+    pub window: isize,
+    /// Where it goes, with its invisible border.
+    pub to: RECT,
+}
+
 enum Order {
     Play(Job),
+    /// Of all of them at once, and how fast.
+    Shift(Vec<Shift>, f32),
     /// Have a picture of this part of a window ready behind it, or none.
     Wait(Option<(isize, RECT, RECT)>),
 }
@@ -119,6 +129,33 @@ pub fn play(window: isize, what: Move, speed: u32, motion: Flow) -> bool {
         done(window);
     }
     sent
+}
+
+/// Move windows to new places, all in the same moment. One that is still on
+/// its way turns off from where it is. False when they have to be moved by hand.
+pub fn shift(all: Vec<Shift>, speed: u32) -> bool {
+    prepare();
+    MOVING.lock().unwrap().extend(all.iter().map(|s| s.window));
+    SHIFTED.lock().unwrap().extend(all.iter().map(|s| (s.window, s.to)));
+    let windows: Vec<isize> = all.iter().map(|s| s.window).collect();
+    let order = Order::Shift(all, speed.clamp(30, 300) as f32 / 100.0);
+    let sent = JOBS.lock().unwrap().as_ref().is_some_and(|j| j.send(order).is_ok());
+    if !sent {
+        windows.into_iter().for_each(done);
+    }
+    sent
+}
+
+/// Where windows were sent by [`shift`] and nobody has noticed yet.
+static SHIFTED: Mutex<Vec<(isize, RECT)>> = Mutex::new(Vec::new());
+
+/// Whether a window is in its new place because it was sent there, which has
+/// been seen already. Says so once.
+pub fn was_sent(window: isize, to: RECT) -> bool {
+    let mut all = SHIFTED.lock().unwrap();
+    let found = all.iter().any(|s| *s == (window, to));
+    all.retain(|s| s.0 != window);
+    found
 }
 
 /// This window is about to minimize. It is gone some pictures before anyone is
@@ -189,6 +226,24 @@ fn run(jobs: Receiver<Order>) -> Result<()> {
                     // hardly moved by then.
                     std::thread::sleep(Duration::from_millis(16));
                     shop.away();
+                }
+            }
+            Ok(Order::Shift(all, speed)) => {
+                let began = Instant::now();
+                let count = all.len();
+                let windows: Vec<isize> = all.iter().map(|s| s.window).collect();
+                match shop.shift(all, speed, &mut acts) {
+                    Ok(()) => log::debug!("{count} windows move after {:?}", began.elapsed()),
+                    Err(e) => log::debug!("windows change places: {e:#}"),
+                }
+                // Those that could not move were counted in as well.
+                let mut all = MOVING.lock().unwrap();
+                for w in windows {
+                    let there = acts.iter().filter(|a| a.window.0 as isize == w).count();
+                    while all.iter().filter(|m| **m == w).count() > there {
+                        let i = all.iter().position(|m| *m == w).unwrap();
+                        all.swap_remove(i);
+                    }
                 }
             }
             Err(RecvTimeoutError::Timeout) => {}
@@ -509,9 +564,19 @@ struct Act {
     began: Instant,
     length: Duration,
     end: Instant,
+    /// Where it is seen at the beginning and at the end, if it only moves.
+    track: Option<(RECT, RECT)>,
 }
 
 impl Act {
+    /// Where one sees it now, if it only moves.
+    fn seen(&self) -> Option<RECT> {
+        let (from, to) = self.track?;
+        let t = self.began.elapsed().as_secs_f32() / self.length.as_secs_f32().max(0.001);
+        let [l, t, r, b] = glide(t, sides(from), sides(to)).map(|v| v.round() as i32);
+        Some(RECT { left: l, top: t, right: r, bottom: b })
+    }
+
     /// How far into the taskbar the window is by now, from 0 to 1.
     fn sunk(&self) -> f32 {
         let t = (self.began.elapsed().as_secs_f32() / self.length.as_secs_f32()).min(1.0);
@@ -610,7 +675,7 @@ impl Shop {
         };
         let now = Instant::now();
         let mut act =
-            Act { window, what: job.what, motion: job.motion, stage, strips: Vec::new(), hidden: None, began: now, length: Duration::ZERO, end: now };
+            Act { window, what: job.what, motion: job.motion, stage, strips: Vec::new(), hidden: None, began: now, length: Duration::ZERO, end: now, track: None };
         let mut old = old;
         if let Some(o) = &mut old {
             act.hidden = o.hidden.take();
@@ -629,6 +694,135 @@ impl Shop {
                 Err(e)
             }
         }
+    }
+
+    /// Everything takes its new place at once: first pictures stand where the
+    /// windows are, then the windows themselves go, unseen, and then the
+    /// pictures follow them.
+    fn shift(&mut self, all: Vec<Shift>, speed: f32, acts: &mut Vec<Act>) -> Result<()> {
+        struct Going {
+            act: Act,
+            from: RECT,
+            to: RECT,
+            matrix: IDCompositionMatrixTransform,
+            holder: IDCompositionVisual2,
+            before: RECT,
+        }
+        let mut going: Vec<Going> = Vec::new();
+        let mut old_acts = Vec::new();
+        let now = Instant::now();
+        let force = |s: &Shift| unsafe {
+            let r = s.to;
+            let _ = SetWindowPos(HWND(s.window as _), None, r.left, r.top, r.right - r.left, r.bottom - r.top, QUIET);
+        };
+        for s in &all {
+            let window = HWND(s.window as _);
+            let mut old = acts.iter().position(|a| a.window == window).map(|i| acts.swap_remove(i));
+            let made = (|| -> Result<Going> {
+                let p = place(window).context("not there")?;
+                let from = old.as_ref().and_then(|o| o.seen()).unwrap_or(p.seen);
+                let stage = self.stage()?;
+                let (w, h) = (p.seen.right - p.seen.left, p.seen.bottom - p.seen.top);
+                let (x, y) = p.border;
+                unsafe {
+                    let over = stage.over;
+                    let picture = self.dwm.picture(over, window, RECT { left: x, top: y, right: x + w, bottom: y + h }, (w, h), &self.dev)?;
+                    let holder = self.dev.CreateVisual()?;
+                    holder.AddVisual(&picture.visual, true, None)?;
+                    stage.root.AddVisual(&holder, false, None)?;
+                    let matrix = self.dev.CreateMatrixTransform()?;
+                    holder.SetTransform(&matrix)?;
+                    // The stage covers both places, also on two monitors.
+                    let room = around(from, s.to);
+                    pose(&matrix, (w, h), local(from, room))?;
+                    self.dev.Commit()?;
+                    SetWindowPos(over, Some(HWND_TOPMOST), room.left, room.top, room.right - room.left, room.bottom - room.top, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+                    let strip = Strip { _picture: picture, holder: holder.clone(), matrix: Matrix::Flat(matrix.clone()), rows: (0.0, h as f32) };
+                    let act = Act {
+                        window, what: Move::Glide(p), motion: Flow::Smooth, stage, strips: vec![strip], hidden: None,
+                        began: now, length: Duration::ZERO, end: now, track: None,
+                    };
+                    Ok(Going { act, from, to: s.to, matrix, holder, before: p.all })
+                }
+            })();
+            match made {
+                Ok(mut g) => {
+                    g.act.hidden = old.as_mut().and_then(|o| o.hidden.take());
+                    going.push(g);
+                }
+                Err(e) => {
+                    log::debug!("a window moves without a picture: {e:#}");
+                    force(s);
+                }
+            }
+            old_acts.extend(old);
+        }
+        unsafe {
+            let _ = DwmFlush();
+        }
+        for o in old_acts {
+            self.clear(o);
+        }
+        for g in &mut going {
+            if g.act.hidden.is_none() {
+                g.act.hidden = Hidden::new(g.act.window).inspect_err(|e| log::debug!("{e:#}")).ok();
+            }
+            force(&Shift { window: g.act.window.0 as isize, to: g.to });
+        }
+        // Programs take their time to follow.
+        let asked = Instant::now();
+        let there = |g: &Going| {
+            let mut r = RECT::default();
+            unsafe { GetWindowRect(g.act.window, &mut r) }.is_err() || r == g.to || (r != g.before && asked.elapsed() > Duration::from_millis(30))
+        };
+        while asked.elapsed() < Duration::from_millis(90) && !going.iter().all(there) {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let length = LENGTH / speed;
+        let mut ready = Vec::new();
+        for mut g in going {
+            let result = (|| -> Result<()> {
+                let p = place(g.act.window).context("gone")?;
+                let (w, h) = (p.seen.right - p.seen.left, p.seen.bottom - p.seen.top);
+                let (x, y) = p.border;
+                let room = around(g.from, g.to);
+                unsafe {
+                    let over = g.act.stage.over;
+                    let picture = self.dwm.picture(over, g.act.window, RECT { left: x, top: y, right: x + w, bottom: y + h }, (w, h), &self.dev)?;
+                    g.holder.AddVisual(&picture.visual, true, None)?;
+                    g.holder.RemoveVisual(&g.act.strips[0]._picture.visual)?;
+                    let (a, b) = (local(g.from, room), local(p.seen, room));
+                    let size = (w as f32, h as f32);
+                    let at = |t: f32| {
+                        let [l, t, r, b] = glide(t, a, b);
+                        [(r - l) / size.0, (b - t) / size.1, l, t]
+                    };
+                    for (k, (row, column)) in [(0, 0), (1, 1), (2, 0), (2, 1)].into_iter().enumerate() {
+                        g.matrix.SetMatrixElement(row, column, &self.curve(length, |t| at(t)[k])?)?;
+                    }
+                    g.act.strips[0]._picture = picture;
+                }
+                g.act.track = Some((g.from, p.seen));
+                Ok(())
+            })();
+            match result {
+                Ok(()) => ready.push(g.act),
+                Err(e) => {
+                    log::debug!("a window cannot be followed: {e:#}");
+                    g.act.hidden = None;
+                    self.clear_stage(g.act.stage, g.act.strips);
+                }
+            }
+        }
+        unsafe { self.dev.Commit()? };
+        let now = Instant::now();
+        for mut a in ready {
+            a.began = now;
+            a.length = Duration::from_secs_f32(length);
+            a.end = now + a.length + Duration::from_millis(12);
+            acts.push(a);
+        }
+        Ok(())
     }
 
     /// The window is where it goes, or gone.
@@ -800,6 +994,32 @@ impl Shop {
     }
 }
 
+
+/// Moves a window and nothing else, without waiting for its program.
+pub const QUIET: SET_WINDOW_POS_FLAGS = SET_WINDOW_POS_FLAGS(SWP_NOZORDER.0 | SWP_NOACTIVATE.0 | SWP_NOOWNERZORDER.0 | SWP_ASYNCWINDOWPOS.0);
+
+fn sides(r: RECT) -> [f32; 4] {
+    [r.left, r.top, r.right, r.bottom].map(|v| v as f32)
+}
+
+/// As seen from the corner of `room`.
+fn local(r: RECT, room: RECT) -> [f32; 4] {
+    [r.left - room.left, r.top - room.top, r.right - room.left, r.bottom - room.top].map(|v| v as f32)
+}
+
+fn around(a: RECT, b: RECT) -> RECT {
+    RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) }
+}
+
+/// Put a picture of this size there.
+unsafe fn pose(m: &IDCompositionMatrixTransform, (w, h): (i32, i32), [l, t, r, b]: [f32; 4]) -> windows_core::Result<()> {
+    unsafe {
+        m.SetMatrixElement2(0, 0, (r - l) / w as f32)?;
+        m.SetMatrixElement2(1, 1, (b - t) / h as f32)?;
+        m.SetMatrixElement2(2, 0, l)?;
+        m.SetMatrixElement2(2, 1, t)
+    }
+}
 
 /// Quick at once, then a long soft end.
 fn arrive(t: f32) -> f32 {

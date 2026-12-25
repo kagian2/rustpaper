@@ -39,7 +39,8 @@ use crate::{
     platform,
     popup::{self, Popup, inside, row},
     shell, start,
-    status::{self, Status},
+    mixer::{self, Mixer},
+    status::{self, Status, Tune, Voice},
     switcher, tap, tray,
 };
 
@@ -212,6 +213,12 @@ enum News {
     Apps(Vec<App>, Vec<App>),
     Icon(String, Icon),
     Status(Status),
+    /// How loud each program is.
+    Voices(Vec<Voice>),
+    /// How loud this one is now, if it has sound at all.
+    Loud(String, Option<u32>),
+    /// Whose window this is.
+    Who(isize, (String, String)),
 }
 
 enum Ask {
@@ -220,6 +227,21 @@ enum Ask {
     Icon(String, i32, isize),
     Status,
     Volume(i32),
+    Voices,
+    /// Change programs by their files. The first is what to call it in the
+    /// answer, if one is wanted.
+    Tune(Option<String>, Vec<String>, Tune),
+    /// Look after Windows' taskbar; Explorer may be busy and let us wait.
+    Bar,
+}
+
+/// The dock may never wait for anybody. Say so if it did.
+fn lap(since: &mut Instant, what: &str) {
+    let took = since.elapsed();
+    if took > Duration::from_millis(80) {
+        log::debug!("dock: {what} took {took:?}");
+    }
+    *since = Instant::now();
 }
 
 /// Everything that takes long.
@@ -246,7 +268,22 @@ fn finder(asked: Receiver<Ask>, news: Sender<News>) {
                 let own = Some(HWND(window as _)).filter(|h| !h.is_invalid()).and_then(icons::of_window).filter(|i| i.w >= 32);
                 own.map_or_else(|| icons::load(&id, size), Ok).map(|i| News::Icon(id, icons::trim(i)))
             }
+            Ask::Bar => {
+                bar_away();
+                continue;
+            }
             Ask::Status => Ok(News::Status(status::read())),
+            Ask::Voices => Ok(News::Voices(status::voices())),
+            Ask::Tune(of, files, how) => {
+                let now = status::tune(&files, how);
+                match of {
+                    Some(id) => Ok(News::Loud(id, now)),
+                    None => {
+                        let _ = news.send(News::Status(status::read()));
+                        Ok(News::Voices(status::voices()))
+                    }
+                }
+            }
             Ask::Volume(by) => {
                 status::turn(by);
                 Ok(News::Status(status::read()))
@@ -261,6 +298,20 @@ fn finder(asked: Receiver<Ask>, news: Sender<News>) {
             }
             Err(e) => log::debug!("dock: {e:#}"),
         }
+    }
+}
+
+/// Finds out whose windows those are. One that is just starting can take long
+/// to say so.
+fn knower(asked: Receiver<isize>, news: Sender<News>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    while let Ok(h) = asked.recv() {
+        if news.send(News::Who(h, icons::identity(HWND(h as _)))).is_err() {
+            return;
+        }
+        wake();
     }
 }
 
@@ -365,6 +416,9 @@ enum Spot {
     Pill,
     More,
     Quick,
+    /// The sign for sound, and what is in the panel above it.
+    Sound,
+    Voice(mixer::Part),
     Clock,
     Small(usize),
     Choice(usize),
@@ -455,6 +509,9 @@ struct Dock {
     /// The small icons are open.
     more: Spring,
     calendar: Calendar,
+    mixer: Mixer,
+    /// How loud a program is after one turned the wheel on it, and since when.
+    loud: Option<(String, String, Instant)>,
     peek: Peek,
     /// The icon the mouse is on, and since when. `None` once it was clicked:
     /// what one wanted is done.
@@ -472,6 +529,9 @@ struct Dock {
     down: (f32, f32),
     held: String,
 }
+
+/// How long the volume of a program stands in place of its name.
+const LOUD: Duration = Duration::from_millis(1600);
 
 const SHEET: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.075, g: 0.075, b: 0.085, a: 1.0 };
 
@@ -500,6 +560,8 @@ impl Dock {
             popup: Popup::none(),
             more: Spring::new(0.0),
             calendar: Calendar::new(),
+            mixer: Mixer::new(),
+            loud: None,
             peek: Peek::new(),
             rests: None,
             busy: Instant::now(),
@@ -665,6 +727,39 @@ impl Dock {
         rect(x, all.top - 8.0 - calendar::TALL, calendar::WIDE, calendar::TALL)
     }
 
+    /// The sign for sound, and the panel above it.
+    fn sound(&self) -> Option<D2D_RECT_F> {
+        let [_, quick, ..] = self.second()?;
+        self.status.volume?;
+        Some(rect(quick.left + 6.0 + 24.0, quick.top, 24.0, quick.bottom - quick.top))
+    }
+
+    fn mixing(&self) -> D2D_RECT_F {
+        let (Some(s), Some([.., all])) = (self.sound(), self.second()) else { return rect(0.0, 0.0, 0.0, 0.0) };
+        let x = ((s.left + s.right - mixer::WIDE) / 2.0).clamp(12.0, self.wide - mixer::WIDE - 12.0);
+        let tall = self.mixer.tall();
+        rect(x, all.top - 8.0 - tall, mixer::WIDE, tall)
+    }
+
+    /// The line the hand is on.
+    fn tuning(&self) -> Option<usize> {
+        match self.pressed {
+            Some(Spot::Voice(mixer::Part::Line(i))) => Some(i),
+            _ => None,
+        }
+    }
+
+    /// The files of the program behind an icon, as sound knows them.
+    fn files(&self, i: usize) -> Vec<String> {
+        let item = &self.items[i];
+        let mut all: Vec<String> = item.windows.iter().filter_map(|h| self.known.get(h)).map(|k| k.1.clone()).collect();
+        all.push(item.app.file.clone());
+        all.retain(|f| !f.is_empty());
+        all.sort();
+        all.dedup();
+        all
+    }
+
     /// The windows above an icon, and the way there.
     fn peeking(&self) -> D2D_RECT_F {
         D2D_RECT_F { bottom: self.pill().top, ..self.peek.place }
@@ -690,6 +785,10 @@ impl Dock {
             let r = self.month();
             all.push(D2D_RECT_F { bottom: r.bottom + 8.0, ..r });
         }
+        if self.mixer.open {
+            let r = self.mixing();
+            all.push(D2D_RECT_F { bottom: r.bottom + 8.0, ..r });
+        }
         if self.peek.open {
             all.push(self.peeking());
         }
@@ -703,6 +802,9 @@ impl Dock {
         if self.calendar.open && inside(self.month(), x, y) {
             return Some(Spot::Day(Calendar::at(self.month(), x, y)));
         }
+        if self.mixer.open && inside(self.mixing(), x, y) {
+            return Some(Spot::Voice(self.mixer.at(self.mixing(), x, y)));
+        }
         if self.peek.open && inside(self.peek.place, x, y) {
             return self.peek.at(x, y).map(|(i, cross)| Spot::Window(i, cross));
         }
@@ -710,7 +812,8 @@ impl Dock {
             return (0..self.small.len()).find(|i| inside(self.small_at(*i), x, y)).map(Spot::Small);
         }
         if let Some([more, quick, clock, all]) = self.second() {
-            for (r, s) in [(more, Spot::More), (quick, Spot::Quick), (clock, Spot::Clock)] {
+            let sound = self.sound().unwrap_or(rect(-9.0, 0.0, 0.0, 0.0));
+            for (r, s) in [(sound, Spot::Sound), (more, Spot::More), (quick, Spot::Quick), (clock, Spot::Clock)] {
                 if (r.left..r.right).contains(&x) && y >= all.top {
                     return Some(s);
                 }
@@ -791,6 +894,9 @@ impl Dock {
                         c.pill(r, (r.bottom - r.top) / 2.0, faded(WHITE, if self.pressed == Some(s) { 0.14 } else { 0.08 }))?;
                     }
                 }
+                if let Some(r) = self.sound().filter(|_| self.spot == Some(Spot::Sound) || self.mixer.open) {
+                    c.pill(r, 12.0, faded(WHITE, if self.pressed == Some(Spot::Sound) { 0.14 } else { 0.08 }))?;
+                }
                 let ink = faded(WHITE, 0.92);
                 if more.right > more.left {
                     c.glyph(if self.more.to > 0.0 { '\u{E70D}' } else { '\u{E70E}' }, 10.0, more, faded(WHITE, 0.75))?;
@@ -832,6 +938,11 @@ impl Dock {
                 _ => None,
             };
             self.calendar.draw(c, self.month(), day, start::tint(), solid)?;
+            let part = match self.spot {
+                Some(Spot::Voice(p)) => Some(p),
+                _ => None,
+            };
+            self.mixer.draw(c, self.mixing(), part, self.tuning(), start::tint(), solid, |id, r| art.icons.get(id).map(|b| c.show(b, r, 1.0)).is_some())?;
             let chosen = match self.spot {
                 Some(Spot::Choice(i)) => Some(i),
                 _ => None,
@@ -844,7 +955,11 @@ impl Dock {
         if self.label.at < 0.02 {
             return Ok(());
         }
+        let loud = self.loud.as_ref().filter(|l| l.2.elapsed() < LOUD);
         let (text, over) = match self.named {
+            Some(Spot::App(i)) if i < self.items.len() && loud.is_some_and(|l| l.0 == self.items[i].app.id) => {
+                (loud.map_or("", |l| l.1.as_str()), self.icon(i, middles[i]))
+            }
             Some(Spot::App(i)) if i < self.items.len() => (self.items[i].app.name.as_str(), self.icon(i, middles[i])),
             Some(Spot::Small(i)) if i < self.small.len() => (self.small[i].tip.lines().next().unwrap_or(""), self.small_at(i)),
             _ => return Ok(()),
@@ -908,6 +1023,7 @@ impl Dock {
             _ => (self.mouse.0 - wide / 2.0, TALL - BELOW - self.high()),
         };
         self.calendar.close();
+        self.mixer.close();
         self.peek.close();
         self.popup.show(head, rows, wide, (x, top - 10.0 - h), rect(8.0, 0.0, self.wide - 16.0, TALL - 80.0));
         self.more.to = 0.0;
@@ -1029,7 +1145,7 @@ impl Dock {
         let was = (self.peek.open, self.peek.of.clone());
         // A click on one of the windows is not over when the button goes down.
         let still = matches!(self.pressed, None | Some(Spot::Window(..)));
-        let free = self.drag.is_none() && still && !self.popup.open && !self.calendar.open && self.more.to == 0.0;
+        let free = self.drag.is_none() && still && !self.popup.open && !self.calendar.open && !self.mixer.open && self.more.to == 0.0;
         let there = match self.spot {
             Some(Spot::App(i)) if free => self.items.get(i).filter(|x| !x.windows.is_empty()).map(|x| (i, x.app.id.clone())),
             _ => None,
@@ -1104,12 +1220,16 @@ impl Dock {
             if self.calendar.open && !matches!(spot, Some(Spot::Day(_) | Spot::Clock)) {
                 self.calendar.close();
             }
+            if self.mixer.open && !matches!(spot, Some(Spot::Voice(_) | Spot::Sound)) {
+                self.mixer.close();
+            }
         }
         match i {
             Input::Down => {
                 self.pressed = spot;
                 self.since = Instant::now();
                 self.down = self.mouse;
+                self.slide(ask);
                 if let Some(Spot::App(i)) = spot {
                     self.held = self.items[i].app.id.clone();
                     self.drag = self.items[i].pinned.then_some((i, self.mouse.0, false));
@@ -1147,6 +1267,22 @@ impl Dock {
                     }
                     Some(Spot::More) => self.more.to = 1.0 - self.more.to,
                     Some(Spot::Quick) => self.quick(Some(self.since)),
+                    Some(Spot::Sound) if self.mixer.open => self.mixer.close(),
+                    Some(Spot::Sound) => {
+                        let _ = ask.send(Ask::Voices);
+                        self.calendar.close();
+                        self.mixer.show();
+                    }
+                    Some(Spot::Voice(mixer::Part::Sign(i))) => {
+                        if let Some(v) = self.mixer.voices.get(i) {
+                            let _ = ask.send(Ask::Tune(None, vec![v.file.clone()], Tune::Quiet));
+                        }
+                    }
+                    Some(Spot::Voice(mixer::Part::Settings)) => {
+                        self.mixer.close();
+                        self.order(Do::Open("ms-settings:apps-volume".into()));
+                    }
+                    Some(Spot::Voice(_)) => {}
                     Some(Spot::Clock) => if self.calendar.open { self.calendar.close() } else { self.calendar.show() },
                     Some(Spot::Small(i)) => {
                         if let Some(s) = self.small.get(i) {
@@ -1169,7 +1305,7 @@ impl Dock {
                         s.press(tray::Press::Right, screen);
                     }
                 }
-                Some(Spot::Choice(_) | Spot::Day(_)) | None => {}
+                Some(Spot::Choice(_) | Spot::Day(_) | Spot::Voice(_)) | None => {}
                 Some(Spot::Window(..)) => {
                     let of = self.items.iter().position(|x| x.app.id == self.peek.of);
                     if let Some(i) = of {
@@ -1189,14 +1325,54 @@ impl Dock {
                 }
             }
             Input::Wheel(by) => {
-                if matches!(spot, Some(Spot::Quick)) {
-                    let _ = ask.send(Ask::Volume(by));
+                match spot {
+                    Some(Spot::Quick | Spot::Sound) => {
+                        let _ = ask.send(Ask::Volume(by));
+                        if self.mixer.open {
+                            let _ = ask.send(Ask::Voices);
+                        }
+                    }
+                    Some(Spot::Voice(mixer::Part::Line(i) | mixer::Part::Sign(i))) => {
+                        if let Some(v) = self.mixer.voices.get(i) {
+                            let _ = ask.send(Ask::Tune(None, vec![v.file.clone()], Tune::By(by)));
+                        }
+                    }
+                    Some(Spot::App(i)) => {
+                        // The name comes back in place of its windows, with
+                        // how loud it is.
+                        self.enough();
+                        let files = self.files(i);
+                        // Two and a half in a hundred, five for a usual wheel.
+                        let by = if by.abs() == 1 { by * 3 } else { by * 5 / 2 };
+                        let _ = ask.send(Ask::Tune(Some(self.items[i].app.id.clone()), files, Tune::By(by)));
+                    }
+                    _ => {}
                 }
                 if matches!(spot, Some(Spot::Day(_))) {
                     self.calendar.turn(-by.signum());
                 }
             }
         }
+    }
+
+    /// The hand is on a line and moves it.
+    fn slide(&mut self, ask: &Sender<Ask>) -> bool {
+        let Some(i) = self.tuning() else { return false };
+        let to = Mixer::loud_at(self.mixing(), i, self.mouse.0);
+        let Some(v) = self.mixer.voices.get_mut(i).filter(|v| v.volume != to || v.quiet) else { return false };
+        (v.volume, v.quiet) = (to, false);
+        let _ = ask.send(Ask::Tune(None, vec![v.file.clone()], Tune::To(to)));
+        true
+    }
+
+    /// How loud a program is now.
+    fn heard(&mut self, id: String, loud: Option<u32>) {
+        let Some(item) = self.items.iter().find(|i| i.app.id == id) else { return };
+        let text = match loud {
+            Some(v) => format!("{}  {v}%", item.app.name),
+            None => format!("{} plays no sound", item.app.name),
+        };
+        self.loud = Some((id, text, Instant::now()));
     }
 
     /// Follow the mouse; true if something looks different now.
@@ -1222,7 +1398,7 @@ impl Dock {
     }
 
     fn springs(&mut self) -> impl Iterator<Item = &mut Spring> {
-        let own = [&mut self.near, &mut self.label, &mut self.more, &mut self.popup.seen, &mut self.peek.seen];
+        let own = [&mut self.near, &mut self.label, &mut self.more, &mut self.popup.seen, &mut self.peek.seen, &mut self.mixer.seen];
         own.into_iter().chain(self.calendar.springs()).chain(self.items.iter_mut().flat_map(|i| [&mut i.born, &mut i.slide]))
     }
 
@@ -1340,7 +1516,12 @@ fn run() -> Result<()> {
         let _hooks = [hook(EVENT_SYSTEM_FOREGROUND), hook(EVENT_OBJECT_CLOAKED), hook(EVENT_OBJECT_UNCLOAKED)];
         let (ask, asked) = channel();
         let (send, news) = channel();
+        let (who, whom) = channel();
+        let tell = send.clone();
+        std::thread::spawn(move || knower(whom, tell));
         std::thread::spawn(move || finder(asked, send));
+        // Asked for, but not known yet.
+        let mut strange: HashSet<isize> = HashSet::new();
 
         let mut d = Dock::new(WISH.lock().unwrap().clone().unwrap_or_default());
         let mut pixels: HashMap<String, Arc<Icon>> = HashMap::new();
@@ -1358,15 +1539,20 @@ fn run() -> Result<()> {
         let mut stale = true;
         let mut blocked = false;
         let mut held = false;
+        // Where the mouse was when Start closed. It may lie on the dock, which
+        // goes all the same.
+        let mut dismissed = None::<(f32, f32)>;
         // When to look whether it can really be seen.
         let mut check = None::<Instant>;
         let _ = ask.send(Ask::Apps);
         let _ = ask.send(Ask::Status);
         loop {
             let mut msg = MSG::default();
+            let mut time = Instant::now();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 DispatchMessageW(&msg);
             }
+            lap(&mut time, "messages");
             let mut redraw = false;
             // Settings.
             if let Some(w) = WISH.lock().unwrap().clone().filter(|w| *w != d.wish) {
@@ -1400,6 +1586,24 @@ fn run() -> Result<()> {
                         pixels.insert(id, Arc::new(i));
                     }
                     News::Status(s) => d.status = s,
+                    News::Voices(mut all) => {
+                        for v in &mut all {
+                            // By the name people know, and its icon there.
+                            if let Some(i) = (0..d.items.len()).find(|i| !v.file.is_empty() && d.files(*i).contains(&v.file)) {
+                                (v.name, v.icon) = (d.items[i].app.name.clone(), d.items[i].app.id.clone());
+                            } else if let Some(a) = d.apps.iter().find(|a| !v.file.is_empty() && a.file == v.file) {
+                                (v.name, v.icon) = (a.name.clone(), a.id.clone());
+                            }
+                        }
+                        let held = d.tuning();
+                        d.mixer.take(all, held);
+                    }
+                    News::Loud(id, v) => d.heard(id, v),
+                    News::Who(h, name) => {
+                        strange.remove(&h);
+                        d.known.insert(h, name);
+                        stale = true;
+                    }
                 }
                 redraw = true;
             }
@@ -1407,7 +1611,7 @@ fn run() -> Result<()> {
             // What is where.
             if Instant::now() >= look {
                 look = Instant::now() + Duration::from_millis(1000);
-                bar_away();
+                let _ = ask.send(Ask::Bar);
                 let (r, k) = screen();
                 if (r, k) != (place, d.k) {
                     (place, d.k, layer) = (r, k, None);
@@ -1426,6 +1630,9 @@ fn run() -> Result<()> {
                 redraw |= d.tick();
                 if up {
                     let _ = ask.send(Ask::Status);
+                    if d.mixer.open {
+                        let _ = ask.send(Ask::Voices);
+                    }
                     let small = tray::all();
                     let same = small.len() == d.small.len()
                         && small.iter().zip(&d.small).all(|(a, b)| a.same(b) && a.tip == b.tip && match (&a.icon, &b.icon) {
@@ -1437,10 +1644,12 @@ fn run() -> Result<()> {
                     }
                 }
             }
+            lap(&mut time, "looking around");
             let calls = STIR.with_borrow_mut(|s| {
                 stale |= std::mem::take(&mut s.0);
                 std::mem::take(&mut s.1)
             });
+            lap(&mut time, "stir");
             let front = platform::front().0 as isize;
             if up && let Some(p) = panel() {
                 d.panel = Some(Instant::now());
@@ -1448,6 +1657,7 @@ fn run() -> Result<()> {
                     shut(p);
                 }
             }
+            lap(&mut time, "panel");
             if front != art.front {
                 art.front = front;
                 redraw = true;
@@ -1460,19 +1670,30 @@ fn run() -> Result<()> {
             if stale && !d.drag.is_some_and(|g| g.2) {
                 stale = false;
                 let all = switcher::shown();
+                lap(&mut time, "list");
                 d.known.retain(|h, _| all.iter().any(|w| w.0 as isize == *h));
                 let mut now = Vec::new();
                 for w in all {
                     let h = w.0 as isize;
-                    now.push((h, d.known.entry(h).or_insert_with(|| icons::identity(w)).clone()));
+                    match d.known.get(&h) {
+                        Some(name) => now.push((h, name.clone())),
+                        None => {
+                            if strange.insert(h) {
+                                let _ = who.send(h);
+                            }
+                        }
+                    }
                 }
+                lap(&mut time, "known");
                 d.arrange(now);
+                lap(&mut time, "arrange");
                 let unknown = d.items.iter().any(|i| d.apps.iter().all(|a| a.id != i.app.id));
                 if unknown && !d.apps.is_empty() && fresh.elapsed() > Duration::from_secs(60) {
                     fresh = Instant::now();
                     let _ = ask.send(Ask::Apps);
                 }
                 d.tell();
+                lap(&mut time, "tell");
                 redraw = true;
             }
             for h in calls {
@@ -1496,16 +1717,28 @@ fn run() -> Result<()> {
                 }
             }
 
+            for v in d.mixer.voices.iter().filter(|v| d.mixer.open && v.icon.contains(['\\', ':'])) {
+                if wanted.insert(v.icon.clone()) {
+                    let _ = ask.send(Ask::Icon(v.icon.clone(), size, 0));
+                }
+            }
+
+            lap(&mut time, "placing windows");
+
             // In sight or not.
             let hold = HOLD.load(SeqCst);
-            if std::mem::replace(&mut held, hold) && !hold {
-                // It goes together with the Start menu.
-                out = Instant::now().checked_sub(GRACE).unwrap_or(out);
-            }
+            let closed = std::mem::replace(&mut held, hold) && !hold;
             let mouse = platform::cursor().map_or((-9999.0, 0.0), |(x, y)| ((x - d.origin.0) as f32 / d.k, (y - d.origin.1) as f32 / d.k));
             // Tests may not move the mouse; they say what it rests on.
             let mouse = if !platform::tested() { mouse } else {
                 match std::env::var("RUSTPAPER_REST").as_deref() {
+                    Ok("sound") => {
+                        if !d.mixer.open && up {
+                            let _ = ask.send(Ask::Voices);
+                            d.mixer.show();
+                        }
+                        mouse
+                    }
                     Ok("clock") => {
                         if !d.calendar.open && up {
                             d.calendar.show();
@@ -1525,13 +1758,30 @@ fn run() -> Result<()> {
                 }
             };
             let buttons = [VK_LBUTTON, VK_RBUTTON].iter().any(|b| GetAsyncKeyState(b.0 as i32) < 0);
-            let over = up && (d.areas().iter().any(|r| inside(*r, mouse.0, mouse.1)) || mouse.1 >= TALL - 3.0 && mouse.1 < TALL && (0.0..d.wide).contains(&mouse.0));
-            if over || d.drag.is_some() {
+            if closed {
+                // It goes together with the Start menu.
+                out = Instant::now().checked_sub(GRACE).unwrap_or(out);
+                // Unless something in it was just clicked.
+                if !buttons && d.drag.is_none() {
+                    dismissed = Some(mouse);
+                    d.popup.close();
+                    d.calendar.close();
+                    d.mixer.close();
+                    d.more.to = 0.0;
+                }
+            }
+            if hold || !up && gone.is_none() && dismissed.is_some_and(|m| (m.0 - mouse.0).abs() + (m.1 - mouse.1).abs() > 6.0) {
+                dismissed = None;
+            }
+            let near_edge = near_edge && dismissed.is_none();
+            let over = up && dismissed.is_none() && (d.areas().iter().any(|r| inside(*r, mouse.0, mouse.1)) || mouse.1 >= TALL - 3.0 && mouse.1 < TALL && (0.0..d.wide).contains(&mouse.0));
+            if over || d.drag.is_some() || d.tuning().is_some() {
                 out = Instant::now();
             } else if buttons && up {
                 // A click elsewhere is a click elsewhere.
                 d.popup.close();
                 d.calendar.close();
+                d.mixer.close();
                 d.more.to = 0.0;
             }
             let free = d.wish.dock.hide == Hide::Covered && !blocked && {
@@ -1543,7 +1793,7 @@ fn run() -> Result<()> {
                 !platform::opaque_windows().iter().any(|w| w.l < r.r && w.r > r.l && w.t < r.b && w.b > r.t)
             };
             let tested = platform::tested() && std::env::var_os("RUSTPAPER_DOCK").is_some();
-            let want = hold || free || tested || d.popup.open || d.more.to > 0.0 || d.calendar.open
+            let want = hold || free || tested || d.popup.open || d.more.to > 0.0 || d.calendar.open || d.mixer.open
                 || !blocked && (near_edge && !buttons || up && out.elapsed() < GRACE);
             if want && !up {
                 let began = Instant::now();
@@ -1582,6 +1832,12 @@ fn run() -> Result<()> {
             // Moving.
             if seen.to > 0.0 {
                 redraw |= d.follow(mouse.0, mouse.1);
+                redraw |= d.slide(&ask);
+                // The name comes back after how loud it is.
+                if d.loud.as_ref().is_some_and(|l| l.2.elapsed() >= LOUD) {
+                    d.loud = None;
+                    redraw = true;
+                }
                 for i in INPUT.take() {
                     d.input(i, &ask);
                     redraw = true;
@@ -1601,11 +1857,11 @@ fn run() -> Result<()> {
             let moving = d.step(now.duration_since(last).as_secs_f32().min(0.05));
             last = now;
             if redraw || moving {
-                for i in &d.items {
-                    if !art.icons.contains_key(&i.app.id)
-                        && let Some(p) = pixels.get(&i.app.id)
+                for id in d.items.iter().map(|i| &i.app.id).chain(d.mixer.voices.iter().map(|v| &v.icon)) {
+                    if !art.icons.contains_key(id)
+                        && let Some(p) = pixels.get(id)
                     {
-                        art.icons.insert(i.app.id.clone(), l.canvas.bitmap(&p.px, p.w, p.h)?);
+                        art.icons.insert(id.clone(), l.canvas.bitmap(&p.px, p.w, p.h)?);
                     }
                 }
                 if let Err(e) = d.draw(l, &art) {
@@ -1633,6 +1889,9 @@ fn run() -> Result<()> {
                 }
                 if d.calendar.seen.at > 0.0 {
                     open.push(d.month());
+                }
+                if d.mixer.seen.at > 0.0 {
+                    open.push(d.mixing());
                 }
                 if d.peek.seen.at > 0.0 {
                     open.push(d.peek.place);
@@ -1681,6 +1940,7 @@ fn run() -> Result<()> {
                 d.peek.clear();
                 continue;
             }
+            lap(&mut time, "drawing");
             if moving {
                 let _ = DwmFlush();
             } else {
@@ -1947,6 +2207,19 @@ mod tests {
             d.peek.seen = Spring::new(1.0);
             d.spot = Some(Spot::Window(0, true));
             save(&d, "calendar");
+            d.peek.close();
+            d.peek.clear();
+            d.calendar = Calendar::new();
+            let voice = |name: &str, file: &str, icon: &str, volume, quiet| Voice { name: name.into(), file: file.into(), icon: icon.into(), volume, quiet };
+            let id = d.items[i].app.id.clone();
+            let all = vec![voice("Speakers", "", "", 62, false), voice("A game", "a", &id, 80, false), voice("Discord", "b", "", 35, false), voice("A browser", "c", &id, 40, true)];
+            d.mixer.take(all, None);
+            d.mixer.show();
+            d.mixer.seen = Spring::new(1.0);
+            d.spot = Some(Spot::Voice(mixer::Part::Line(1)));
+            d.loud = Some((id, "A game  80%".into(), Instant::now()));
+            (d.named, d.label) = (Some(Spot::App(i)), Spring::new(1.0));
+            save(&d, "mixer");
         }
     }
 }

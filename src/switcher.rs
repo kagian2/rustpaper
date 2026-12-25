@@ -301,7 +301,8 @@ unsafe fn odd(h: HWND) -> bool {
 pub fn shown() -> Vec<HWND> {
     unsafe extern "system" fn each(hwnd: HWND, out: LPARAM) -> BOOL {
         unsafe {
-            if !IsWindowVisible(hwnd).as_bool() || GetWindowTextLengthW(hwnd) == 0 {
+            // Asking for the length would wait for our own windows to answer.
+            if !IsWindowVisible(hwnd).as_bool() || InternalGetWindowText(hwnd, &mut [0; 4]) == 0 {
                 return true.into();
             }
             let ex = WINDOW_EX_STYLE(GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32);

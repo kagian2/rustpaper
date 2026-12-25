@@ -20,24 +20,32 @@ use windows::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-use crate::{genie, platform, shell, start, switcher};
+use crate::{clips, config::Config, genie, grab, overview, platform, shell, start, switcher, tile::{self, Way, Word}};
 
 static TAB: AtomicBool = AtomicBool::new(false);
 static START: AtomicBool = AtomicBool::new(false);
+/// Anything at all needs the keys.
+static WANTED: AtomicBool = AtomicBool::new(false);
+/// A game was in front when the Windows key went down: its keys are its own.
+static GAME: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 /// The Windows key is down, and nothing else was pressed since.
 static ALONE: AtomicBool = AtomicBool::new(false);
 /// A game had the screen for itself when Alt or the Windows key went down.
 static EXCLUSIVE: AtomicBool = AtomicBool::new(false);
 static LOOKER: OnceLock<Thread> = OnceLock::new();
+/// The last key kept from Windows, which does not know that it is down.
+static KEPT: AtomicU32 = AtomicU32::new(0);
 /// Marks the keys we send ourselves.
 const OURS: usize = 0x5250_4B59;
 
-pub fn configure(tab: bool, menu: bool) {
+pub fn configure(c: &Config) {
     static BEGIN: Once = Once::new();
-    TAB.store(tab, SeqCst);
-    START.store(menu, SeqCst);
-    if tab || menu {
+    TAB.store(c.switcher.on, SeqCst);
+    START.store(c.start.on, SeqCst);
+    let any = c.switcher.on || c.start.on || c.tiling.on || c.overview.on || c.clipboard.on || grab::on();
+    WANTED.store(any, SeqCst);
+    if any {
         BEGIN.call_once(|| {
             let looker = std::thread::spawn(|| loop {
                 std::thread::park();
@@ -47,9 +55,21 @@ pub fn configure(tab: bool, menu: bool) {
             std::thread::spawn(run);
         });
     }
+    wake();
+}
+
+fn wake() {
     unsafe {
         let _ = PostThreadMessageW(THREAD.load(SeqCst), WM_NULL, WPARAM(0), LPARAM(0));
     }
+}
+
+/// A window is pulled with the Windows key down, or was let go.
+pub fn busy() {
+    if grab::is_key(VK_LWIN) {
+        ALONE.store(false, SeqCst);
+    }
+    wake();
 }
 
 /// The switcher cannot work here.
@@ -62,9 +82,10 @@ fn run() {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         THREAD.store(GetCurrentThreadId(), SeqCst);
         let mut hook: Option<HHOOK> = None;
+        let mut mouse: Option<HHOOK> = None;
         let mut msg = MSG::default();
         loop {
-            let want = TAB.load(SeqCst) || START.load(SeqCst);
+            let want = WANTED.load(SeqCst);
             match hook {
                 None if want => {
                     let me = GetModuleHandleW(None).unwrap_or_default();
@@ -75,6 +96,14 @@ fn run() {
                     hook = None;
                 }
                 _ => {}
+            }
+            let pull = want && grab::wanted() && !GAME.load(SeqCst);
+            if pull != mouse.is_some() {
+                let me = GetModuleHandleW(None).unwrap_or_default();
+                match mouse.take() {
+                    Some(h) => drop(UnhookWindowsHookEx(h)),
+                    None => mouse = SetWindowsHookExW(WH_MOUSE_LL, Some(grab::mouse), Some(me.into()), 0).ok(),
+                }
             }
             if !GetMessageW(&mut msg, None, 0, 0).as_bool() {
                 return;
@@ -101,6 +130,17 @@ pub fn escape() {
         let input = INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: key } };
         unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
     }
+}
+
+/// Ctrl and V, for the window in use.
+pub fn paste() {
+    let press = |vk, flags| {
+        let key = KEYBDINPUT { wVk: vk, dwFlags: flags, dwExtraInfo: OURS, ..Default::default() };
+        INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: key } }
+    };
+    let up = KEYEVENTF_KEYUP;
+    let all = [press(VK_CONTROL, KEYBD_EVENT_FLAGS(0)), press(VK_V, KEYBD_EVENT_FLAGS(0)), press(VK_V, up), press(VK_CONTROL, up)];
+    unsafe { SendInput(&all, size_of::<INPUT>() as i32) };
 }
 
 /// Ours would not be seen, so Windows gets the keys. `game_in_front` is asked
@@ -156,6 +196,16 @@ unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                 }
             }
         }
+        if grab::is_key(vk) && down != held(vk) {
+            grab::key(down);
+            if down {
+                GAME.store(platform::game_in_front(), SeqCst);
+            } else if grab::pulled_once() {
+                // Alone, these keys open a menu.
+                nothing();
+            }
+            wake();
+        }
 
         if switcher::open() {
             match vk {
@@ -182,6 +232,54 @@ unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         } else if vk == VK_TAB && TAB.load(SeqCst) && info.flags.contains(LLKHF_ALTDOWN) && !held(VK_CONTROL) && !held(VK_LWIN) {
             if down && !step_aside() {
                 switcher::begin(held(VK_SHIFT));
+                nothing();
+                return swallow;
+            }
+        }
+
+        if !down && KEPT.load(SeqCst) == info.vkCode {
+            KEPT.store(0, SeqCst);
+        }
+        if down && held(VK_LWIN) | held(VK_RWIN) && !matches!(vk, VK_LWIN | VK_RWIN) && !platform::game_in_front() {
+            let (shift, ctrl, alt) = (held(VK_SHIFT), held(VK_CONTROL), held(VK_MENU));
+            let way = match vk {
+                VK_LEFT => Some(Way::Left),
+                VK_RIGHT => Some(Way::Right),
+                VK_UP => Some(Way::Up),
+                VK_DOWN => Some(Way::Down),
+                _ => None,
+            };
+            let word = match (way, shift, ctrl, alt) {
+                (Some(w), false, false, false) => Some(Word::Go(w)),
+                (Some(w), true, false, false) => Some(Word::Carry(w)),
+                (Some(w), false, false, true) => Some(Word::Push(w)),
+                (None, false, false, false) if vk == VK_T => Some(Word::Float),
+                (None, false, false, false) if vk == VK_Y => Some(Word::Monitor),
+                _ => None,
+            };
+            // Holding a key repeats it, which only makes sense for sizes.
+            let first = KEPT.load(SeqCst) != info.vkCode;
+            let ours = if let Some(w) = word.filter(|_| tile::on()) {
+                if first || matches!(w, Word::Push(_)) {
+                    tile::tell(w);
+                }
+                true
+            } else if vk == VK_TAB && !ctrl && !alt && overview::on() {
+                if first {
+                    overview::toggle();
+                }
+                true
+            } else if vk == VK_V && !shift && !ctrl && !alt && clips::on() {
+                if first {
+                    clips::open();
+                }
+                true
+            } else {
+                false
+            };
+            if ours {
+                KEPT.store(info.vkCode, SeqCst);
+                ALONE.store(false, SeqCst);
                 nothing();
                 return swallow;
             }

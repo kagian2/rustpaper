@@ -598,7 +598,9 @@ impl Shell {
             let (a, b) = (size(old.all), size(now.all));
             (a.0 - b.0).abs() + (a.1 - b.1).abs() > 120
         };
+        let sent = genie::was_sent(h, now.all);
         if let Some(old) = t.place.filter(far)
+            && !sent
             && t.quiet
             && t.framed
             && may_move()
@@ -986,6 +988,9 @@ fn may_move() -> bool {
 
 /// The user holds the window; it already goes where they pull it.
 fn dragged(h: HWND) -> bool {
+    if platform::held(h) {
+        return true;
+    }
     let mut info = GUITHREADINFO { cbSize: size_of::<GUITHREADINFO>() as u32, ..Default::default() };
     unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(h, None), &mut info).is_ok() && info.flags.contains(GUI_INMOVESIZE) }
 }

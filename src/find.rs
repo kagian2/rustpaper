@@ -121,6 +121,8 @@ pub enum Kind {
     File,
     Sum,
     Web,
+    /// Something that was copied, see `clips.rs`.
+    Clip,
 }
 
 pub fn kind(id: &str) -> Kind {
@@ -128,6 +130,8 @@ pub fn kind(id: &str) -> Kind {
         Kind::Sum
     } else if id.starts_with(GOOGLE) {
         Kind::Web
+    } else if id.starts_with(crate::clips::CLIP) {
+        Kind::Clip
     } else if id.as_bytes().get(1..3) == Some(br":\") || id.starts_with(r"\\") {
         Kind::File
     } else if TOOLS.iter().any(|t| t.1 == id) {

@@ -34,6 +34,10 @@ pub struct Config {
     pub switcher: Switcher,
     pub start: Start,
     pub windows: Windows,
+    pub tiling: Tiling,
+    pub overview: Overview,
+    pub grab: Grab,
+    pub clipboard: Clipboard,
     pub glass: Glass,
     pub general: General,
 }
@@ -316,6 +320,60 @@ pub struct Switcher {
 impl Default for Switcher {
     fn default() -> Self {
         Self { on: false, size: 100 }
+    }
+}
+
+/// Windows arrange themselves side by side.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tiling {
+    pub on: bool,
+    /// Monitors where they do not, like `\\.\DISPLAY2`.
+    pub skip: Vec<String>,
+    /// Pixels between windows, and to the edges of the screen.
+    pub gap: u32,
+    pub edge: u32,
+}
+
+impl Default for Tiling {
+    fn default() -> Self {
+        Self { on: false, skip: Vec::new(), gap: 10, edge: 12 }
+    }
+}
+
+/// All windows spread out next to each other, on Win+Tab.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Overview {
+    pub on: bool,
+}
+
+/// Pull windows by any part of them.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Grab {
+    /// Held meanwhile.
+    pub hold: Hold,
+}
+
+impl Default for Grab {
+    fn default() -> Self {
+        Self { hold: Hold::Off }
+    }
+}
+
+/// What was copied, on Win+V. It is never written to disk.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Clipboard {
+    pub on: bool,
+    /// How many to remember.
+    pub keep: u32,
+}
+
+impl Default for Clipboard {
+    fn default() -> Self {
+        Self { on: false, keep: 100 }
     }
 }
 

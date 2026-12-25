@@ -30,7 +30,7 @@ use crate::{
     config::Keys,
     crisp,
     keys, picker,
-    platform::{self, wide},
+    platform::{self, Stir, wide},
     render::web,
     shell, shop,
     thumbs,
@@ -241,7 +241,11 @@ fn tray(action: NOTIFY_ICON_MESSAGE) {
 unsafe extern "system" fn window_moved(
     _: HWINEVENTHOOK, event: u32, _: HWND, _: i32, _: i32, _: u32, _: u32,
 ) {
-    platform::stirred(event == EVENT_SYSTEM_MOVESIZESTART);
+    platform::stirred(match event {
+        EVENT_SYSTEM_MOVESIZESTART => Stir::Held,
+        EVENT_SYSTEM_MOVESIZEEND => Stir::LetGo,
+        _ => Stir::Other,
+    });
     cmd::send(Cmd::Look);
 }
 
@@ -296,6 +300,12 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         let _ = PostMessageW(Some(hwnd), WM_TRAY, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
                     }
                     None if words == ["start"] => crate::start::toggle(),
+                    None if words == ["overview"] && crate::overview::on() => crate::overview::toggle(),
+                    None if words == ["clipboard"] && crate::clips::on() => crate::start::clips(),
+                    None if words[0] == "tile" && crate::tile::on() => match crate::tile::parse(&words[1..]) {
+                        Some(w) => crate::tile::tell(w),
+                        None => return LRESULT(0),
+                    },
                     None if words[0] == "pick" => picker::command(words.get(1).unwrap_or(&"open")),
                     None => return LRESULT(0),
                 }

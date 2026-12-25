@@ -92,6 +92,13 @@ RustPaper: live wallpapers that stay off your GPU
   rustpaper pause | resume | next | previous | reload | settings | quit
   rustpaper pick [next|previous|take|close]
                                         open the picker, or steer it
+  rustpaper start | overview | clipboard
+                                        open or close one of them
+  rustpaper tile left|right|up|down [move|size]
+                                        use the window there, change places
+                                        with it, or move the line between
+  rustpaper tile float | monitor        let the window in use float, or stop
+                                        arranging windows on its monitor
   rustpaper snapshot <shader> <out.png> render one frame to a file
 
 <wallpaper> is an image, GIF, video, .html or .glsl file, a web address, a

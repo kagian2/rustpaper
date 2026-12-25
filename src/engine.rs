@@ -20,7 +20,7 @@ use crate::{
     geom::{Rect, visible_fraction},
     governor::{self, PauseReason, RenderDecision, SystemState},
     gpu::Gpu,
-    dock, extras, island, library, picker, start, strip, switcher, tap,
+    clips, dock, extras, grab, island, library, overview, picker, start, strip, switcher, tap, tile,
     platform::{self, Monitor, desktop::Desktop},
     render::{self, Frame, Wallpaper, web::Browser},
     shop,
@@ -216,6 +216,8 @@ struct Engine {
     /// The main wallpaper and its color, and a still of it for the lock screen.
     color: Option<(String, Option<colors::Rgb>)>,
     still: Option<std::path::PathBuf>,
+    /// What the overview shows behind the windows, once all of it is there.
+    backdrop: Option<Vec<(Rect, String)>>,
     slot: Option<Slot>,
     /// The library as the settings window shows it: for which sources, and when.
     shelf: Option<(Vec<String>, serde_json::Value, Instant)>,
@@ -266,6 +268,7 @@ pub fn run(config: Config) -> Result<()> {
         covered: None,
         color: None,
         still: None,
+        backdrop: None,
         slot: None,
         shelf: None,
     };
@@ -273,6 +276,7 @@ pub fn run(config: Config) -> Result<()> {
     let result = e.main_loop();
     start::leave();
     dock::leave();
+    tile::stop();
     shell::leave();
     e.screens.clear();
     if let Some(d) = &e.desktop {
@@ -552,6 +556,18 @@ impl Engine {
             thumbs::generate(missing);
             self.color = Some((source, color));
         }
+        if self.config.overview.on {
+            let shown: Vec<(Rect, String)> =
+                self.monitors.iter().filter_map(|m| Some((m.rect, self.screens.iter().find(|s| s.area.contains(m.rect))?.source.clone()))).collect();
+            if self.backdrop.as_ref() != Some(&shown) {
+                let mut missing = Vec::new();
+                let mut file = |s: &String| source::resolve(s).ok().and_then(|i| thumbs::lookup(s, &i, Size::Big, &mut missing)).map(|n| thumbs::dir().join(n));
+                overview::behind(shown.iter().filter_map(|(r, s)| Some((*r, file(s)?))).collect());
+                // Those that are still being made are there the next time.
+                self.backdrop = missing.is_empty().then_some(shown);
+                thumbs::generate(missing);
+            }
+        }
         lights::show(self.color.as_ref().and_then(|c| c.1).filter(|_| self.config.general.lights));
         start::color(self.color.as_ref().and_then(|c| c.1));
         shell::wish(shell::Wish {
@@ -683,8 +699,12 @@ impl Engine {
         dock::configure(&self.config.taskbar, &self.config.dock, self.config.island.hours24);
         strip::configure(self.config.taskbar.music);
         switcher::configure(&self.config.switcher);
+        clips::configure(&self.config.clipboard);
         start::configure(&self.config.start, self.config.island.hours24);
-        tap::configure(self.config.switcher.on, self.config.start.on);
+        tile::configure(&self.config.tiling, self.config.windows.speed);
+        overview::configure(self.config.overview.on);
+        grab::configure(self.config.grab.hold);
+        tap::configure(&self.config);
         update::keep(self.config.general.update);
         render::fit::configure(self.config.performance.fit);
     }
@@ -1104,6 +1124,7 @@ impl Engine {
             json!({
                 "screens": screens,
                 "library": library,
+                "monitors": self.monitors.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
                 "download": library::progress(),
                 "extras": extras::progress(),
                 "config": self.config,

@@ -6,6 +6,7 @@ mod apps;
 mod audio;
 mod calendar;
 mod cmd;
+mod clips;
 mod colors;
 mod config;
 mod crisp;
@@ -18,6 +19,7 @@ mod glass;
 mod geom;
 mod governor;
 mod gpu;
+mod grab;
 mod icons;
 mod island;
 mod keys;
@@ -25,6 +27,8 @@ mod library;
 mod lights;
 mod logger;
 mod media;
+mod mixer;
+mod overview;
 mod paint;
 mod peek;
 mod picker;
@@ -42,6 +46,7 @@ mod switcher;
 mod system;
 mod tap;
 mod thumbs;
+mod tile;
 mod tray;
 mod ui;
 mod update;
@@ -103,8 +108,8 @@ fn start(args: &[String]) -> Result<()> {
     let command = cmd::parse(&borrowed);
     let settings = borrowed == ["settings"];
     let pick = matches!(borrowed[..], ["pick"] | ["pick", "next" | "previous" | "take" | "close"]);
-    // Opens or closes the Start menu, to try it without the Windows key.
-    let menu = borrowed == ["start"];
+    // For other keyboards, scripts and to try things.
+    let menu = matches!(borrowed[..], ["start" | "overview" | "clipboard"]) || borrowed.first() == Some(&"tile") && tile::parse(&borrowed[1..]).is_some();
     if !words.is_empty() && command.is_none() && !settings && !pick && !menu {
         bail!("unknown command\n\n{}", cmd::HELP);
     }

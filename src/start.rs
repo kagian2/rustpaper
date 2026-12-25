@@ -28,7 +28,7 @@ use windows_core::w;
 use windows_numerics::Matrix3x2;
 
 use crate::{
-    apps,
+    apps, clips,
     cmd::{self, Cmd},
     colors::Rgb,
     config, dock,
@@ -56,6 +56,8 @@ const ICON: f32 = 44.0;
 const LIST: f32 = 120.0;
 const ROW: f32 = 44.0;
 const SMALL: f32 = 28.0;
+/// And for what was copied, where pictures need some room.
+const CLIP: f32 = 58.0;
 /// The letters at the right of all apps.
 const LETTERS: f32 = W - 36.0;
 /// How many programs are chosen for those who did not choose any.
@@ -80,7 +82,7 @@ pub fn configure(c: &config::Start, hours24: bool) {
     static START: Once = Once::new();
     *CONFIG.lock().unwrap() = Some(c.clone());
     LOOK.lock().unwrap().0 = hours24;
-    if c.on {
+    if c.on || clips::on() {
         START.call_once(|| {
             std::thread::spawn(|| {
                 if let Err(e) = run() {
@@ -114,6 +116,15 @@ pub fn toggle() {
         wake();
     }
 }
+
+/// Open it with what was copied, or close it there.
+pub fn clips() {
+    COPIED.store(true, SeqCst);
+    TOGGLE.fetch_add(1, SeqCst);
+    wake();
+}
+
+static COPIED: AtomicBool = AtomicBool::new(false);
 
 /// Draw it already, so that it is there the moment the key is let go.
 pub fn soon() {
@@ -326,6 +337,12 @@ enum Do {
     Pin(String),
     /// Text for the clipboard.
     Copy(String),
+    /// Something copied before: into the window one came from, only onto the
+    /// clipboard, or out of the list.
+    Paste(String),
+    Again(String),
+    Forget(String),
+    ForgetAll,
     /// Name and id. Asks once more first.
     Uninstall(String, String),
 }
@@ -402,6 +419,8 @@ enum View {
     All,
     /// For questions to Google.
     Web,
+    /// What was copied.
+    Clips,
 }
 
 /// Something one can choose.
@@ -410,6 +429,8 @@ enum Spot {
     App(usize),
     /// To all apps, or back from there.
     All,
+    /// To what was copied, or back from there.
+    Clips,
     User,
     Power,
     Choice(usize),
@@ -429,6 +450,9 @@ struct Menu {
     asks: (String, Vec<String>),
     web: bool,
     all: bool,
+    clips: bool,
+    /// It opened right there, so there is no way back.
+    direct: bool,
     /// The small menu, and what it belongs to.
     popup: Popup<Do>,
     of: Option<Spot>,
@@ -455,6 +479,8 @@ enum Act {
 
 /// The link at the right, above the programs.
 const ALL: D2D_RECT_F = D2D_RECT_F { left: W - LINE - 84.0, top: 124.0, right: W - LINE + 12.0, bottom: 156.0 };
+/// To what was copied, left of that.
+const CLIPS: D2D_RECT_F = D2D_RECT_F { left: ALL.left - 100.0, top: ALL.top, right: ALL.left - 4.0, bottom: ALL.bottom };
 /// The arrow back from all apps.
 const BACK: D2D_RECT_F = D2D_RECT_F { left: LINE - 12.0, top: 54.0, right: LINE + 24.0, bottom: 90.0 };
 const USER: D2D_RECT_F = D2D_RECT_F { left: LINE - 8.0, top: H - 54.0, right: LINE + 160.0, bottom: H - 14.0 };
@@ -474,6 +500,8 @@ impl Menu {
             asks: Default::default(),
             web: false,
             all: false,
+            clips: false,
+            direct: false,
             popup: Popup::none(),
             of: None,
             sure: false,
@@ -493,7 +521,7 @@ impl Menu {
     fn reset(&mut self) {
         (self.all, self.shift, self.spot, self.pressed, self.mouse) = (false, false, None, None, None);
         self.typed.clear();
-        self.web = false;
+        (self.web, self.clips, self.direct) = (false, false, false);
         (self.files, self.asks) = Default::default();
         self.search();
         (self.scroll, self.turn, self.popup) = (Spring::new(0.0), Spring::new(1.0), Popup::none());
@@ -513,6 +541,7 @@ impl Menu {
 
     fn view(&self) -> View {
         match (self.typed.is_empty(), self.all) {
+            _ if self.clips => View::Clips,
             _ if self.web => View::Web,
             (false, _) => View::Found,
             (_, true) => View::All,
@@ -522,7 +551,7 @@ impl Menu {
 
     /// What is typed decides what there is.
     fn typing(&self) -> bool {
-        matches!(self.view(), View::Found | View::Web)
+        matches!(self.view(), View::Found | View::Web | View::Clips)
     }
 
     /// Put together what there is for the typed text.
@@ -533,6 +562,13 @@ impl Menu {
             _ => None,
         };
         self.found.clear();
+        if self.clips {
+            self.found = clips::list(&typed);
+            if let Some(i) = on.and_then(|id| self.found.iter().position(|a| a.1 == id)) {
+                self.spot = Some(Spot::App(i));
+            }
+            return;
+        }
         if typed.is_empty() {
             return;
         }
@@ -563,9 +599,20 @@ impl Menu {
         }
     }
 
+    /// To what was copied, or back.
+    fn copied(&mut self, on: bool) {
+        self.popup.close();
+        (self.clips, self.web, self.all) = (on, false, false);
+        self.typed.clear();
+        self.spot = None;
+        self.search();
+        self.spot = (on && !self.found.is_empty()).then_some(Spot::App(0));
+        self.turn();
+    }
+
     /// To the page for Google, or back, with the same text.
     fn page(&mut self, web: bool) -> Act {
-        if self.web == web {
+        if self.web == web || self.clips {
             return Act::Nothing;
         }
         self.popup.close();
@@ -585,7 +632,7 @@ impl Menu {
     fn shown(&self) -> Vec<&App> {
         match self.view() {
             View::Home => self.chosen().iter().filter_map(|p| self.apps.iter().find(|a| a.1 == *p)).collect(),
-            View::Found | View::Web => self.found.iter().collect(),
+            View::Found | View::Web | View::Clips => self.found.iter().collect(),
             View::All => self.apps.iter().collect(),
         }
     }
@@ -609,7 +656,11 @@ impl Menu {
 
     /// How many are in a row, how tall it is, and where the first one starts.
     fn lines(&self) -> (usize, f32, f32) {
-        if self.view() == View::Home { (COLUMNS, CELL.1, GRID.1) } else { (1, ROW, LIST) }
+        match self.view() {
+            View::Home => (COLUMNS, CELL.1, GRID.1),
+            View::Clips => (1, CLIP, LIST),
+            _ => (1, ROW, LIST),
+        }
     }
 
     fn place(&self, i: usize) -> D2D_RECT_F {
@@ -639,6 +690,9 @@ impl Menu {
         let view = self.view();
         if (view == View::Home && inside(ALL, x, y)) || (view == View::All && inside(BACK, x, y)) {
             return Some(Spot::All);
+        }
+        if (view == View::Home && clips::on() && inside(CLIPS, x, y)) || (view == View::Clips && !self.direct && inside(BACK, x, y)) {
+            return Some(Spot::Clips);
         }
         let top = self.lines().2;
         if !(top..H - FOOT).contains(&y) {
@@ -686,6 +740,15 @@ impl Menu {
                 let mut rows = vec![row(Do::Open(id.clone()), '\u{E8A7}', "Open")];
                 match kind(&id) {
                     Kind::Sum | Kind::Web => return,
+                    Kind::Clip => {
+                        head = None;
+                        rows = vec![
+                            row(Do::Paste(id.clone()), '\u{E77F}', "Paste"),
+                            row(Do::Again(id.clone()), '\u{E8C8}', "Copy again"),
+                            row(Do::Forget(id), '\u{E74D}', "Remove"),
+                            row(Do::ForgetAll, '\u{E894}', "Remove all"),
+                        ];
+                    }
                     Kind::Tool => {
                         if !id.starts_with("ms-") {
                             rows.push(row(Do::Admin(id), '\u{E7EF}', "Run as administrator"));
@@ -747,6 +810,7 @@ impl Menu {
             Spot::App(i) => {
                 return self.shown().get(i).map_or(Act::Nothing, |a| match a.1.strip_prefix(find::SUM) {
                     Some(answer) => Act::Do(Do::Copy(answer.into())),
+                    None if kind(&a.1) == Kind::Clip => Act::Do(Do::Paste(a.1.clone())),
                     None => Act::Do(Do::Open(a.1.clone())),
                 });
             }
@@ -765,6 +829,7 @@ impl Menu {
                 self.spot = None;
                 self.turn();
             }
+            Spot::Clips => self.copied(!self.clips),
             Spot::Power | Spot::User if self.popup.open => self.popup.close(),
             Spot::Power | Spot::User => self.open(s, None),
             Spot::Letter(i) => {
@@ -830,6 +895,18 @@ impl Menu {
             (VK_ESCAPE, _) => {
                 match view {
                     View::Home => return Act::Close,
+                    View::Clips => {
+                        if !self.typed.is_empty() {
+                            self.typed.clear();
+                            self.search();
+                            self.spot = app(0);
+                        } else if self.direct {
+                            return Act::Close;
+                        } else {
+                            self.copied(false);
+                        }
+                        return Act::Redraw;
+                    }
                     View::Found => {
                         self.typed.clear();
                         self.search();
@@ -845,9 +922,15 @@ impl Menu {
                 if let Some(s) = spot.filter(|s| !matches!(s, Spot::App(i) if *i >= count)) {
                     return self.act(s);
                 }
+                if view == View::Clips {
+                    return Act::Nothing;
+                }
                 // Like the Run window for what is no program here.
                 let run = self.typed.trim();
                 return if run.is_empty() { Act::Nothing } else { Act::Do(Do::Open(run.into())) };
+            }
+            (VK_DELETE, Some(Spot::App(i))) if view == View::Clips => {
+                return self.found.get(i).map_or(Act::Nothing, |a| Act::Do(Do::Forget(a.1.clone())));
             }
             (VK_APPS, _) => {
                 let Some(i) = on else { return Act::Nothing };
@@ -857,7 +940,8 @@ impl Menu {
             (VK_TAB, spot) => match spot {
                 None => app(0),
                 Some(Spot::App(_)) if !self.typing() => Some(Spot::All),
-                Some(Spot::App(_) | Spot::All) => Some(Spot::User),
+                Some(Spot::All) if clips::on() && view == View::Home => Some(Spot::Clips),
+                Some(Spot::App(_) | Spot::All | Spot::Clips) => Some(Spot::User),
                 Some(Spot::User) => Some(Spot::Power),
                 _ => app(0),
             },
@@ -877,7 +961,9 @@ impl Menu {
             },
             (VK_RIGHT, Some(Spot::App(i))) if columns > 1 => app(i + 1),
             (VK_LEFT, Some(Spot::App(i))) if columns > 1 => app(i.saturating_sub(1)),
-            (VK_DOWN, Some(Spot::All)) => app(0),
+            (VK_DOWN, Some(Spot::All | Spot::Clips)) => app(0),
+            (VK_LEFT, Some(Spot::All)) if clips::on() && view == View::Home => Some(Spot::Clips),
+            (VK_RIGHT, Some(Spot::Clips)) => Some(Spot::All),
             (VK_UP, Some(Spot::User | Spot::Power)) => app(count),
             (VK_RIGHT, Some(Spot::User)) => Some(Spot::Power),
             (VK_LEFT, Some(Spot::Power)) => Some(Spot::User),
@@ -988,7 +1074,7 @@ impl Menu {
         let near = self.scroll.at - self.scroll.to;
         let seen = |r: D2D_RECT_F| (r.bottom > 0.0 && r.top < H) || (r.bottom + near > 0.0 && r.top + near < H);
         let shown = self.shown().into_iter().enumerate();
-        let drawn = |id: &str| !matches!(kind(id), Kind::Sum | Kind::Web);
+        let drawn = |id: &str| !matches!(kind(id), Kind::Sum | Kind::Web | Kind::Clip);
         shown.filter(|(i, a)| seen(self.place(*i)) && drawn(&a.1) && !self.icons.contains_key(&a.1)).map(|(_, a)| a.1.clone()).collect()
     }
 
@@ -997,6 +1083,8 @@ impl Menu {
         match self.view() {
             View::Found => "Ctrl \u{2192} for Google",
             View::Web => "Ctrl \u{2190} for apps and files",
+            View::Clips if self.found.is_empty() => "",
+            View::Clips => "Enter pastes, Delete removes",
             _ if matches!(self.spot, Some(Spot::App(_))) => "Right-click for more",
             _ => "Type to search",
         }
@@ -1070,6 +1158,10 @@ impl Menu {
         let ink = faded(WHITE, if over { 0.95 } else { 0.6 });
         c.line("All apps", 13.0, NORMAL, Align::Right, rect(ALL.left, ALL.top, 66.0, 32.0), ink)?;
         c.glyph('\u{E76C}', 9.0, rect(ALL.right - 26.0, ALL.top + 1.0, 14.0, 32.0), ink)?;
+        if clips::on() {
+            let ink = faded(WHITE, if self.under(c, Spot::Clips, CLIPS, 8.0)? { 0.95 } else { 0.6 });
+            c.line("Clipboard", 13.0, NORMAL, Align::Center, CLIPS, ink)?;
+        }
         self.clipped(c, GRID.1, || {
             for (i, (name, id)) in self.shown().into_iter().enumerate() {
                 let r = self.place(i);
@@ -1099,7 +1191,19 @@ impl Menu {
         let shown = self.shown();
         // What is typed takes the place of the clock.
         let head = rect(LINE - 2.0, 44.0, W - 2.0 * LINE, 56.0);
-        if view != View::All {
+        if view == View::Clips && self.typed.is_empty() {
+            let left = if self.direct { LINE - 2.0 } else { LINE + 36.0 };
+            if !self.direct {
+                let over = self.under(c, Spot::Clips, BACK, 10.0)?;
+                c.glyph('\u{E76B}', 15.0, BACK, faded(WHITE, if over { 0.95 } else { 0.6 }))?;
+            }
+            c.line("Clipboard", 34.0, LIGHT, Align::Left, rect(left, head.top, 400.0, 56.0), WHITE)?;
+            if shown.is_empty() {
+                for (i, text) in ["What you copy shows up here.", "It stays on this PC, and is forgotten when RustPaper closes."].iter().enumerate() {
+                    c.line(text, 13.0, NORMAL, Align::Left, rect(LINE, LIST + 4.0 + i as f32 * 22.0, W - 2.0 * LINE, 22.0), faded(WHITE, 0.5))?;
+                }
+            }
+        } else if view != View::All {
             if view == View::Web {
                 c.line("Google", 13.0, NORMAL, Align::Left, rect(LINE, 26.0, 200.0, 20.0), faded(WHITE, 0.6))?;
                 if self.typed.is_empty() {
@@ -1134,6 +1238,10 @@ impl Menu {
                 }
                 let on = self.under(c, Spot::App(i), r, 10.0)?;
                 let ink = faded(WHITE, if on { 1.0 } else { 0.82 });
+                if view == View::Clips {
+                    c.veil(self.clear(i), 0.0, || self.draw_clip(c, brushes, name, id, r, ink))?;
+                    continue;
+                }
                 c.veil(self.clear(i), 0.0, || {
                     self.draw_icon(c, brushes, id, (LINE, r.top + (ROW - SMALL) / 2.0), SMALL)?;
                     let room = W - 2.0 * LINE - 84.0;
@@ -1177,6 +1285,33 @@ impl Menu {
             }
         }
         Ok(())
+    }
+
+    /// Something that was copied: a picture as such, all else as text.
+    fn draw_clip(&self, c: &Canvas, brushes: &mut HashMap<String, ID2D1BitmapBrush>, name: &str, id: &str, r: D2D_RECT_F, ink: D2D1_COLOR_F) -> Result<()> {
+        let Some((sign, ago, small)) = clips::about(id) else { return Ok(()) };
+        let room = rect(LINE, r.top + 7.0, 78.0, CLIP - 14.0);
+        if small && !brushes.contains_key(id)
+            && let Some(p) = clips::small(id)
+        {
+            brushes.insert(id.into(), c.picture(&p.px, p.w, p.h)?);
+        }
+        let mut left = LINE + 44.0;
+        match brushes.get(id).filter(|_| small) {
+            Some(b) => unsafe {
+                let size = b.GetBitmap()?.GetPixelSize();
+                let (w, h) = (size.width.max(1) as f32, size.height.max(1) as f32);
+                let k = ((room.right - room.left) / w).min((room.bottom - room.top) / h);
+                let at = rect(room.left, (room.top + room.bottom - h * k) / 2.0, w * k, h * k);
+                b.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: at.left, M32: at.top });
+                c.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: at, radiusX: 5.0, radiusY: 5.0 }, b);
+                left = LINE + 94.0;
+            },
+            None => c.glyph(sign, 16.0, rect(LINE, r.top, 28.0, CLIP), faded(WHITE, 0.7))?,
+        }
+        let end = W - LINE;
+        c.line(&ago, 12.0, NORMAL, Align::Right, rect(end - 60.0, r.top, 60.0, CLIP), faded(WHITE, 0.45))?;
+        c.line(name, 14.0, NORMAL, Align::Left, rect(left, r.top, end - 72.0 - left, CLIP), ink)
     }
 
     fn draw_foot(&self, c: &Canvas) -> Result<()> {
@@ -1398,7 +1533,12 @@ fn run() -> Result<()> {
             if toggle {
                 TOGGLE.fetch_sub(1, SeqCst);
             }
-            if toggle && open && seen.to > 0.0 {
+            let copied = toggle && COPIED.swap(false, SeqCst);
+            if copied && open && seen.to > 0.0 && !menu.clips {
+                // From the first page over to there.
+                menu.copied(true);
+                redraw = true;
+            } else if toggle && open && seen.to > 0.0 {
                 close = true;
                 if !before.is_invalid() && !platform::tested() {
                     let _ = SetForegroundWindow(before);
@@ -1406,7 +1546,7 @@ fn run() -> Result<()> {
             } else if toggle || soon && !open {
                 let began = Instant::now();
                 let ready = (|| {
-                    if fresh.take().is_some_and(|f| f.elapsed() < Duration::from_secs(1)) {
+                    if fresh.take().is_some_and(|f| f.elapsed() < Duration::from_secs(1)) && !copied {
                         return Ok(());
                     }
                     let p = place();
@@ -1418,6 +1558,10 @@ fn run() -> Result<()> {
                     }
                     bar = p.bar;
                     menu.reset();
+                    if copied {
+                        menu.copied(true);
+                        (menu.direct, menu.turn) = (true, Spring::new(1.0));
+                    }
                     if made.as_ref().is_none_or(|m| m.0.canvas.lost() || m.2 != (p.x, p.y, p.w, p.h)) {
                         made = None;
                         let layer = Layer::new(paint::warm(&mut device)?, hwnd, (p.w as u32, p.h as u32), p.k)?;
@@ -1454,7 +1598,8 @@ fn run() -> Result<()> {
                         Ok(()) => {
                             open = true;
                             dock::hold(true);
-                            if let Some(bar) = bar {
+                            // Behind the dock it is hidden, and stays so.
+                            if let Some(bar) = bar.filter(|_| dock::height().is_none()) {
                                 hold(bar, hwnd);
                             }
                             if !platform::tested() && !SetForegroundWindow(hwnd).as_bool() {
@@ -1505,6 +1650,28 @@ fn run() -> Result<()> {
                         }
                         cmd::send(Cmd::Change("start".into(), "pins".into(), all.into()));
                         redraw = true;
+                    }
+                    Act::Do(what @ (Do::Forget(_) | Do::ForgetAll)) => {
+                        match what {
+                            Do::Forget(id) => clips::forget(&id),
+                            _ => clips::clear(),
+                        }
+                        let at = menu.spot;
+                        menu.search();
+                        let left = menu.found.len();
+                        menu.spot = match at {
+                            Some(Spot::App(i)) if left > 0 => Some(Spot::App(i.min(left - 1))),
+                            _ => None,
+                        };
+                        menu.roll(menu.scroll.to);
+                        redraw = true;
+                    }
+                    Act::Do(Do::Paste(id)) => {
+                        close = true;
+                        if !before.is_invalid() && !platform::tested() {
+                            let _ = SetForegroundWindow(before);
+                        }
+                        clips::take(&id, Some(before).filter(|b| !b.is_invalid() && !platform::tested()));
                     }
                     // Once it is on its way out: Windows may take its time.
                     Act::Do(what) => (close, after) = (true, Some(what)),
@@ -1558,7 +1725,8 @@ fn run() -> Result<()> {
                 Some(Do::Reveal(file)) => icons::reveal(&file),
                 Some(Do::Uninstall(name, id)) => apps::remove(&name, &id),
                 Some(Do::Power(p)) => power(p),
-                Some(Do::Pin(_)) | None => {}
+                Some(Do::Again(id)) => clips::take(&id, None),
+                Some(Do::Pin(_) | Do::Paste(_) | Do::Forget(_) | Do::ForgetAll) | None => {}
             }
             if failed || gone.is_some_and(|g| Instant::now() >= g) {
                 let _ = ShowWindow(hwnd, SW_HIDE);
@@ -1874,6 +2042,24 @@ mod tests {
                 m.search();
                 save(&mut m, "web_empty");
                 m.web = false;
+                clips::examples();
+                save(&mut m, "home_clips");
+                m.copied(true);
+                m.turn = Spring::new(1.0);
+                save(&mut m, "clips");
+                m.open(Spot::App(1), None);
+                m.popup.seen = Spring::new(1.0);
+                save(&mut m, "clips_menu");
+                m.popup = Popup::none();
+                "git".chars().for_each(|c| drop(m.input(Input::Letter(c))));
+                assert_eq!(m.shown().len(), 1);
+                save(&mut m, "clips_found");
+                clips::clear();
+                m.typed.clear();
+                m.direct = true;
+                m.search();
+                save(&mut m, "clips_none");
+                m.copied(false);
                 (m.all, m.spot) = (true, None);
                 save(&mut m, "all");
                 m.scroll = Spring::new(700.0);

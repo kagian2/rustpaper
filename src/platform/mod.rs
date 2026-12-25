@@ -3,7 +3,7 @@
 pub mod desktop;
 
 use std::{
-    sync::atomic::{AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicIsize, AtomicU64, Ordering::Relaxed},
     time::Duration,
 };
 
@@ -47,16 +47,48 @@ pub fn rest(ms: u32) {
 /// Counted in milliseconds since Windows started; the largest is "now, and on".
 static STIRRED: AtomicU64 = AtomicU64::new(0);
 
-/// Windows moved, came or went. With `on`, one is moving until told otherwise.
-pub fn stirred(on: bool) {
+/// What a window did.
+#[derive(Clone, Copy, PartialEq)]
+pub enum Stir {
+    /// Somebody took hold of one, and it moves until they let go.
+    Held,
+    LetGo,
+    /// Came, went or changed places with another.
+    Other,
+}
+
+pub fn stirred(how: Stir) {
     let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
-    STIRRED.store(if on { u64::MAX } else { now }, Relaxed);
+    if let Some(new) = stir(how, moving(), now) {
+        STIRRED.store(new, Relaxed);
+    }
+}
+
+fn stir(how: Stir, dragged: bool, now: u64) -> Option<u64> {
+    match how {
+        Stir::Held => Some(u64::MAX),
+        // The bar for snapping comes while a window is dragged; that does not
+        // end it.
+        Stir::Other if dragged => None,
+        _ => Some(now),
+    }
+}
+
+/// The window that is dragged by a key and the mouse, see `grab.rs`.
+static HELD: AtomicIsize = AtomicIsize::new(0);
+
+pub fn hold(window: Option<HWND>) {
+    HELD.store(window.map_or(0, |h| h.0 as isize), Relaxed);
+}
+
+pub fn held(window: HWND) -> bool {
+    HELD.load(Relaxed) == window.0 as isize && !window.is_invalid()
 }
 
 /// Somebody holds a window and moves it. Whatever can wait does: the hand
 /// notices the smallest delay.
 pub fn moving() -> bool {
-    STIRRED.load(Relaxed) == u64::MAX && (tested() || unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0)
+    HELD.load(Relaxed) != 0 || STIRRED.load(Relaxed) == u64::MAX && (tested() || unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0)
 }
 
 /// How often to look at what is where: often while things happen, seldom once
@@ -311,7 +343,15 @@ pub fn maximized_on_main() -> bool {
     found
 }
 
+/// Where tests say the mouse is.
+#[cfg(test)]
+pub static MOUSE: std::sync::Mutex<Option<(i32, i32)>> = std::sync::Mutex::new(None);
+
 pub fn cursor() -> Option<(i32, i32)> {
+    #[cfg(test)]
+    if let Some(m) = *MOUSE.lock().unwrap() {
+        return Some(m);
+    }
     let mut p = POINT::default();
     unsafe { GetCursorPos(&mut p).ok()? };
     Some((p.x, p.y))
@@ -379,6 +419,14 @@ pub fn steam_path() -> Option<std::path::PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_letting_go_ends_a_drag() {
+        assert_eq!(stir(Stir::Held, false, 5), Some(u64::MAX));
+        assert_eq!((stir(Stir::Other, true, 5), stir(Stir::LetGo, true, 5)), (None, Some(5)));
+        // Its end got lost, but nobody holds the button any more.
+        assert_eq!(stir(Stir::Other, false, 5), Some(5));
+    }
 
     /// What the regular looks around cost.
     #[test]

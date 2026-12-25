@@ -324,7 +324,8 @@ input[type=color]::-webkit-color-swatch { border: 1px solid var(--line); border-
       <nav aria-label="Parts of the desktop">
         <button data-part="taskbar"><span>Taskbar</span><small></small></button>
         <button data-part="start"><span>Start menu</span><small></small></button>
-        <button data-part="switcher"><span>Alt+Tab</span><small></small></button>
+        <button data-part="switcher"><span>Alt+Tab and overview</span><small></small></button>
+        <button data-part="tiling"><span>Window tiling</span><small></small></button>
         <button data-part="windows"><span>App windows</span><small></small></button>
         <button data-part="motion"><span>Animations</span><small></small></button>
         <button data-part="island"><span>Island</span><small></small></button>
@@ -372,18 +373,33 @@ input[type=color]::-webkit-color-swatch { border: 1px solid var(--line); border-
         <label class="row">Show what is playing <input type="checkbox" data-key="taskbar.music"></label>
         <p class="hint">Click the song to pause it, scroll on it for the next one</p>
         </div>
-        <p class="hint" data-only="taskbar.style dock">Rest on an app to see its windows and choose one. Middle click opens another, drag moves an app, right click has End task and Task Manager. The clock opens a calendar, and scrolling on the sound symbol changes the volume.</p>
+        <p class="hint" data-only="taskbar.style dock">Rest on an app to see its windows and choose one. Middle click opens another, drag moves an app, right click has End task and Task Manager. The clock opens a calendar, and the sound symbol opens the volume of each app. Scroll on an app to change only its volume.</p>
         <p class="hint" id="translucent" hidden>TranslucentTB is styling the taskbar too. Close it so they do not fight.</p>
       </section>
       <section class="card part" id="part-start" aria-label="Start menu" hidden>
         <label class="row">Use RustPaper's Start menu <input type="checkbox" data-key="start.on"></label>
         <p class="hint">Opens with the Windows key, on the main monitor. The Start button and shortcuts like Win+E stay as they are.</p>
         <dl><dt>Just type</dt><dd>Apps, files, Windows settings, or a sum like 15% of 80</dd><dt>Ctrl+Right</dt><dd>Ask Google instead, Ctrl+Left goes back</dd><dt>Middle click</dt><dd>Pin or unpin an app</dd><dt>Right click</dt><dd>Run as administrator, open its folder, uninstall</dd><dt>Ctrl+Shift+Enter</dt><dd>Run what you searched for as administrator</dd><dt>Shift with Restart</dt><dd>Restart into recovery</dd></dl>
+        <label class="row">Clipboard history on Win+V <input type="checkbox" data-key="clipboard.on"></label>
+        <label class="slide" data-only="clipboard.on true"><span>Things to remember <output class="num"></output></span><input type="range" min="20" max="300" step="10" data-key="clipboard.keep"></label>
+        <p class="hint">Text, pictures and files you copied, with search. Enter pastes, Delete removes. It stays in memory on this PC, is never saved, and skips what password managers mark as secret.</p>
       </section>
-      <section class="card part" id="part-switcher" aria-label="Alt+Tab" hidden>
+      <section class="card part" id="part-switcher" aria-label="Alt+Tab and overview" hidden>
         <label class="row">Use RustPaper's Alt+Tab <input type="checkbox" data-key="switcher.on"></label>
         <label class="slide"><span>Size of the windows <output class="num"></output></span><input type="range" min="60" max="180" step="10" data-key="switcher.size" data-unit="%"></label>
         <p class="hint">Always on the main monitor. Tab and the arrow keys choose, a click goes straight to a window, Delete closes one.</p>
+        <label class="row">Overview of all windows on Win+Tab <input type="checkbox" data-key="overview.on"></label>
+        <p class="hint">Spreads out every window on every monitor. Click one to go to it, or use the arrow keys and Enter. Middle click or Delete closes a window, Esc goes back. Takes the place of Windows' Task View.</p>
+      </section>
+      <section class="card part" id="part-tiling" aria-label="Window tiling" hidden>
+        <label class="row">Arrange windows side by side <input type="checkbox" data-key="tiling.on"></label>
+        <div data-only="tiling.on true">
+        <div id="tile-monitors"></div>
+        <label class="slide"><span>Space between windows <output class="num"></output></span><input type="range" min="0" max="48" step="2" data-key="tiling.gap" data-unit=" px" data-zero="None"></label>
+        <label class="slide"><span>Space at the edges <output class="num"></output></span><input type="range" min="0" max="80" step="2" data-key="tiling.edge" data-unit=" px" data-zero="None"></label>
+        </div>
+        <p class="hint">New windows take half the room of the one in use. Small windows, dialogs and games stay as they are. Turning this off puts every window back.</p>
+        <dl><dt>Win+Arrows</dt><dd>Go to the window there</dd><dt>Win+Shift+Arrows</dt><dd>Move the window there, also to the next monitor</dd><dt>Win+Alt+Arrows</dt><dd>Make it larger or smaller</dd><dt>Win+T</dt><dd>Let the window float, or put it back</dd><dt>Win+Y</dt><dd>Turn tiling on or off for this monitor</dd><dt>Drag a window</dt><dd>Drop it on another one to split that one</dd></dl>
       </section>
       <section class="card part" id="part-windows" aria-label="App windows" hidden>
         <label class="row">Colored borders <input type="checkbox" data-key="windows.borders"></label>
@@ -393,6 +409,8 @@ input[type=color]::-webkit-color-swatch { border: 1px solid var(--line); border-
         <label class="row">Corners <select data-key="windows.corners"><option value="default">Windows default</option><option value="round">Round</option><option value="small">Slightly round</option><option value="square">Square</option></select></label>
         <label class="slide"><span>Opacity of windows not in use <output class="num"></output></span><input type="range" min="40" max="100" step="5" data-key="windows.fade" data-unit="%"></label>
         <label class="slide"><span>Opacity of File Explorer <output class="num"></output></span><input type="range" min="50" max="100" step="5" data-key="windows.explorer" data-unit="%"></label>
+        <label class="row">Drag windows from anywhere while holding <select data-key="grab.hold"><option value="off">Off</option><option value="win">Win</option><option value="alt">Alt</option><option value="ctrl">Ctrl</option></select></label>
+        <p class="hint">Left button moves the window, right button changes its size from the nearest edge. Never in full-screen games.</p>
         <p class="hint">Apps that draw their own title bar keep its color. Apps running as administrator stay as they are.</p>
       </section>
       <section class="card part" id="part-motion" aria-label="Animations" hidden>
@@ -576,6 +594,9 @@ input[type=color]::-webkit-color-swatch { border: 1px solid var(--line); border-
       <label class="row">Taskbar <select data-key="taskbar.style"><option value="off">Windows default</option><option value="clear">Clear</option><option value="blur">Blur</option><option value="tint">Tint</option><option value="dock">Dock</option><option value="glass">Liquid glass</option></select></label>
       <label class="row">RustPaper's Alt+Tab <input type="checkbox" data-key="switcher.on"></label>
       <label class="row">RustPaper's Start menu on the Windows key <input type="checkbox" data-key="start.on"></label>
+      <label class="row">Overview of all windows on Win+Tab <input type="checkbox" data-key="overview.on"></label>
+      <label class="row">Arrange windows side by side <input type="checkbox" data-key="tiling.on"></label>
+      <label class="row">Clipboard history on Win+V <input type="checkbox" data-key="clipboard.on"></label>
       <label class="row">Colored window borders <input type="checkbox" data-key="windows.borders"></label>
       <label class="row">Animate minimize, restore and maximize <input type="checkbox" data-key="windows.animate"></label>
       <label class="row">Accent color from the wallpaper <input type="checkbox" data-key="windows.accent"></label>
@@ -984,11 +1005,13 @@ $('#again').onclick = () => welcome(true);
 /* The desktop page shows one part at a time, chosen in the list or in the small picture. */
 let part = 'taskbar';
 function drawParts() {
-  const { taskbar, dock, start, switcher, windows, island, general } = state.config;
+  const { taskbar, dock, start, switcher, overview, tiling, clipboard, windows, island, general } = state.config;
   const on = v => v ? 'On' : 'Off';
   const about = {
     taskbar: { off: 'Windows default', dock: 'Dock', glass: 'Liquid glass', clear: 'Clear', blur: 'Blur', tint: 'Tint' }[taskbar.style],
-    start: on(start.on), switcher: on(switcher.on), island: on(island.on),
+    start: [start.on && 'On', clipboard.on && 'Clipboard'].filter(Boolean).join(', ') || 'Off',
+    switcher: [switcher.on && 'Alt+Tab', overview.on && 'Overview'].filter(Boolean).join(', ') || 'Off',
+    tiling: on(tiling.on), island: on(island.on),
     windows: [windows.borders && 'Borders', windows.titles !== 'off' && (windows.titles === 'glass' ? 'Glass titles' : 'Colored titles')].filter(Boolean).join(', ') || 'Windows default',
     motion: `${!windows.animate ? 'Windows default' : windows.motion === 'genie' ? 'Pour' : 'Shrink'}, ${windows.speed}%`,
     colors: windows.accent || windows.lock || general.lights ? 'From the wallpaper' : 'Off',
@@ -1008,6 +1031,13 @@ function drawParts() {
   w.style.setProperty('--title', { off: '#2b2b2f', color: `color-mix(in srgb, ${ink} 30%, #1d1d20)`, glass: 'rgb(255 255 255 / .22)' }[windows.titles]);
   w.style.borderRadius = { default: '8px', round: '8px', small: '4px', square: '0' }[windows.corners];
   $('#own-apps').hidden = !dock.pins.length;
+  $('#tile-monitors').replaceChildren(...state.monitors.length < 2 ? [] : state.monitors.map(id => {
+    const row = Object.assign(document.createElement('label'), { className: 'row', textContent: label(id) + ' ' });
+    const box = Object.assign(document.createElement('input'), { type: 'checkbox', checked: !tiling.skip.includes(id) });
+    box.onchange = () => setKey('tiling', 'skip', box.checked ? tiling.skip.filter(s => s !== id) : [...tiling.skip, id]);
+    row.append(box);
+    return row;
+  }));
   const shot = state.screens.find(s => !s.x && !s.y) || state.screens[0];
   $('#mini').style.backgroundImage = shot?.thumb ? `url("https://thumbs.rustpaper/${shot.thumb}")` : '';
 }
