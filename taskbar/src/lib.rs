@@ -19,20 +19,22 @@ use std::{
     sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, Ordering::SeqCst},
 };
 
+use windows::Foundation::IPropertyValue;
 use windows::Win32::{
     Foundation::*,
+    System::Registry::*,
     System::{
         Com::*, DataExchange::COPYDATASTRUCT, LibraryLoader::*, Ole::{IObjectWithSite, IObjectWithSite_Impl},
     },
     UI::WindowsAndMessaging::*,
 };
-use windows_core::{BOOL, BSTR, GUID, HRESULT, HSTRING, IUnknown, Interface, PCSTR, PCWSTR, Ref, implement, w};
+use windows_core::{BOOL, BSTR, GUID, HRESULT, HSTRING, IInspectable, IUnknown, Interface, PCSTR, PCWSTR, Ref, implement, w};
 use xaml::*;
 
-const CLASS: GUID = GUID::from_u128(0x7d1c9a52_4f0e_4b7b_9b0e_5f2a6c1d8e17);
+const CLASS: GUID = GUID::from_u128(0x7d1c9a52_4f0e_4b7b_9b0e_5f2a6c1d8e24);
 /// Raise the number with every change to this library: Explorer keeps the old
 /// one until it restarts, and the new one works beside it.
-const WINDOW: PCWSTR = w!("RustPaperTaskbar17");
+const WINDOW: PCWSTR = w!("RustPaperTaskbar24");
 
 /// Properties changed by the last style, and the first refusal: step and code.
 static DONE: AtomicU64 = AtomicU64::new(0);
@@ -59,7 +61,7 @@ pub unsafe extern "system" fn enter(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
     unsafe {
         if code >= 0 && lp.0 != 0 {
             let m = &*(lp.0 as *const CWPSTRUCT);
-            if m.message == RegisterWindowMessageW(w!("RustPaperTaskbarEnter17")) && !ENTERED.swap(true, SeqCst) {
+            if m.message == RegisterWindowMessageW(w!("RustPaperTaskbarEnter24")) && !ENTERED.swap(true, SeqCst) {
                 std::thread::spawn(|| {
                     if connect().is_none() {
                         ENTERED.store(false, SeqCst);
@@ -183,6 +185,8 @@ struct Style {
     air: u32,
     /// A bar that hides itself moves the way RustPaper's own things do.
     quick: bool,
+    /// Where RustPaper puts sharp icons.
+    dir: String,
 }
 
 /// What Windows has.
@@ -192,9 +196,9 @@ const ICONS: u32 = 24;
 const AIR: (u32, u32) = (8, 20);
 
 impl Style {
-    /// `mode;color;margin;radius;height;icons;quick`, or `off`.
+    /// `mode;color;margin;radius;height;icons;quick;folder`, or `off`.
     fn parse(text: &str) -> Option<Self> {
-        let mut parts = text.split(';');
+        let mut parts = text.splitn(8, ';');
         let (mode, color) = (parts.next()?.to_string(), parts.next()?.to_string());
         let hex = color.strip_prefix('#')?;
         if !matches!(mode.as_str(), "clear" | "tint" | "gone") || hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -203,7 +207,8 @@ impl Style {
         let mut number = |low: u32, high: u32| parts.next()?.parse::<u32>().ok().map(|n| n.clamp(low, high));
         let (margin, radius) = (number(0, 40)?, number(0, 40)?);
         let height = number(32, 80)?;
-        Some(Self { mode, color, margin, radius, height, icons: number(16, 48)?.min(height - 8), air: AIR.1, quick: number(0, 1)? == 1 })
+        let (icons, quick) = (number(16, 48)?.min(height - 8), number(0, 1)? == 1);
+        Some(Self { mode, color, margin, radius, height, icons, air: AIR.1, quick, dir: parts.next().unwrap_or("").into() })
     }
 }
 
@@ -229,6 +234,10 @@ struct Shape {
     handle: Handle,
     part: Part,
     before: HashMap<&'static str, Handle>,
+    /// The file with its sharp icon, and that picture.
+    shows: Option<(String, Handle)>,
+    /// Explorer's own picture. Nobody else holds on to it.
+    own: Option<IUnknown>,
 }
 
 /// Elements belong to the thread that made them; so does this.
@@ -239,6 +248,8 @@ struct State {
     parents: HashMap<Handle, (Handle, bool)>,
     shapes: Vec<Shape>,
     style: Option<Style>,
+    /// The icons RustPaper was last asked for.
+    asked: String,
 }
 
 thread_local! {
@@ -264,6 +275,15 @@ impl IVisualTreeServiceCallback_Impl for Watcher_Impl {
             if change != ADD {
                 s.parents.remove(&element.handle);
                 let button = s.shapes.iter().any(|x| x.handle == element.handle && x.part == Part::Button);
+                if let Some(at) = s.shapes.iter().position(|x| x.handle == element.handle) {
+                    let mut shape = s.shapes.swap_remove(at);
+                    // Explorer may keep it for another program.
+                    if shape.shows.is_some()
+                        && let Some(service) = service_()
+                    {
+                        undress(&service, &mut shape, &[]);
+                    }
+                }
                 s.shapes.retain(|x| x.handle != element.handle);
                 if button {
                     crowd(s.window);
@@ -289,7 +309,7 @@ impl IVisualTreeServiceCallback_Impl for Watcher_Impl {
             }
             let (style, here) = (fitting(s.style.clone(), &s.shapes), s.window);
             let mut add = |handle, part| {
-                let mut shape = Shape { handle, part, before: HashMap::new() };
+                let mut shape = Shape { handle, part, before: HashMap::new(), shows: None, own: None };
                 dress(&mut shape, style.as_ref());
                 s.shapes.push(shape);
             };
@@ -377,6 +397,25 @@ fn set(s: &IVisualTreeService2, shape: &mut Shape, name: &'static str, value: Op
     unsafe { note(3, s.SetProperty(shape.handle, value, i)).then_some(()) }
 }
 
+fn get(s: &IVisualTreeService2, h: Handle, name: &'static str) -> Option<Handle> {
+    let (i, mut value) = (index(s, h, name)?, 0);
+    unsafe { s.GetProperty(h, i, &mut value) }.is_ok().then_some(value)
+}
+
+fn object(s: &IVisualTreeService2, h: Handle) -> Option<IUnknown> {
+    let all: IXamlDiagnostics = s.cast().ok()?;
+    let mut raw = std::ptr::null_mut();
+    unsafe {
+        all.GetIInspectableFromHandle(h, &mut raw).ok().ok()?;
+        (!raw.is_null()).then(|| IUnknown::from_raw(raw))
+    }
+}
+
+fn handle(s: &IVisualTreeService2, of: &IUnknown) -> Option<Handle> {
+    let (all, of, mut h) = (s.cast::<IXamlDiagnostics>().ok()?, of.cast::<IInspectable>().ok()?, 0);
+    unsafe { all.RegisterInstance(of.as_raw(), &mut h) }.is_ok().then_some(h).filter(|h| *h != 0)
+}
+
 fn brush(s: &IVisualTreeService2, style: &Style) -> Option<Handle> {
     let color = if style.mode == "tint" { &style.color } else { "#00000000" };
     make(s, "Windows.UI.Xaml.Media.SolidColorBrush", color)
@@ -384,17 +423,27 @@ fn brush(s: &IVisualTreeService2, style: &Style) -> Option<Handle> {
 
 /// The largest icons up to the wished size that leave room for all of them.
 /// When they do not fit Explorer turns to tiny ones, whatever we say.
-fn fit(wished: u32, buttons: usize, wide: u32) -> (u32, u32) {
-    // Start, search and the like, and what is next to the clock.
-    let room = wide.saturating_sub(560) as usize / buttons.max(1);
+fn fit(wished: u32, buttons: usize, wide: u32, others: u32) -> (u32, u32) {
+    let room = wide.saturating_sub(others) as usize / buttons.max(1);
     let icons = wished.min((room as u32).saturating_sub(AIR.0)).max(wished.min(ICONS));
     (icons, (room as u32).saturating_sub(icons).clamp(AIR.0, AIR.1))
+}
+
+/// What Start and the icons next to the clock take, and the search box if
+/// there is one.
+fn others() -> u32 {
+    let (mut mode, mut size) = (0u32, 4u32);
+    let at = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Search");
+    let read = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, at, w!("SearchboxTaskbarMode"), RRF_RT_REG_DWORD, None, Some(&mut mode as *mut _ as _), Some(&mut size))
+    };
+    if read.is_ok() && mode < 2 { 380 } else { 560 }
 }
 
 fn fitting(style: Option<Style>, shapes: &[Shape]) -> Option<Style> {
     let buttons = shapes.iter().filter(|s| s.part == Part::Button).count();
     style.map(|s| {
-        let (icons, air) = fit(s.icons, buttons, bar::wide());
+        let (icons, air) = fit(s.icons, buttons, bar::wide(), others());
         Style { icons, air, ..s }
     })
 }
@@ -426,16 +475,38 @@ fn dress(shape: &mut Shape, style: Option<&Style>) -> usize {
             _ => {}
         }
     }
-    let done = undress(&s, shape, &wanted.iter().map(|w| w.0).collect::<Vec<_>>());
+    let mut keep: Vec<_> = wanted.iter().map(|w| w.0).collect();
+    if keep.contains(&"MaxWidth") {
+        // The picture stays until `pictures` has another one.
+        keep.push("Source");
+    }
+    let done = undress(&s, shape, &keep);
     done + wanted.into_iter().filter(|(name, value)| set(&s, shape, name, *value).is_some()).count()
 }
 
 fn undress(s: &IVisualTreeService2, shape: &mut Shape, but: &[&str]) -> usize {
     let old: Vec<_> = shape.before.keys().copied().filter(|k| !but.contains(k)).collect();
     let done = old.len();
+    let ours = shape.shows.as_ref().map(|s| s.1);
     for name in old {
+        if name == "Source" && ours.is_some() && get(s, shape.handle, name) != ours {
+            // Explorer has put another one there itself.
+            shape.before.remove(name);
+            (shape.shows, shape.own) = (None, None);
+            continue;
+        }
         let old = shape.before.remove(name).unwrap_or(0);
         if let Some(i) = index(s, shape.handle, name) {
+            if name == "Source" {
+                // Never leave a button empty: a sharp icon is fine in any size.
+                // The old handle is only good for as long as somebody uses it.
+                let old = shape.own.as_ref().and_then(|o| handle(s, o)).unwrap_or(0);
+                if old != 0 {
+                    note(4, unsafe { s.SetProperty(shape.handle, old, i) });
+                }
+                (shape.shows, shape.own) = (None, None);
+                continue;
+            }
             unsafe {
                 if old == 0 || name.starts_with("M") && name != "Margin" || s.SetProperty(shape.handle, old, i).is_err() {
                     let _ = s.ClearProperty(shape.handle, i);
@@ -446,16 +517,97 @@ fn undress(s: &IVisualTreeService2, shape: &mut Shape, but: &[&str]) -> usize {
     done
 }
 
+/// The program a button is for, as Windows calls it.
+fn program(s: &IVisualTreeService2, button: Handle) -> Option<String> {
+    let value = get(s, button, "AutomationProperties.AutomationId")?;
+    let text = object(s, value)?.cast::<IPropertyValue>().ok()?.GetString().ok()?.to_string();
+    text.strip_prefix("Appid: ").map(str::to_string).filter(|t| !t.is_empty() && !t.contains('\n'))
+}
+
+/// The name RustPaper gives to the file with an icon.
+fn file(id: &str, px: u32) -> String {
+    let h = id.to_lowercase().bytes().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    format!("{h:016x}-{px}.png")
+}
+
+/// Explorer has only small icons and stretches them. Put sharp ones in their
+/// place, and ask RustPaper for those that are not there yet.
+fn pictures(shapes: &mut [Shape], style: Option<&Style>, buttons: &HashMap<Handle, Handle>) {
+    let Some(style) = style.filter(|s| s.mode != "gone" && s.icons > ICONS && !s.dir.is_empty()) else { return };
+    let Some(s) = service_() else { return };
+    let px = style.icons * bar::dpi() / 96;
+    let mut lacks = String::new();
+    for shape in shapes.iter_mut().filter(|s| s.part == Part::Icon) {
+        let id = buttons.get(&shape.handle).and_then(|b| program(&s, *b));
+        let path = id.as_ref().map(|id| format!("{}\\{}", style.dir, file(id, px)));
+        let now = get(&s, shape.handle, "Source");
+        if shape.shows.as_ref().is_some_and(|o| Some(o.1) != now) {
+            // Explorer has put its own there: that is the one to give back.
+            shape.before.remove("Source");
+            (shape.shows, shape.own) = (None, None);
+        }
+        if path.is_some() && shape.shows.as_ref().map(|s| &s.0) == path.as_ref() {
+            continue;
+        }
+        match path.filter(|p| std::path::Path::new(p).exists()) {
+            Some(p) => {
+                let from = format!("file:///{}", p.replace('\\', "/").replace(' ', "%20"));
+                let image = make(&s, "Windows.UI.Xaml.Media.Imaging.BitmapImage", &from);
+                if shape.own.is_none() {
+                    shape.own = now.filter(|n| *n != 0).and_then(|n| object(&s, n));
+                }
+                if set(&s, shape, "Source", image).is_some() {
+                    shape.shows = get(&s, shape.handle, "Source").map(|n| (p, n));
+                }
+            }
+            None => {
+                // The button is for another program now.
+                if shape.shows.is_some() {
+                    let all: Vec<_> = shape.before.keys().copied().filter(|k| *k != "Source").collect();
+                    undress(&s, shape, &all);
+                }
+                lacks.extend(id.map(|id| format!("{px} {id}\n")));
+            }
+        }
+    }
+    let (owner, asked) = STATE.with(|s| s.try_borrow().map_or((0, lacks.clone()), |s| (s.owner, s.asked.clone())));
+    if !lacks.is_empty() && lacks != asked && owner != 0 && std::fs::write(format!("{}\\wanted.txt", style.dir), &lacks).is_ok() {
+        let _ = unsafe { PostMessageW(Some(HWND(owner as _)), WM_APP + 5, WPARAM(0), LPARAM(0)) };
+        STATE.with(|s| {
+            if let Ok(mut s) = s.try_borrow_mut() {
+                s.asked = lacks;
+            }
+        });
+    }
+}
+
+/// The button around each icon.
+fn around(shapes: &[Shape], parents: &HashMap<Handle, (Handle, bool)>) -> HashMap<Handle, Handle> {
+    let button = |h: Handle| shapes.iter().any(|s| s.handle == h && s.part == Part::Button);
+    let up = |mut at: Handle| {
+        for _ in 0..8 {
+            at = parents.get(&at)?.0;
+            if button(at) {
+                return Some(at);
+            }
+        }
+        None
+    };
+    shapes.iter().filter(|s| s.part == Part::Icon).filter_map(|s| Some((s.handle, up(s.handle)?))).collect()
+}
+
 /// How many properties changed.
 fn restyle(new: Option<Style>) -> usize {
     // Out of the state while XAML may call back into us.
-    let Some((mut shapes, before)) = STATE.with(|s| {
+    let Some((mut shapes, before, buttons)) = STATE.with(|s| {
         let mut s = s.try_borrow_mut().ok()?;
         if s.style == new {
             return None;
         }
         let before = std::mem::replace(&mut s.style, new.clone());
-        Some((std::mem::take(&mut s.shapes), before))
+        s.asked.clear();
+        let buttons = around(&s.shapes, &s.parents);
+        Some((std::mem::take(&mut s.shapes), before, buttons))
     }) else {
         return 0;
     };
@@ -468,6 +620,7 @@ fn restyle(new: Option<Style>) -> usize {
     bar::shape(ours.map_or(HEIGHT, |s| s.height), ours.is_some_and(|s| s.quick));
     let fitted = fitting(new.clone(), &shapes);
     let done = shapes.iter_mut().map(|s| dress(s, fitted.as_ref())).sum();
+    pictures(&mut shapes, fitted.as_ref(), &buttons);
     STATE.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut() {
             let late = std::mem::replace(&mut s.shapes, shapes);
@@ -497,18 +650,21 @@ fn crowd(window: isize) {
     }
 }
 
-fn sizes() {
-    let Some((mut shapes, style)) = STATE.with(|s| {
+/// Everything that has a size of ours again, or only the icons.
+fn sizes(all: bool) {
+    let Some((mut shapes, style, buttons)) = STATE.with(|s| {
         let mut s = s.try_borrow_mut().ok()?;
         let style = s.style.clone().filter(|s| s.mode != "gone" && (s.height != HEIGHT || s.icons != ICONS))?;
-        Some((std::mem::take(&mut s.shapes), style))
+        let buttons = around(&s.shapes, &s.parents);
+        Some((std::mem::take(&mut s.shapes), style, buttons))
     }) else {
         return;
     };
     let style = fitting(Some(style), &shapes);
-    for s in shapes.iter_mut().filter(|s| !matches!(s.part, Part::Shape | Part::Panel)) {
+    for s in shapes.iter_mut().filter(|s| all && !matches!(s.part, Part::Shape | Part::Panel)) {
         dress(s, style.as_ref());
     }
+    pictures(&mut shapes, style.as_ref(), &buttons);
     STATE.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut() {
             let late = std::mem::replace(&mut s.shapes, shapes);
@@ -543,7 +699,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         match msg {
             WM_COPYDATA if lp.0 != 0 => {
                 let d = &*(lp.0 as *const COPYDATASTRUCT);
-                if d.lpData.is_null() || d.cbData > 256 {
+                if d.lpData.is_null() || d.cbData > 1024 {
                     return LRESULT(0);
                 }
                 let bytes = std::slice::from_raw_parts(d.lpData as *const u8, d.cbData as usize);
@@ -575,14 +731,21 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             // How it went, for RustPaper's log.
             m if m == WM_APP + 1 => LRESULT(DONE.load(SeqCst) as isize),
             m if m == WM_APP + 2 => LRESULT(REFUSED.load(SeqCst) as isize),
+            // More icons are there.
+            m if m == WM_APP + 4 => {
+                crowd(hwnd.0 as isize);
+                LRESULT(0)
+            }
             WM_TIMER if wp.0 == 2 => {
                 let _ = KillTimer(Some(hwnd), 2);
-                sizes();
+                sizes(true);
                 LRESULT(0)
             }
             // RustPaper crashed or was stopped.
             WM_TIMER => {
                 LEFT.set((LEFT.get() + 1).min(6));
+                // Explorer gives a button to another program without a word.
+                sizes(false);
                 let owner = STATE.with(|s| s.try_borrow().map_or(0, |s| s.owner));
                 if owner != 0 && !IsWindow(Some(HWND(owner as _))).as_bool() {
                     let _ = KillTimer(Some(hwnd), 1);
@@ -616,11 +779,17 @@ mod tests {
     }
 
     #[test]
+    fn icons_have_the_names_rustpaper_gives_them() {
+        assert_eq!(file("Microsoft.Windows.EXPLORER", 40), "fa15206a7cef8355-40.png");
+    }
+
+    #[test]
     fn all_icons_fit() {
-        assert_eq!((fit(36, 10, 1920), fit(18, 200, 1920)), ((36, 20), (18, 8)));
-        let (icons, air) = fit(36, 30, 1920);
+        assert_eq!((fit(36, 10, 1920, 560), fit(18, 200, 1920, 560)), ((36, 20), (18, 8)));
+        let (icons, air) = fit(36, 30, 1920, 560);
         assert!(icons == 36 && 30 * (icons + air) <= 1920 - 560);
-        assert!(fit(48, 30, 1920).0 < 48);
+        assert!(fit(48, 30, 1920, 560).0 < 48);
+        assert_eq!(fit(48, 32, 1920, 380).0, 40);
     }
 
     #[test]

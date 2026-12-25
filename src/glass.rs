@@ -94,13 +94,30 @@ impl Dwm {
     }
 }
 
+/// Show one window in full and all others as glass, or end that. The
+/// compositor does it, as when the mouse is on a picture of Windows' taskbar.
+pub fn reveal(window: HWND, above: HWND, on: bool) {
+    type Reveal = unsafe extern "system" fn(u32, HWND, HWND, u32, *const RECT) -> HRESULT;
+    unsafe {
+        let Ok(m) = LoadLibraryExW(w!("dwmapi.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32) else { return };
+        let Some(f) = GetProcAddress(m, PCSTR(113 as _)) else { return };
+        let f: Reveal = std::mem::transmute(f);
+        // 3: a window, and not the desktop.
+        let r = f(on as u32, window, above, 3, std::ptr::null());
+        if r.is_err() {
+            log::debug!("a window could not be shown in full: {r:?}");
+        }
+    }
+}
+
 impl Dwm {
-    /// A live picture of the part `from` of a window, as a visual for `on`.
-    pub fn picture(&self, on: HWND, of: HWND, from: RECT, dev: &IDCompositionDesktopDevice) -> Result<Picture> {
+    /// A live picture of the part `from` of a window in this size, as a
+    /// visual for `on`.
+    pub fn picture(&self, on: HWND, of: HWND, from: RECT, size: (i32, i32), dev: &IDCompositionDesktopDevice) -> Result<Picture> {
         let (mut raw, mut id) = (std::ptr::null_mut(), 0);
         let p = DWM_THUMBNAIL_PROPERTIES {
             dwFlags: DWM_TNP_RECTDESTINATION | DWM_TNP_RECTSOURCE | DWM_TNP_VISIBLE | DWM_TNP_OPACITY,
-            rcDestination: RECT { left: 0, top: 0, right: from.right - from.left, bottom: from.bottom - from.top },
+            rcDestination: RECT { left: 0, top: 0, right: size.0.max(1), bottom: size.1.max(1) },
             rcSource: from,
             opacity: 255,
             fVisible: true.into(),
@@ -109,6 +126,30 @@ impl Dwm {
         unsafe {
             (self.window)(on, of, 2, &p, dev.as_raw(), &mut raw, &mut id).ok()?;
             Ok(Picture { visual: IDCompositionVisual2::from_raw(raw), id })
+        }
+    }
+
+    /// The same, much smaller than the window and still easy to read. The
+    /// compositor only looks at a few of the pixels it shrinks away, and what
+    /// it skips flickers. So this is the average of several pictures, each a
+    /// part of a pixel beside the other. Also gives the visual to show.
+    pub fn small(&self, on: HWND, of: HWND, from: RECT, size: (i32, i32), dev: &IDCompositionDesktopDevice) -> Result<(Vec<Picture>, IDCompositionVisual2)> {
+        let times = (from.right - from.left) as f32 / size.0.max(1) as f32;
+        let places: &[(f32, f32)] = if times < 1.7 { &[(0.0, 0.0)] } else { &[(-0.125, -0.375), (0.375, -0.125), (-0.375, 0.125), (0.125, 0.375)] };
+        let mut all = Vec::new();
+        unsafe {
+            let holder = dev.CreateVisual()?;
+            for (i, (x, y)) in places.iter().enumerate() {
+                let p = self.picture(on, of, from, size, dev)?;
+                let one = dev.CreateVisual()?;
+                one.SetTransform2(&Matrix3x2 { M11: 1.0, M22: 1.0, M31: *x, M32: *y, ..Default::default() })?;
+                // The second hides half of the first, the third a third of both.
+                one.cast::<IDCompositionVisual3>()?.SetOpacity2(1.0 / (i + 1) as f32)?;
+                one.AddVisual(&p.visual, true, None)?;
+                holder.AddVisual(&one, false, None)?;
+                all.push(p);
+            }
+            Ok((all, holder))
         }
     }
 }

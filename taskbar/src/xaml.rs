@@ -75,6 +75,17 @@ pub unsafe trait IVisualTreeService: IUnknown {
     fn ClearChildren(&self, parent: Handle) -> HRESULT;
 }
 
+#[interface("18C9E2B6-3F43-4116-9F2B-FF935D7770D2")]
+pub unsafe trait IXamlDiagnostics: IUnknown {
+    fn GetDispatcher(&self, out: *mut *mut c_void) -> HRESULT;
+    fn GetUiLayer(&self, out: *mut *mut c_void) -> HRESULT;
+    fn GetApplication(&self, out: *mut *mut c_void) -> HRESULT;
+    pub fn GetIInspectableFromHandle(&self, h: Handle, out: *mut *mut c_void) -> HRESULT;
+    fn GetHandleFromIInspectable(&self, object: *mut c_void, out: *mut Handle) -> HRESULT;
+    fn HitTest(&self, r: windows::Win32::Foundation::RECT, n: *mut u32, out: *mut *mut Handle) -> HRESULT;
+    pub fn RegisterInstance(&self, object: *mut c_void, out: *mut Handle) -> HRESULT;
+}
+
 #[interface("130F5136-EC43-4F61-89C7-9801A36D2E95")]
 pub unsafe trait IVisualTreeService2: IVisualTreeService {
     pub fn GetPropertyIndex(&self, element: Handle, name: PCWSTR, out: *mut u32) -> HRESULT;

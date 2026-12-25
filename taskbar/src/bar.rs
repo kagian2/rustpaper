@@ -46,6 +46,11 @@ pub fn all() -> Vec<HWND> {
     bars
 }
 
+/// Of the sharpest screen with a bar.
+pub fn dpi() -> u32 {
+    all().into_iter().map(|h| unsafe { GetDpiForWindow(h) }).max().unwrap_or(96).max(96)
+}
+
 /// The narrowest bar, in units of 1/96 inch.
 pub fn wide() -> u32 {
     let wide = |h: HWND| (rect(h).right - rect(h).left).max(0) as u32 * 96 / unsafe { GetDpiForWindow(h) }.max(96);

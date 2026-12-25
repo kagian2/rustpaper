@@ -3,7 +3,7 @@ members = ["taskbar"]
 
 [package]
 name = "rustpaper"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 description = "A live wallpaper engine for Windows that stays off your GPU."
 license = "MIT"

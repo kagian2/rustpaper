@@ -85,6 +85,32 @@ fn multiply(px: &mut [u8]) {
     }
 }
 
+/// Whether this program only runs others, which then have a face of their own:
+/// Minecraft is Java.
+pub fn hosts(file: &str) -> bool {
+    let f = file.to_lowercase();
+    ["\\javaw.exe", "\\java.exe", "\\pythonw.exe", "\\python.exe"].iter().any(|e| f.ends_with(e))
+}
+
+/// The large icon a window gives itself.
+pub fn of_window(window: HWND) -> Option<Icon> {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let mut icon = 0usize;
+        // The program may hang.
+        SendMessageTimeoutW(window, WM_GETICON, WPARAM(ICON_BIG as usize), LPARAM(0), SMTO_ABORTIFHUNG, 200, Some(&mut icon));
+        if icon == 0 {
+            icon = GetClassLongPtrW(window, GCLP_HICON);
+        }
+        let mut info = ICONINFO::default();
+        GetIconInfo(HICON(icon as _), &mut info).ok()?;
+        let icon = pixels(info.hbmColor).ok();
+        let _ = DeleteObject(info.hbmColor.into());
+        let _ = DeleteObject(info.hbmMask.into());
+        icon
+    }
+}
+
 /// What to give to [`load`] for the program behind a window.
 pub fn source(window: HWND) -> Option<String> {
     let id = id(window);

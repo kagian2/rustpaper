@@ -432,7 +432,12 @@ impl Engine {
                 session_idle: self.locked || self.display_off,
                 power,
             };
-            let decision = governor::decide(state, policy, self.paused);
+            let mut decision = governor::decide(state, policy, self.paused);
+            // A piece of the desktop came into sight behind a window that is
+            // being dragged. Waking the player now would make that stutter.
+            if hidden(s.decision) && !hidden(decision) && platform::moving() {
+                decision = s.decision;
+            }
             if decision != s.decision {
                 log::info!("{}: {decision:?}", s.id);
                 let was = std::mem::replace(&mut s.decision, decision);

@@ -82,18 +82,24 @@ impl Layer {
 
     /// Fades and rises with `s`, 0 is gone and `down` pixels lower, 1 is
     /// there. The compositor does it alone; returns how many seconds it takes.
-    pub fn rise(&self, mut s: Spring, down: f32) -> Result<f32> {
+    pub fn rise(&self, s: Spring, down: f32) -> Result<f32> {
+        self.rise_at(s, down, 1.0)
+    }
+
+    /// The same, so many times as fast: what goes away should not be waited for.
+    pub fn rise_at(&self, mut s: Spring, down: f32, haste: f32) -> Result<f32> {
         const STEP: f32 = 1.0 / 120.0;
         // Clear to see long before it stands still.
         const SOON: f32 = 1.8;
         // Its speed is per second of its own time.
-        let pace = pace();
+        let pace = pace() * haste;
+        let take = STEP / haste;
         let mut long = 0.0;
         unsafe {
             let (fade, slide) = (self.dev.CreateAnimation()?, self.dev.CreateAnimation()?);
             let add = |a: &IDCompositionAnimation, from: f32, p: f32, v: f32, q: f32, u: f32| {
-                let d = (q - p) / STEP;
-                a.AddCubic(from as f64, p, v, (3.0 * d - 2.0 * v - u) / STEP, (v + u - 2.0 * d) / (STEP * STEP))
+                let d = (q - p) / take;
+                a.AddCubic(from as f64, p, v, (3.0 * d - 2.0 * v - u) / take, (v + u - 2.0 * d) / (take * take))
             };
             while !s.still() && long < 2.0 {
                 let was = s;
@@ -105,7 +111,7 @@ impl Layer {
                     if (0.0..1.0).contains(&a) { (a, s.speed * pace * SOON) } else { (a.clamp(0.0, 1.0), 0.0) }
                 });
                 add(&fade, long, p, v, q, u)?;
-                long += STEP;
+                long += take;
             }
             slide.End(long as f64, (1.0 - s.to) * down)?;
             fade.End(long as f64, s.to)?;

@@ -28,10 +28,11 @@ use windows_core::{HSTRING, Interface, PCWSTR, w};
 use crate::{
     cmd::{self, Cmd},
     config::Keys,
+    crisp,
     keys, picker,
     platform::{self, wide},
     render::web,
-    shop,
+    shell, shop,
     thumbs,
 };
 
@@ -40,6 +41,8 @@ const WM_TRAY: u32 = WM_APP + 1;
 const WM_STATE: u32 = WM_APP + 2;
 const WM_SHOP: u32 = WM_APP + 3;
 const WM_KEYS: u32 = WM_APP + 4;
+/// From our library inside Explorer: it lacks icons.
+const WM_ICONS: u32 = WM_APP + 5;
 const TIMER_REPORT: usize = 1;
 
 static CONTROL: AtomicIsize = AtomicIsize::new(0);
@@ -250,6 +253,7 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 WM_RBUTTONUP => menu(hwnd),
                 _ => {}
             },
+            WM_ICONS => crisp::wanted(shell::icons_made),
             WM_STATE => SETTINGS.with_borrow_mut(|s| {
                 // The page works through all of it each time.
                 let state = STATE.lock().unwrap();

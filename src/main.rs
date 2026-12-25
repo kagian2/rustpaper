@@ -8,6 +8,7 @@ mod calendar;
 mod cmd;
 mod colors;
 mod config;
+mod crisp;
 mod dock;
 mod engine;
 mod extras;

@@ -143,9 +143,17 @@ unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         let held = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
         let swallow = LRESULT(1);
         // Asked now, the answer is there before the next key.
-        if down && matches!(vk, VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN) && !held(vk) && platform::game_in_front() {
-            if let Some(l) = LOOKER.get() {
-                l.unpark();
+        if down && matches!(vk, VK_LMENU | VK_RMENU | VK_LWIN | VK_RWIN) && !held(vk) {
+            if platform::game_in_front() {
+                if let Some(l) = LOOKER.get() {
+                    l.unpark();
+                }
+            } else {
+                // An answer about a game that is gone.
+                EXCLUSIVE.store(false, SeqCst);
+                if matches!(vk, VK_LMENU | VK_RMENU) && TAB.load(SeqCst) {
+                    switcher::soon();
+                }
             }
         }
 

@@ -1433,7 +1433,8 @@ fn run() -> Result<()> {
                         INPUT.take();
                         // One that is still closing turns around where it is.
                         if open {
-                            seen.step(since.elapsed().as_secs_f32().min(2.0));
+                            let haste = if gone.is_some() { dock::HASTE } else { 1.0 };
+                            seen.step((since.elapsed().as_secs_f32() * haste).min(2.0));
                         } else {
                             seen = Spring::new(0.0);
                         }
@@ -1542,7 +1543,7 @@ fn run() -> Result<()> {
                     seen.step(since.elapsed().as_secs_f32().min(2.0));
                     (seen.to, since) = (0.0, now);
                     // The end of the curve is too faint to wait for.
-                    done = layer.rise(seen, 24.0 * layer.canvas.scale).map(|long| gone = Some(now + Duration::from_secs_f32(long * 0.8)));
+                    done = layer.rise_at(seen, 24.0 * layer.canvas.scale, dock::HASTE).map(|long| gone = Some(now + Duration::from_secs_f32(long * 0.8)));
                 }
                 if let Err(e) = done {
                     // The graphics driver may be restarting.

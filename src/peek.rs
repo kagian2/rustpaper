@@ -1,5 +1,7 @@
 //! All windows of a program, live and side by side above its icon in the dock.
 
+use std::time::{Duration, Instant};
+
 use anyhow::Result;
 use windows::Win32::{
     Foundation::HWND,
@@ -9,7 +11,7 @@ use windows_core::Interface;
 use windows_numerics::Matrix3x2;
 
 use crate::{
-    glass::{Dwm, Picture},
+    glass::{self, Dwm, Picture},
     island::Spring,
     paint::{Align, Canvas, Layer, WHITE, faded, rect},
     popup::inside,
@@ -22,13 +24,16 @@ const NAME: f32 = 30.0;
 const PAD: f32 = 8.0;
 const EDGE: f32 = 6.0;
 
+/// The mouse rests on a picture for this long before its window shows itself.
+const LOOK: Duration = Duration::from_millis(220);
+
 struct Card {
     window: isize,
     title: String,
     at: D2D_RECT_F,
-    /// The visual that holds the picture, what is on it, how much it is
-    /// shrunk, and where its corner is in pixels.
-    live: Option<(IDCompositionVisual2, Picture, f32, (f32, f32))>,
+    /// The visual that holds the picture, what is on it, and where its corner
+    /// is in pixels.
+    live: Option<(IDCompositionVisual2, Vec<Picture>, (f32, f32))>,
 }
 
 pub struct Peek {
@@ -38,6 +43,9 @@ pub struct Peek {
     pub of: String,
     pub place: D2D_RECT_F,
     cards: Vec<Card>,
+    /// The window under the mouse and since when, and the one shown in full.
+    on: Option<(isize, Instant)>,
+    full: isize,
 }
 
 /// How wide each card is for pictures of these shapes (width by height), and
@@ -55,11 +63,28 @@ fn sizes(shapes: &[f32], room: f32) -> (Vec<f32>, f32) {
 
 impl Peek {
     pub fn new() -> Self {
-        Self { open: false, seen: Spring::new(0.0), of: String::new(), place: rect(0.0, 0.0, 0.0, 0.0), cards: Vec::new() }
+        Self { open: false, seen: Spring::new(0.0), of: String::new(), place: rect(0.0, 0.0, 0.0, 0.0), cards: Vec::new(), on: None, full: 0 }
     }
 
     pub fn close(&mut self) {
         (self.open, self.seen.to) = (false, 0.0);
+    }
+
+    /// Show the window under the mouse where it is, and the others as glass,
+    /// as Windows' taskbar does. `above` stays in sight.
+    pub fn look(&mut self, over: Option<usize>, above: HWND) {
+        let window = over.filter(|_| self.open).and_then(|i| self.window(i));
+        self.on = window.map(|w| self.on.filter(|o| o.0 == w).unwrap_or((w, Instant::now())));
+        // From one to the next at once.
+        let due = self.on.filter(|o| self.full != 0 || o.1.elapsed() >= LOOK).map_or(0, |o| o.0);
+        if due != self.full {
+            let old = std::mem::replace(&mut self.full, due);
+            if due != 0 {
+                glass::reveal(HWND(due as _), above, true);
+            } else {
+                glass::reveal(HWND(old as _), above, false);
+            }
+        }
     }
 
     /// Whether these are the windows it shows.
@@ -93,18 +118,20 @@ impl Peek {
             left += w;
             let live = view.and_then(|from| {
                 let (fw, fh) = ((from.right - from.left) as f32, (from.bottom - from.top) as f32);
-                let p = dwm.picture(on, HWND(window as _), from, dev).ok()?;
                 let (bw, bh) = ((w - 2.0 * PAD) * k, tall * k);
-                let small = (bw / fw).min(bh / fh);
-                let corner = ((at.left + PAD) * k + (bw - fw * small) / 2.0, (at.top + NAME) * k + (bh - fh * small) / 2.0);
+                let k2 = (bw / fw).min(bh / fh);
+                // Sharp only in the size it is seen at, and on whole pixels.
+                let (pw, ph) = ((fw * k2).round(), (fh * k2).round());
+                let (p, small) = dwm.small(on, HWND(window as _), from, (pw as i32, ph as i32), dev).ok()?;
+                let corner = (((at.left + PAD) * k + (bw - pw) / 2.0).round(), ((at.top + NAME) * k + (bh - ph) / 2.0).round());
                 unsafe {
                     let holder = dev.CreateVisual().ok()?;
                     let clip = make3.CreateRectangleClip().ok()?;
-                    switcher::round(&clip, fw, fh, 6.0 * k / small).ok()?;
+                    switcher::round(&clip, pw, ph, 6.0 * k).ok()?;
                     holder.SetClip(&clip).ok()?;
-                    holder.AddVisual(&p.visual, true, None).ok()?;
+                    holder.AddVisual(&small, true, None).ok()?;
                     layer.root.AddVisual(&holder, true, &layer.back).ok()?;
-                    Some((holder, p, small, corner))
+                    Some((holder, p, corner))
                 }
             });
             self.cards.push(Card { window, title: switcher::title(HWND(window as _)), at, live });
@@ -134,9 +161,9 @@ impl Peek {
     /// The pictures go where the drawing is.
     pub fn pose(&self, layer: &Layer) -> Result<()> {
         let down = self.down() * layer.canvas.scale;
-        for (holder, _, k, (x, y)) in self.cards.iter().filter_map(|c| c.live.as_ref()) {
+        for (holder, _, (x, y)) in self.cards.iter().filter_map(|c| c.live.as_ref()) {
             unsafe {
-                holder.SetTransform2(&Matrix3x2 { M11: *k, M12: 0.0, M21: 0.0, M22: *k, M31: *x, M32: y + down })?;
+                holder.SetTransform2(&Matrix3x2 { M11: 1.0, M12: 0.0, M21: 0.0, M22: 1.0, M31: *x, M32: y + down })?;
                 holder.cast::<IDCompositionVisual3>()?.SetOpacity2((self.seen.at * 1.8).clamp(0.0, 1.0))?;
             }
         }

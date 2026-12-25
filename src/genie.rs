@@ -567,7 +567,7 @@ impl Shop {
     fn wait(&mut self, window: HWND, part: RECT, from: RECT) -> Result<()> {
         let stage = self.stage()?;
         let result = unsafe {
-            self.dwm.picture(stage.over, window, from, &self.dev).and_then(|p| {
+            self.dwm.picture(stage.over, window, from, (from.right - from.left, from.bottom - from.top), &self.dev).and_then(|p| {
                 stage.root.AddVisual(&p.visual, true, None)?;
                 self.dev.Commit()?;
                 let (w, h) = (part.right - part.left, part.bottom - part.top);
@@ -706,7 +706,7 @@ impl Shop {
                 let (y0, y1) = (h * i / count, h * (i + 1) / count);
                 // They overlap a little, or lines show between them.
                 let more = if i + 1 < count { 2 } else { 0 };
-                let p = self.dwm.picture(over, window, RECT { left: x, top: y + y0, right: x + w, bottom: y + y1 + more }, &self.dev).context("no picture")?;
+                let p = self.dwm.picture(over, window, RECT { left: x, top: y + y0, right: x + w, bottom: y + y1 + more }, (w, y1 + more - y0), &self.dev).context("no picture")?;
                 let holder = self.dev.CreateVisual()?;
                 holder.AddVisual(&p.visual, true, None)?;
                 act.stage.root.AddVisual(&holder, false, None)?;

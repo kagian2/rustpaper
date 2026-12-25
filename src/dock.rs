@@ -21,11 +21,11 @@ use std::{
 use anyhow::Result;
 use windows::Win32::{
     Foundation::*,
-    Graphics::{Direct2D::{Common::*, ID2D1Bitmap}, Direct3D11::ID3D11Device, Dwm::DwmFlush, Gdi::*},
+    Graphics::{Direct2D::{Common::*, ID2D1Bitmap}, Direct3D11::ID3D11Device, Dwm::*, Gdi::*},
     System::{Com::*, LibraryLoader::GetModuleHandleW, Registry::*, SystemInformation::GetLocalTime, Threading::*},
     UI::{Accessibility::*, Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
 };
-use windows_core::w;
+use windows_core::{BOOL, w};
 
 use crate::{
     calendar::{self, Calendar, Part},
@@ -62,8 +62,6 @@ const REACH: f32 = 2.6;
 const LOW: f32 = 40.0;
 const SMALL: f32 = 36.0;
 const ACROSS: usize = 5;
-/// Windows' panel for sound and network.
-const PANEL: &str = "ControlCenterWindow";
 /// Windows: a window asks for attention.
 const FLASH: u32 = HSHELL_REDRAW | 0x8000;
 
@@ -79,6 +77,8 @@ static WISH: Mutex<Option<Wish>> = Mutex::new(None);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 /// The Start menu is open, so the dock is there too.
 static HOLD: AtomicBool = AtomicBool::new(false);
+/// What goes away does so this much faster than it came.
+pub const HASTE: f32 = 1.9;
 /// In pixels, from the edge of the screen; 0 without a dock.
 static HEIGHT: AtomicI32 = AtomicI32::new(0);
 /// Where each window has its icon.
@@ -216,7 +216,8 @@ enum News {
 
 enum Ask {
     Apps,
-    Icon(String, i32),
+    /// Of a program, in this size, or what this window of it shows.
+    Icon(String, i32, isize),
     Status,
     Volume(i32),
 }
@@ -241,7 +242,10 @@ fn finder(asked: Receiver<Ask>, news: Sender<News>) {
                 let pinned = pinned(&all, &favorites(), &links());
                 News::Apps(all, pinned)
             }),
-            Ask::Icon(id, size) => icons::load(&id, size).map(|i| News::Icon(id, icons::trim(i))),
+            Ask::Icon(id, size, window) => {
+                let own = Some(HWND(window as _)).filter(|h| !h.is_invalid()).and_then(icons::of_window).filter(|i| i.w >= 32);
+                own.map_or_else(|| icons::load(&id, size), Ok).map(|i| News::Icon(id, icons::trim(i)))
+            }
             Ask::Status => Ok(News::Status(status::read())),
             Ask::Volume(by) => {
                 status::turn(by);
@@ -457,8 +461,11 @@ struct Dock {
     rests: Option<(String, Option<Instant>)>,
     /// When the mouse was last on an icon with windows, or on those.
     busy: Instant,
-    /// When Windows' panel for sound and network was last in front.
+    /// When Windows' panel for sound and network was last there, when it was
+    /// asked for, and whether it should go as soon as it is there.
     panel: Option<Instant>,
+    asked: Option<Instant>,
+    unwanted: bool,
     /// When the button went down.
     since: Instant,
     /// Where the button went down, and on which program.
@@ -497,6 +504,8 @@ impl Dock {
             rests: None,
             busy: Instant::now(),
             panel: None,
+            asked: None,
+            unwanted: false,
             since: Instant::now(),
             down: (0.0, 0.0),
             held: String::new(),
@@ -1000,11 +1009,17 @@ impl Dock {
     /// Windows' panel for sound and network, or away with it. A click outside
     /// closes it too, but not always, and it may be gone before we look.
     fn quick(&mut self, down: Option<Instant>) {
-        if platform::class_name(platform::front()) == PANEL {
-            return tap::escape();
+        if let Some(p) = panel() {
+            return shut(p);
+        }
+        // It takes a moment to come, and may have gone with this very click.
+        if self.asked.is_some_and(|a| a.elapsed() < Duration::from_millis(900)) && self.panel.is_none_or(|p| Some(p) < self.asked) {
+            self.unwanted = !self.unwanted;
+            return;
         }
         let just = |p: Instant| down.is_some_and(|d| d.saturating_duration_since(p) < Duration::from_millis(250));
         if !self.panel.take().is_some_and(just) {
+            (self.asked, self.unwanted) = (Some(Instant::now()), false);
             icons::launch("ms-actioncenter:controlcenter/&showFooter=true");
         }
     }
@@ -1012,7 +1027,9 @@ impl Dock {
     /// Show the windows of the icon the mouse rests on, or put them away.
     fn peep(&mut self, layer: &Layer, on: HWND) -> Result<bool> {
         let was = (self.peek.open, self.peek.of.clone());
-        let free = self.drag.is_none() && self.pressed.is_none() && !self.popup.open && !self.calendar.open && self.more.to == 0.0;
+        // A click on one of the windows is not over when the button goes down.
+        let still = matches!(self.pressed, None | Some(Spot::Window(..)));
+        let free = self.drag.is_none() && still && !self.popup.open && !self.calendar.open && self.more.to == 0.0;
         let there = match self.spot {
             Some(Spot::App(i)) if free => self.items.get(i).filter(|x| !x.windows.is_empty()).map(|x| (i, x.app.id.clone())),
             _ => None,
@@ -1049,6 +1066,11 @@ impl Dock {
                 self.peek.close();
             }
         }
+        let over = match self.spot {
+            Some(Spot::Window(i, _)) => Some(i),
+            _ => None,
+        };
+        self.peek.look(over, on);
         if !self.peek.is_clear() {
             if !self.peek.open && self.peek.seen.at < 0.01 {
                 self.peek.clear();
@@ -1113,8 +1135,8 @@ impl Dock {
                         if cross {
                             return self.order(Do::Close(vec![h]));
                         }
-                        self.enough();
                         tap::activate(HWND(h as _));
+                        self.enough();
                     }
                     Some(Spot::Day(p)) => self.calendar.press(p),
                     Some(Spot::Choice(i)) => {
@@ -1242,6 +1264,24 @@ fn in_front(windows: &[isize], front: isize) -> Option<isize> {
     [front, owner].into_iter().find(|h| *h != 0 && windows.contains(h) && !unsafe { IsIconic(HWND(*h as _)) }.as_bool())
 }
 
+/// Windows' panel for sound and network, if it is open.
+fn panel() -> Option<HWND> {
+    unsafe {
+        let h = FindWindowW(w!("ControlCenterWindow"), None).ok().filter(|h| IsWindowVisible(*h).as_bool())?;
+        let mut cloaked = 0u32;
+        let _ = DwmGetWindowAttribute(h, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
+        (cloaked == 0).then_some(h)
+    }
+}
+
+/// It listens to Escape while it has the keyboard, which it may not.
+fn shut(panel: HWND) {
+    if platform::front() != panel {
+        tap::activate(panel);
+    }
+    tap::escape();
+}
+
 /// The monitor it is on, and pixels in a unit.
 fn screen() -> (RECT, f32) {
     unsafe {
@@ -1260,6 +1300,15 @@ fn screen() -> (RECT, f32) {
 unsafe extern "system" fn event(_: HWINEVENTHOOK, _: u32, _: HWND, object: i32, child: i32, _: u32, _: u32) {
     if object == OBJID_WINDOW.0 && child == 0 {
         STIR.with_borrow_mut(|s| s.0 = true);
+    }
+}
+
+/// Show it above everything, also other windows that stay on top.
+fn raise(view: HWND) {
+    let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+    unsafe {
+        let _ = SetWindowPos(view, Some(HWND_TOPMOST), 0, 0, 0, 0, flags | SWP_SHOWWINDOW);
+        let _ = SetWindowPos(view, Some(HWND_TOP), 0, 0, 0, 0, flags);
     }
 }
 
@@ -1285,6 +1334,8 @@ fn run() -> Result<()> {
         SetLayeredWindowAttributes(edge, COLORREF(0), 1, LWA_ALPHA)?;
         // Tells about new and closed windows, and those that call.
         let _ = RegisterShellHookWindow(view);
+        // It stays when one window shows itself in full.
+        let _ = DwmSetWindowAttribute(view, DWMWA_EXCLUDED_FROM_PEEK, &BOOL(1) as *const _ as _, 4);
         let hook = |e| SetWinEventHook(e, e, None, Some(event), 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS);
         let _hooks = [hook(EVENT_SYSTEM_FOREGROUND), hook(EVENT_OBJECT_CLOAKED), hook(EVENT_OBJECT_UNCLOAKED)];
         let (ask, asked) = channel();
@@ -1306,6 +1357,9 @@ fn run() -> Result<()> {
         let mut region = Vec::new();
         let mut stale = true;
         let mut blocked = false;
+        let mut held = false;
+        // When to look whether it can really be seen.
+        let mut check = None::<Instant>;
         let _ = ask.send(Ask::Apps);
         let _ = ask.send(Ask::Status);
         loop {
@@ -1320,6 +1374,8 @@ fn run() -> Result<()> {
                 (stale, redraw) = (true, true);
                 look = Instant::now();
                 if was.on && !d.wish.on {
+                    d.peek.close();
+                    d.peek.look(None, view);
                     let _ = ShowWindow(view, SW_HIDE);
                     let _ = ShowWindow(edge, SW_HIDE);
                     (seen, gone) = (Spring::new(0.0), None);
@@ -1386,8 +1442,11 @@ fn run() -> Result<()> {
                 std::mem::take(&mut s.1)
             });
             let front = platform::front().0 as isize;
-            if up && platform::class_name(HWND(front as _)) == PANEL {
+            if up && let Some(p) = panel() {
                 d.panel = Some(Instant::now());
+                if std::mem::take(&mut d.unwanted) {
+                    shut(p);
+                }
             }
             if front != art.front {
                 art.front = front;
@@ -1430,12 +1489,19 @@ fn run() -> Result<()> {
             }
             for i in &d.items {
                 if wanted.insert(i.app.id.clone()) {
-                    let _ = ask.send(Ask::Icon(i.app.id.clone(), size));
+                    // Not in the Start menu: Minecraft would look like Java.
+                    let known = i.app.id.starts_with("shell:") || i.app.id.ends_with(".lnk");
+                    let window = i.windows.first().copied().filter(|_| !known).unwrap_or(0);
+                    let _ = ask.send(Ask::Icon(i.app.id.clone(), size, window));
                 }
             }
 
             // In sight or not.
             let hold = HOLD.load(SeqCst);
+            if std::mem::replace(&mut held, hold) && !hold {
+                // It goes together with the Start menu.
+                out = Instant::now().checked_sub(GRACE).unwrap_or(out);
+            }
             let mouse = platform::cursor().map_or((-9999.0, 0.0), |(x, y)| ((x - d.origin.0) as f32 / d.k, (y - d.origin.1) as f32 / d.k));
             // Tests may not move the mouse; they say what it rests on.
             let mouse = if !platform::tested() { mouse } else {
@@ -1445,6 +1511,11 @@ fn run() -> Result<()> {
                             d.calendar.show();
                         }
                         mouse
+                    }
+                    Ok(_) if up && d.peek.open && std::env::var_os("RUSTPAPER_CARD").is_some() => {
+                        let p = d.peek.place;
+                        // Its picture or its cross.
+                        if std::env::var("RUSTPAPER_CARD").is_ok_and(|c| c == "cross") { (p.right - 21.0, p.top + 20.0) } else { (p.left + 60.0, (p.top + p.bottom) / 2.0) }
                     }
                     Ok(name) if up => match d.items.iter().position(|i| i.app.name.contains(name)) {
                         Some(i) => (d.rest().0[i], TALL - BELOW - 20.0),
@@ -1490,7 +1561,7 @@ fn run() -> Result<()> {
                 out = Instant::now();
                 redraw = true;
                 if gone.take().is_some() {
-                    seen.step(since.elapsed().as_secs_f32().min(2.0));
+                    seen.step((since.elapsed().as_secs_f32() * HASTE).min(2.0));
                 } else {
                     seen = Spring::new(0.0);
                     (d.near, d.label) = (Spring::new(0.0), Spring::new(0.0));
@@ -1500,7 +1571,9 @@ fn run() -> Result<()> {
             }
             let Some(l) = layer.as_mut().filter(|_| seen.to > 0.0 || gone.is_some()) else {
                 let wait = look.saturating_duration_since(Instant::now()).as_millis() as u32 + 1;
-                platform::rest(if stale { 1 } else { wait });
+                if HOLD.load(SeqCst) == held {
+                    platform::rest(if stale { 1 } else { wait });
+                }
                 last = Instant::now();
                 continue;
             };
@@ -1516,8 +1589,14 @@ fn run() -> Result<()> {
             } else {
                 INPUT.take();
                 d.peek.close();
+                d.spot = None;
             }
-            redraw |= d.peep(l, view)?;
+            redraw |= d.peep(l, view).unwrap_or_else(|e| {
+                log::warn!("dock: windows of a program: {e:#}");
+                d.peek.close();
+                d.peek.clear();
+                true
+            });
             let now = Instant::now();
             let moving = d.step(now.duration_since(last).as_secs_f32().min(0.05));
             last = now;
@@ -1572,14 +1651,28 @@ fn run() -> Result<()> {
             }
             if first {
                 l.rise(seen, deep(&d))?;
-                SetWindowPos(view, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+                raise(view);
+                check = Some(Instant::now() + Duration::from_millis(50));
+            }
+            if up && check.is_some_and(|c| Instant::now() >= c) {
+                // Others put themselves on top too, just when Start opens.
+                let p = d.pill();
+                let (x, y) = (d.origin.0 + ((p.left + p.right) / 2.0 * d.k) as i32, d.origin.1 + ((p.top + p.bottom) / 2.0 * d.k) as i32);
+                let there = WindowFromPoint(POINT { x, y });
+                let hidden = !IsWindowVisible(view).as_bool();
+                check = Some(Instant::now() + Duration::from_millis(250));
+                if there != view && (hidden || GetWindowLongPtrW(there, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0) {
+                    log::debug!("dock: hidden {hidden}, or below {}", platform::class_name(there));
+                    raise(view);
+                }
             }
             if !want && seen.to > 0.0 {
                 seen.step(since.elapsed().as_secs_f32().min(2.0));
                 (seen.to, since) = (0.0, Instant::now());
                 d.near.to = 0.0;
                 d.label.to = 0.0;
-                gone = Some(since + Duration::from_secs_f32(l.rise(seen, deep(&d))? * 0.85));
+                gone = Some(since + Duration::from_secs_f32(l.rise_at(seen, deep(&d), HASTE)? * 0.85));
+                check = None;
             }
             if gone.is_some_and(|g| Instant::now() >= g) {
                 let _ = ShowWindow(view, SW_HIDE);

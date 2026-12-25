@@ -5,7 +5,7 @@
 //! windows; here only the panel behind them is drawn, while something moves.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     collections::HashMap,
     sync::{
         LazyLock, Mutex, Once,
@@ -20,7 +20,7 @@ use windows::Win32::{
     Foundation::*,
     Graphics::{Direct2D::{Common::*, *}, Direct3D11::ID3D11Device, DirectComposition::*, Dwm::*, Gdi::*},
     System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::*},
-    UI::{Accessibility::*, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    UI::{Accessibility::*, Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 use windows_core::{BOOL, Interface, PCWSTR, w};
 use windows_numerics::Matrix3x2;
@@ -32,6 +32,7 @@ use crate::{
     island::Spring,
     paint::{self, Align, Layer, WHITE, faded, rect},
     platform::{self, class_name},
+    popup::inside,
     tap,
 };
 
@@ -47,14 +48,33 @@ pub enum Word {
     Quit,
 }
 
-/// Only shown when the keys are held longer than this.
+/// Only shown when the keys are held longer than this, and only made ready
+/// when they are held longer than that.
 const TAP: Duration = Duration::from_millis(80);
+const EARLY: Duration = Duration::from_millis(35);
+/// Memory and driver go cold when this was not used for a while.
+const COLD: Duration = Duration::from_secs(5);
 /// Sizes of icons: beside a name, and in place of a picture.
 const SMALL: i32 = 32;
 const LARGE: i32 = 96;
 
-static OPEN: AtomicBool = AtomicBool::new(false);
-static WORDS: Mutex<Vec<Word>> = Mutex::new(Vec::new());
+/// One round is from the first Tab until the keys are let go. Each has a
+/// number, so that what belongs to one never ends up in the next.
+struct Keys {
+    last: u32,
+    /// The one going on, or 0.
+    round: u32,
+    /// The one whose panel is on the screen.
+    seen: u32,
+    words: Vec<(u32, Word)>,
+}
+static KEYS: Mutex<Keys> = Mutex::new(Keys { last: 0, round: 0, seen: 0, words: Vec::new() });
+/// Switches without a panel, on a thread that never does anything else.
+static HAND: Mutex<Option<Sender<Vec<Word>>>> = Mutex::new(None);
+/// Where that went last, as Windows is late to tell.
+static WENT: Mutex<Option<(isize, Instant)>> = Mutex::new(None);
+/// Alt went down, so Tab may follow.
+static SOON: AtomicBool = AtomicBool::new(false);
 static CONFIG: Mutex<Option<config::Switcher>> = Mutex::new(None);
 /// The program behind a window, by its handle, and the icons of programs by size.
 type Icons = (HashMap<isize, String>, HashMap<(String, i32), Icon>);
@@ -72,11 +92,13 @@ fn reader(asked: Receiver<Ask>) {
         ICONS.lock().unwrap().0.retain(|h, _| unsafe { IsWindow(Some(HWND(*h as _))) }.as_bool());
         for (h, size) in windows {
             let known = ICONS.lock().unwrap().0.get(&h).cloned();
-            let Some(source) = known.or_else(|| icons::source(HWND(h as _))) else { continue };
+            let Some(source) = known.or_else(|| icons::source(HWND(h as _)).map(|s| if icons::hosts(&s) { format!("{s}#{h}") } else { s })) else { continue };
             let key = (source.clone(), size);
             let there = ICONS.lock().unwrap().1.contains_key(&key);
             if !there {
-                let Ok(icon) = icons::load(&source, size) else { continue };
+                let file = source.split('#').next().unwrap_or(&source);
+                let own = if file == source { None } else { icons::of_window(HWND(h as _)) };
+                let Some(icon) = own.or_else(|| icons::load(file, size).ok()) else { continue };
                 ICONS.lock().unwrap().1.insert(key, icon);
             }
             let new = ICONS.lock().unwrap().0.insert(h, source).is_none();
@@ -114,24 +136,126 @@ pub fn configure(c: &config::Switcher) {
 }
 
 pub fn open() -> bool {
-    OPEN.load(SeqCst)
+    KEYS.lock().unwrap().round != 0
 }
 
 pub fn begin(backwards: bool) {
-    *WORDS.lock().unwrap() = vec![if backwards { Word::Previous } else { Word::Next }];
-    OPEN.store(true, SeqCst);
+    let mut k = KEYS.lock().unwrap();
+    k.last += 1;
+    k.round = k.last;
+    let round = k.round;
+    k.words.push((round, if backwards { Word::Previous } else { Word::Next }));
+    drop(k);
     wake();
 }
 
+/// Called with every key while a round goes on, so nothing here may wait.
 pub fn tell(word: Word) {
-    WORDS.lock().unwrap().push(word);
+    let mut k = KEYS.lock().unwrap();
+    let round = k.round;
+    if round == 0 {
+        return;
+    }
+    if matches!(word, Word::Take | Word::Close) {
+        k.round = 0;
+        if k.seen != round {
+            let said: Vec<Word> = k.words.iter().filter(|w| w.0 == round).map(|w| w.1).collect();
+            // Not those of a panel that is just closing.
+            k.words.retain(|w| w.0 != round);
+            drop(k);
+            if word == Word::Take
+                && let Some(h) = &*HAND.lock().unwrap()
+            {
+                let _ = h.send(said);
+            }
+            return wake();
+        }
+    }
+    k.words.push((round, word));
+    drop(k);
     wake();
 }
 
-thread_local! {
-    /// Windows by when they were last in use, the newest first.
-    static RECENT: RefCell<Vec<isize>> = const { RefCell::new(Vec::new()) };
+/// Alt went down: be ready for Tab.
+pub fn soon() {
+    SOON.store(true, SeqCst);
+    wake();
 }
+
+/// This round is over.
+fn over(round: u32) {
+    let mut k = KEYS.lock().unwrap();
+    if k.round == round {
+        k.round = 0;
+    }
+    k.words.retain(|w| w.0 > round);
+}
+
+/// End a round before its panel shows; false if somebody else did.
+fn claim(round: u32) -> bool {
+    let mut k = KEYS.lock().unwrap();
+    k.round == round && std::mem::take(&mut k.round) != 0
+}
+
+/// All windows, and which of them is in use: -1 for none, as on the desktop.
+fn lineup() -> (Vec<HWND>, i64) {
+    let went = WENT.lock().unwrap().filter(|w| w.1.elapsed() < Duration::from_millis(400)).map(|w| w.0);
+    let front = platform::front();
+    if went.is_none() {
+        used(front);
+    }
+    let all = windows();
+    let Some(first) = all.first().copied() else { return (all, -1) };
+    if went == Some(first.0 as isize) || belongs(front, first) {
+        return (all, 0);
+    }
+    // An overlay or the dock may be in front; what one sees below it counts.
+    let desktop = front.is_invalid() || matches!(class_name(front).as_str(), "Progman" | "WorkerW");
+    let at = if desktop || unsafe { IsIconic(first) }.as_bool() { -1 } else { 0 };
+    (all, at)
+}
+
+fn step(at: i64, count: i64, word: Word) -> i64 {
+    match word {
+        Word::Next => (at + 1) % count,
+        Word::Previous if at < 0 => count - 1,
+        Word::Previous => (at + count - 1) % count,
+        _ => at,
+    }
+}
+
+/// Where a tap goes that said this.
+fn pick(said: &[Word]) -> Option<HWND> {
+    let (all, at) = lineup();
+    if all.is_empty() {
+        return None;
+    }
+    let at = said.iter().fold(at, |at, w| step(at, all.len() as i64, *w));
+    all.get(at.max(0) as usize).copied()
+}
+
+fn hand(taps: Receiver<Vec<Word>>) {
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+    }
+    while let Ok(said) = taps.recv() {
+        let began = Instant::now();
+        if let Some(h) = pick(&said) {
+            go(h);
+            log::debug!("switcher: tap to {} after {:?}", class_name(h), began.elapsed());
+        }
+    }
+}
+
+fn go(h: HWND) {
+    *WENT.lock().unwrap() = Some((h.0 as isize, Instant::now()));
+    used(h);
+    tap::activate(h);
+}
+
+/// Windows by when they were last in use, the newest first.
+static RECENT: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 
 /// Note that a window is in use, and what it belongs to: a dialog has no card
 /// of its own.
@@ -142,11 +266,10 @@ fn used(window: HWND) {
         chain.push(h.0 as isize);
         next = unsafe { GetWindow(h, GW_OWNER) }.ok();
     }
-    RECENT.with_borrow_mut(|r| {
-        r.retain(|h| !chain.contains(h));
-        r.splice(0..0, chain);
-        r.truncate(300);
-    });
+    let mut r = RECENT.lock().unwrap();
+    r.retain(|h| !chain.contains(h));
+    r.splice(0..0, chain);
+    r.truncate(300);
 }
 
 unsafe extern "system" fn event(_: HWINEVENTHOOK, _: u32, hwnd: HWND, _: i32, _: i32, _: u32, _: u32) {
@@ -165,7 +288,8 @@ fn order(there: &[(isize, bool)], recent: &[isize]) -> Vec<isize> {
 /// Windows one can switch to, the last used first.
 fn windows() -> Vec<HWND> {
     let all: Vec<(isize, bool)> = shown().into_iter().map(|h| (h.0 as isize, unsafe { odd(h) })).collect();
-    RECENT.with_borrow(|r| order(&all, r)).into_iter().map(|h| HWND(h as _)).collect()
+    let sorted = order(&all, &RECENT.lock().unwrap());
+    sorted.into_iter().map(|h| HWND(h as _)).collect()
 }
 
 /// Its place among other windows says nothing about when it was used.
@@ -310,7 +434,7 @@ struct Item {
     title: String,
     icon: Option<ID2D1BitmapBrush>,
     /// Without one its icon is shown large.
-    picture: Option<Picture>,
+    picture: Option<Vec<Picture>>,
 }
 
 impl Item {
@@ -343,12 +467,21 @@ struct Shown {
     /// Where the light around the chosen card is.
     ring: [Spring; 4],
     seen: Spring,
+    /// The card under the mouse, and whether it is on the cross.
+    over: Option<(usize, bool)>,
+}
+
+/// Closes the window of a card.
+fn cross([x, y, w, _]: Card) -> D2D_RECT_F {
+    rect(x + w - PAD - 24.0, y + PAD + 3.0, 24.0, 24.0)
 }
 
 thread_local! {
     /// Where the mouse clicked since this was last looked at. It only ever
     /// takes a window; the keys alone move the light.
     static CLICK: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
+    /// Where it is, for the crosses only.
+    static MOUSE: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
 }
 
 pub fn title(h: HWND) -> String {
@@ -373,7 +506,7 @@ impl Shown {
             let views: Vec<Option<RECT>> = windows.iter().map(|h| view(hwnd, *h)).collect();
             let shape = |v: &Option<RECT>| v.map_or(1.5, |r| (r.right - r.left) as f32 / (r.bottom - r.top).max(1) as f32);
             let shapes: Vec<f32> = views.iter().map(shape).collect();
-            let room = ((m.right - m.left) as f32 / scale * 0.86, (m.bottom - m.top) as f32 / scale * 0.86);
+            let room = ((m.right - m.left) as f32 / scale * 0.94, (m.bottom - m.top) as f32 / scale * 0.92);
             let (cards, (w, h)) = arrange(&shapes, room, config.size.clamp(50, 200) as f32 / 100.0);
             let size = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
             let at = ((m.left + m.right - size.0) / 2, (m.top + m.bottom - size.1) / 2);
@@ -397,24 +530,27 @@ impl Shown {
             for ((window, from), [x, y, w, h]) in windows.iter().zip(views).zip(&cards) {
                 let picture = from.and_then(|from| {
                     let (wide, tall) = ((from.right - from.left) as f32, (from.bottom - from.top) as f32);
-                    let live = dwm.picture(hwnd, *window, from, dev).ok()?;
                     let (bw, bh) = ((w - 2.0 * PAD) * scale, (h - NAME - 2.0 * PAD) * scale);
                     let k = (bw / wide).min(bh / tall);
                     let (left, top) = ((x + PAD) * scale + (bw - wide * k) / 2.0, (y + PAD + NAME) * scale + (bh - tall * k) / 2.0);
+                    // In the size it is seen at, and on whole pixels: shrunk
+                    // afterwards it would lose most of what is in it.
+                    let (wide, tall) = ((wide * k).round(), (tall * k).round());
+                    let (live, small) = dwm.small(hwnd, *window, from, (wide as i32, tall as i32), dev).ok()?;
                     let holder = dev.CreateVisual().ok()?;
-                    holder.SetTransform2(&Matrix3x2 { M11: k, M22: k, M31: left, M32: top, ..Default::default() }).ok()?;
+                    holder.SetTransform2(&Matrix3x2 { M11: 1.0, M22: 1.0, M31: left.round(), M32: top.round(), ..Default::default() }).ok()?;
                     let clip = make3.CreateRectangleClip().ok()?;
-                    round(&clip, wide, tall, 8.0 * scale / k).ok()?;
+                    round(&clip, wide, tall, 8.0 * scale).ok()?;
                     holder.SetClip(&clip).ok()?;
 
-                    holder.AddVisual(&live.visual, true, None).ok()?;
+                    holder.AddVisual(&small, true, None).ok()?;
                     layer.root.AddVisual(&holder, true, &layer.back).ok()?;
                     Some(live)
                 });
                 items.push(Item { window: window.0 as isize, title: title(*window), icon: None, picture });
             }
             let ring = cards[chosen].map(Spring::new);
-            Ok(Self { layer, items, cards, scale, size, names: None, ring, seen, gone })
+            Ok(Self { layer, items, cards, scale, size, names: None, ring, seen, gone, over: None })
         }
     }
 
@@ -466,7 +602,7 @@ impl Shown {
             let [x, y, w, h] = *card;
             // The name does not jump when the icon arrives.
             let left = x + PAD + if item.picture.is_some() { 28.0 } else { 4.0 };
-            let wide = x + w - PAD - 2.0 - left;
+            let wide = x + w - PAD - 30.0 - left;
             if item.picture.is_none() {
                 c.pill(rect(x + PAD, y + PAD + NAME, w - 2.0 * PAD, h - NAME - 2.0 * PAD), 8.0, faded(WHITE, 0.05))?;
             }
@@ -496,6 +632,14 @@ impl Shown {
             if let Some(names) = &self.names {
                 unsafe { c.dc.DrawImage(names, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER) };
             }
+            for (i, card) in self.cards.iter().enumerate() {
+                let r = cross(*card);
+                let (here, on) = self.over.filter(|o| o.0 == i).map_or((false, false), |o| (true, o.1));
+                if on {
+                    c.pill(r, 7.0, D2D1_COLOR_F { r: 0.77, g: 0.17, b: 0.11, a: 1.0 })?;
+                }
+                c.glyph('\u{E8BB}', 9.0, r, faded(WHITE, if here { 0.95 } else { 0.5 }))?;
+            }
             Ok(())
         })
     }
@@ -517,9 +661,11 @@ impl Shown {
         Ok(moving)
     }
 
-    fn under(&self, (x, y): (f32, f32)) -> Option<usize> {
+    /// The card there, and whether it is its cross.
+    fn under(&self, (x, y): (f32, f32)) -> Option<(usize, bool)> {
         let (x, y) = (x / self.scale, y / self.scale);
-        self.cards.iter().position(|c| (c[0]..c[0] + c[2]).contains(&x) && (c[1]..c[1] + c[3]).contains(&y))
+        let i = self.cards.iter().position(|c| (c[0]..c[0] + c[2]).contains(&x) && (c[1]..c[1] + c[3]).contains(&y))?;
+        Some((i, inside(cross(self.cards[i]), x, y)))
     }
 }
 
@@ -582,6 +728,9 @@ fn run() -> Result<()> {
         let timer = CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)?;
         let (ask, asked) = channel::<Ask>();
         std::thread::spawn(move || reader(asked));
+        let (send, taps) = channel();
+        *HAND.lock().unwrap() = Some(send);
+        std::thread::spawn(move || hand(taps));
         // From now on it is known what is used when; until now only what
         // lies above what.
         let e = EVENT_SYSTEM_FOREGROUND;
@@ -590,36 +739,48 @@ fn run() -> Result<()> {
             log::warn!("switcher: cannot see which window is used");
         }
         let all = windows();
-        RECENT.with_borrow_mut(|r| r.extend(all.iter().map(|h| h.0 as isize)));
+        RECENT.lock().unwrap().extend(all.iter().map(|h| h.0 as isize));
         used(platform::front());
         // The first time should be as quick as any other.
         let mut device = None;
         let _ = ask.send(all.iter().map(|h| (h.0 as isize, SMALL)).collect());
         let _ = Shown::new(paint::warm(&mut device)?, hwnd, &all[..all.len().min(1)], screen(HWND::default()), 0, &Default::default(), None)
             .and_then(|mut s| s.draw());
-        let mut newest = 0;
+        let (mut newest, mut done, mut warmed) = (0, 0, Instant::now());
         loop {
-            while !open() {
-                let _ = WaitMessage();
+            let round = loop {
+                let round = KEYS.lock().unwrap().round;
+                if round != 0 && round != done {
+                    break round;
+                }
+                platform::rest(u32::MAX);
                 pump();
+                if SOON.swap(false, SeqCst) && warmed.elapsed() > COLD {
+                    let _ = paint::warm(&mut device)
+                        .and_then(|d| Shown::new(d, hwnd, &windows()[..1.min(shown().len())], screen(HWND::default()), 0, &Default::default(), None))
+                        .and_then(|mut s| s.draw());
+                    warmed = Instant::now();
+                }
                 // Have the icon of a new program before it is needed.
-                let now = RECENT.with_borrow(|r| r.first().copied().unwrap_or(0));
+                let now = RECENT.lock().unwrap().first().copied().unwrap_or(0);
                 if now != newest {
                     newest = now;
                     let _ = ask.send(vec![(now, SMALL)]);
                 }
-            }
+            };
             let config = CONFIG.lock().unwrap().clone().unwrap_or_default();
             let held = || GetAsyncKeyState(VK_MENU.0 as i32) < 0;
             let mut shown = None;
             let before = platform::front();
-            let taken = session(hwnd, &config, &mut device, &ask, timer, &held, &mut shown);
+            let taken = session(round, hwnd, &config, &mut device, &ask, timer, &held, &mut shown);
             // A game that had to let go of the mouse gets it back.
             let taken = taken.or(Some(before).filter(|_| platform::front() == hwnd));
             let _ = ShowWindow(hwnd, SW_HIDE);
-            OPEN.store(false, SeqCst);
+            over(round);
+            done = round;
+            warmed = Instant::now();
             if let Some(h) = taken {
-                tap::activate(h);
+                go(h);
             }
             // Taking the panel apart can wait until the switch is done.
             drop(shown);
@@ -628,24 +789,22 @@ fn run() -> Result<()> {
 }
 
 /// From the first Tab until the keys are let go. The window to switch to.
+#[allow(clippy::too_many_arguments)]
 fn session(
-    hwnd: HWND, config: &config::Switcher, device: &mut Option<ID3D11Device>, ask: &Sender<Ask>, timer: HANDLE, held: &dyn Fn() -> bool,
+    round: u32, hwnd: HWND, config: &config::Switcher, device: &mut Option<ID3D11Device>, ask: &Sender<Ask>, timer: HANDLE, held: &dyn Fn() -> bool,
     shown: &mut Option<Shown>,
 ) -> Option<HWND> {
     let began = Instant::now();
-    let front = platform::front();
-    used(front);
-    let mut all = windows();
+    let monitor = screen(platform::front());
+    let (mut all, mut at) = lineup();
     if all.is_empty() {
         return None;
     }
-    // Before the first Tab: the window in use, or nothing if that is the desktop.
-    let mut at: i64 = if belongs(front, all[0]) { 0 } else { -1 };
-    let monitor = screen(front);
-    unsafe {
-        let due = -(TAP.as_nanos() as i64 / 100);
+    let ring = |after: Duration| unsafe {
+        let due = -(after.saturating_sub(began.elapsed()).as_nanos() as i64 / 100).max(1);
         let _ = SetWaitableTimer(timer, &due, 0, None, None, false);
-    }
+    };
+    let mut heard = 0;
     // On the screen; until then it is only being made ready.
     let mut visible = false;
     // Without a panel the keys still switch.
@@ -654,16 +813,26 @@ fn session(
     let mut last = Instant::now();
     let mut moving = true;
     CLICK.take();
+    MOUSE.take();
     // A button may be down from before, in a game.
     let mut pressed = true;
     loop {
-        let words = std::mem::take(&mut *WORDS.lock().unwrap());
+        let (words, on) = {
+            let k = KEYS.lock().unwrap();
+            let words: Vec<Word> = k.words.iter().filter(|w| w.0 == round).skip(heard).map(|w| w.1).collect();
+            (words, k.round == round)
+        };
+        heard += words.len();
+        // Let go before there was a panel, so it is done already.
+        if !on && !visible {
+            return None;
+        }
         let mut done = !held();
+        let mut quit = None;
         for word in words {
             let count = all.len() as i64;
             match word {
-                Word::Next => at = (at + 1) % count,
-                Word::Previous => at = if at < 0 { count - 1 } else { (at + count - 1) % count },
+                Word::Next | Word::Previous => at = step(at, count, word),
                 Word::Up | Word::Down => {
                     // The cards of a panel that is no longer right may be fewer.
                     if let Some(s) = shown.as_ref().filter(|_| !stale) {
@@ -672,25 +841,19 @@ fn session(
                 }
                 Word::Take => done = true,
                 Word::Close => return None,
-                Word::Quit => {
-                    let h = all.remove(at.max(0) as usize);
-                    unsafe {
-                        let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    }
-                    if all.is_empty() {
-                        return None;
-                    }
-                    at = at.clamp(0, all.len() as i64 - 1);
-                    stale = true;
-                }
+                Word::Quit => quit = Some(at.max(0) as usize),
             }
             moving = true;
         }
         let click = CLICK.take();
-        if let Some(s) = shown.as_ref().filter(|_| visible && !stale) {
-            if let Some(i) = click.and_then(|c| s.under(c)) {
-                return all.get(i).copied();
+        if let Some(s) = shown.as_mut().filter(|_| visible && !stale) {
+            match click.and_then(|c| s.under(c)) {
+                Some((i, true)) => quit = Some(i),
+                Some((i, false)) => return all.get(i).copied(),
+                None => {}
             }
+            let over = MOUSE.get().and_then(|m| s.under(m));
+            moving |= over != std::mem::replace(&mut s.over, over);
             // A click beside the panel. Only a hook would tell at once, and
             // that would slow down the mouse everywhere.
             let down = unsafe { [VK_LBUTTON, VK_RBUTTON].iter().any(|b| GetAsyncKeyState(b.0 as i32) < 0) };
@@ -699,8 +862,28 @@ fn session(
             }
             pressed = down;
         }
+        if let Some(i) = quit.filter(|i| *i < all.len()) {
+            let h = all.remove(i);
+            unsafe {
+                let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            if all.is_empty() {
+                return None;
+            }
+            // The light stays on the same window, unless that was it.
+            at = if (i as i64) < at { at - 1 } else { at }.clamp(0, all.len() as i64 - 1);
+            stale = true;
+        }
         if done {
+            if !visible && !claim(round) {
+                return None;
+            }
             return all.get(at.max(0) as usize).copied();
+        }
+        if !visible && began.elapsed() < EARLY {
+            ring(EARLY);
+            wait(50, Some(timer));
+            continue;
         }
         // Windows may close by themselves.
         let chosen = all.get(at.max(0) as usize).copied();
@@ -746,8 +929,16 @@ fn session(
         };
         if !visible {
             if began.elapsed() < TAP {
+                ring(TAP);
                 wait(50, Some(timer));
                 continue;
+            }
+            {
+                let mut k = KEYS.lock().unwrap();
+                if k.round != round {
+                    return None;
+                }
+                k.seen = round;
             }
             s.ring = s.cards[chosen].map(Spring::new);
             s.load_icons();
@@ -824,6 +1015,13 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
     let point = || ((lp.0 & 0xffff) as i16 as f32, (lp.0 >> 16 & 0xffff) as i16 as f32);
     match msg {
         WM_LBUTTONUP => CLICK.set(Some(point())),
+        WM_MOUSEMOVE => {
+            if MOUSE.replace(Some(point())).is_none() {
+                let mut t = TRACKMOUSEEVENT { cbSize: size_of::<TRACKMOUSEEVENT>() as u32, dwFlags: TME_LEAVE, hwndTrack: hwnd, dwHoverTime: 0 };
+                let _ = unsafe { TrackMouseEvent(&mut t) };
+            }
+        }
+        WM_MOUSELEAVE => MOUSE.set(None),
         WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
         _ => return unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
@@ -959,17 +1157,15 @@ mod tests {
 
             let held = AtomicBool::new(true);
             // A quick tap goes to the window before, minimized or not.
-            begin(false);
-            tell(Word::Take);
             let began = Instant::now();
             let mut shown = None;
-            let taken = session(hwnd, &Default::default(), &mut device, &ask, timer, &|| true, &mut shown);
-            assert_eq!((taken, shown.is_some()), (Some(HWND(all[1] as _)), false));
+            assert_eq!(pick(&[Word::Next]), Some(HWND(all[1] as _)));
             println!("tap after {:?}", began.elapsed());
 
             for round in 0..3 {
                 held.store(true, SeqCst);
                 begin(round == 2);
+                let id = KEYS.lock().unwrap().round;
                 let taken = std::thread::scope(|s| {
                     s.spawn(|| {
                         let sleep = |ms| std::thread::sleep(Duration::from_millis(ms));
@@ -991,8 +1187,9 @@ mod tests {
                         }
                         held.store(false, SeqCst);
                     });
-                    session(hwnd, &Default::default(), &mut device, &ask, timer, &|| held.load(SeqCst), &mut shown)
+                    session(id, hwnd, &Default::default(), &mut device, &ask, timer, &|| held.load(SeqCst), &mut shown)
                 });
+                over(id);
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 shown = None;
                 match round {
@@ -1023,6 +1220,35 @@ mod tests {
             }
             image::RgbaImage::from_raw(w as u32, h as u32, px).unwrap()
         }
+    }
+
+    /// However quickly the keys come, each round goes where it said.
+    #[test]
+    fn quick_taps_never_get_lost_or_mixed() {
+        let (send, taps) = channel();
+        *HAND.lock().unwrap() = Some(send);
+        begin(false);
+        tell(Word::Take);
+        assert!(!open());
+        begin(false);
+        tell(Word::Next);
+        tell(Word::Take);
+        begin(true);
+        tell(Word::Close);
+        assert_eq!(taps.try_iter().collect::<Vec<_>>(), [vec![Word::Next], vec![Word::Next, Word::Next]]);
+        // With a panel in sight it is the panel's; the next tap is not.
+        begin(false);
+        let first = KEYS.lock().unwrap().round;
+        KEYS.lock().unwrap().seen = first;
+        tell(Word::Take);
+        begin(false);
+        tell(Word::Take);
+        assert_eq!(taps.try_iter().count(), 1);
+        assert_eq!(KEYS.lock().unwrap().words, [(first, Word::Next), (first, Word::Take)]);
+        over(first);
+        assert!(KEYS.lock().unwrap().words.is_empty() && !claim(first));
+        *HAND.lock().unwrap() = None;
+        assert_eq!((step(-1, 3, Word::Next), step(-1, 3, Word::Previous), step(2, 3, Word::Next)), (0, 2, 0));
     }
 
     #[test]

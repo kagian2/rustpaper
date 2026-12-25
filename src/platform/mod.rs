@@ -11,7 +11,7 @@ use windows::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
     System::{Power::*, Registry::*},
-    UI::{Shell::*, WindowsAndMessaging::*},
+    UI::{Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON}, Shell::*, WindowsAndMessaging::*},
 };
 use windows_core::{BOOL, PCWSTR, w};
 
@@ -32,6 +32,10 @@ impl From<RECT> for Rect {
 /// was maximized would only be noticed at the next look around.
 pub fn rest(ms: u32) {
     unsafe {
+        // What came while the last things were done does not wake it any more.
+        if GetQueueStatus(QS_ALLINPUT) >> 16 != 0 {
+            return;
+        }
         let timer = if ms == u32::MAX { 0 } else { SetTimer(None, 0, ms, None) };
         let _ = WaitMessage();
         if timer != 0 {
@@ -47,6 +51,12 @@ static STIRRED: AtomicU64 = AtomicU64::new(0);
 pub fn stirred(on: bool) {
     let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
     STIRRED.store(if on { u64::MAX } else { now }, Relaxed);
+}
+
+/// Somebody holds a window and moves it. Whatever can wait does: the hand
+/// notices the smallest delay.
+pub fn moving() -> bool {
+    STIRRED.load(Relaxed) == u64::MAX && (tested() || unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0)
 }
 
 /// How often to look at what is where: often while things happen, seldom once

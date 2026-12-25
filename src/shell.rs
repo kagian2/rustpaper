@@ -32,6 +32,7 @@ use windows_core::{BOOL, HSTRING, PCSTR, PCWSTR, s, w};
 use crate::{
     colors::{self, Rgb},
     config::{self, Bar, Corners, Titles, local_dir},
+    crisp,
     dock,
     genie::{self, Move, Place},
     glass,
@@ -198,6 +199,7 @@ fn run() {
             // Store apps are there long before they can be seen.
             hook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED),
             hook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
+            hook(EVENT_SYSTEM_MOVESIZESTART, EVENT_SYSTEM_MOVESIZEEND),
         ];
         // Where the window in use goes; asked for one process at a time, as
         // every move of anything would be a flood.
@@ -222,7 +224,13 @@ fn run() {
         let tested = std::env::var_os("RUSTPAPER_FRONT").is_some();
         let mut look = Instant::now() + SURE;
         loop {
-            let process = if s.wish.windows.animate { process(s.front) } else { 0 };
+            // Each step of a window that is dragged would wake us up, a
+            // thousand times a second with a fast mouse.
+            let dragged = platform::moving();
+            if dragged {
+                s.unhover();
+            }
+            let process = if s.wish.windows.animate && !dragged { process(s.front) } else { 0 };
             if follow.map_or(0, |f| f.0) != process {
                 if let Some((_, h)) = follow.take() {
                     let _ = UnhookWinEvent(h);
@@ -235,8 +243,9 @@ fn run() {
             let moving = s.fade();
             let watch = s.wish.taskbar.style != Bar::Off || s.wish.windows.animate;
             let left = look.saturating_duration_since(Instant::now()).as_millis() as u32 + 1;
-            let left = s.hover().map_or(left, |ms| left.min(ms));
-            let left = s.veils().map_or(left, |ms| left.min(ms));
+            // Should the word of its end get lost.
+            let left = if dragged { left.min(200) } else { s.hover().map_or(left, |ms| left.min(ms)) };
+            let left = if dragged { left } else { s.veils().map_or(left, |ms| left.min(ms)) };
             platform::rest(if moving { 10 } else if watch { left } else { u32::MAX });
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 match msg.message {
@@ -279,7 +288,7 @@ fn run() {
                     }
                 }
             }
-            if watch && look <= Instant::now() {
+            if watch && !dragged && look <= Instant::now() {
                 look = Instant::now() + if tested { Duration::from_millis(400) } else { SURE };
                 if tested {
                     s.front = platform::front().0 as isize;
@@ -469,6 +478,9 @@ impl Shell {
                 self.dress(h);
             }
             EVENT_OBJECT_LOCATIONCHANGE => self.moved(h),
+            EVENT_SYSTEM_MOVESIZESTART => {}
+            // Where it is now, without an animation from where it was.
+            EVENT_SYSTEM_MOVESIZEEND => self.place(h),
             EVENT_SYSTEM_FOREGROUND => {
                 let old = std::mem::replace(&mut self.front, h);
                 self.dress(old);
@@ -893,7 +905,7 @@ impl Shell {
         // Ours takes its place; Explorer only has to bring its own back
         // should we disappear.
         if t.style == Bar::Dock {
-            return "gone;#00000000;0;0;48;24;0".into();
+            return "gone;#00000000;0;0;48;24;0;".into();
         }
         let [r, g, b] = match t.color.as_str() {
             "auto" => mix(self.color("auto"), [16, 16, 19], 0.6),
@@ -907,7 +919,11 @@ impl Shell {
         // Without space around it, round corners would only be holes at the
         // edge of the screen.
         let (margin, radius) = if t.margin == 0 { (0, 0) } else { (t.margin, t.radius) };
-        format!("{mode};#{alpha:02X}{r:02X}{g:02X}{b:02X};{margin};{radius};{};{};{}", t.height, t.icons, t.quick as u8)
+        // Large icons need a bar they fit into.
+        let height = if t.icons > 24 { t.height.max(t.icons + 16) } else { t.height };
+        let dir = crisp::dir();
+        let _ = std::fs::create_dir_all(&dir);
+        format!("{mode};#{alpha:02X}{r:02X}{g:02X}{b:02X};{margin};{radius};{height};{};{};{}", t.icons, t.quick as u8, dir.display())
     }
 
     fn accent(&mut self) -> Result<()> {
@@ -1025,7 +1041,7 @@ unsafe fn see_through(hwnd: HWND, t: &mut Touched) {
 }
 
 /// Our library inside Explorer; the number is its version.
-const BAR: PCWSTR = w!("RustPaperTaskbar17");
+const BAR: PCWSTR = w!("RustPaperTaskbar24");
 
 /// One for every thread of Explorer that draws a taskbar.
 fn listeners() -> Vec<isize> {
@@ -1035,6 +1051,13 @@ fn listeners() -> Vec<isize> {
         last = Some(w);
     }
     all
+}
+
+/// Sharp icons it asked for are there.
+pub fn icons_made() {
+    for w in listeners() {
+        let _ = unsafe { PostMessageW(Some(HWND(w as _)), WM_APP + 4, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 /// Where it listens.
@@ -1096,7 +1119,7 @@ fn enter_explorer() -> Result<()> {
             let enter: unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT = std::mem::transmute(enter);
             let thread = GetWindowThreadProcessId(bar, None);
             let hook = SetWindowsHookExW(WH_CALLWNDPROC, Some(enter), Some(library.into()), thread)?;
-            let message = RegisterWindowMessageW(w!("RustPaperTaskbarEnter17"));
+            let message = RegisterWindowMessageW(w!("RustPaperTaskbarEnter24"));
             SendMessageTimeoutW(bar, message, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 2000, None);
             let _ = UnhookWindowsHookEx(hook);
             for _ in 0..100 {
