@@ -39,7 +39,7 @@ use crate::{
 const KEEP: Duration = Duration::from_secs(15);
 const ZOOM: f32 = 0.42;
 /// How long to wait for the real wallpaper behind the enlarged picture.
-const PATIENCE: Duration = Duration::from_millis(3000);
+const PATIENCE: Duration = Duration::from_millis(1500);
 
 #[derive(Clone)]
 pub struct Card {

@@ -341,9 +341,15 @@ input[type=color]::-webkit-color-swatch { border: 1px solid var(--line); border-
         <label class="row">Tray and clock <select data-key="dock.tray"><option value="corner">In the corner</option><option value="beside">Beside the apps</option><option value="off">Off</option></select></label>
         <div class="row" id="own-apps">Apps in the dock <button class="btn">Same as Windows</button></div>
         </div>
-        <div data-only="taskbar.style dock tint blur">
+        <div data-only="taskbar.style dock">
+        <label class="row">Dark, whatever the wallpaper <input type="checkbox" data-auto="dock.color" data-first="#17171a"></label>
+        <label class="row">Color <input type="color" data-own="dock.color"></label>
+        </div>
+        <div data-only="taskbar.style tint blur">
         <label class="row">Color from the wallpaper <input type="checkbox" data-auto="taskbar.color"></label>
         <label class="row">Color <input type="color" data-own="taskbar.color"></label>
+        </div>
+        <div data-only="taskbar.style dock tint blur">
         <label class="slide"><span>Opacity <output class="num"></output></span><input type="range" min="0" max="100" step="5" data-key="taskbar.opacity" data-unit="%"></label>
         </div>
         <div data-only="taskbar.style glass">
@@ -351,22 +357,28 @@ input[type=color]::-webkit-color-swatch { border: 1px solid var(--line); border-
         <label class="slide"><span>Magnify <output class="num"></output></span><input type="range" min="0" max="100" step="5" data-key="glass.bend" data-unit="%" data-zero="Flat"></label>
         <label class="slide"><span>Tint <output class="num"></output></span><input type="range" min="0" max="90" step="5" data-key="glass.tint" data-unit="%" data-zero="None"></label>
         </div>
-        <div data-only="taskbar.style glass tint"><label class="slide"><span>Space around it <output class="num"></output></span><input type="range" min="0" max="16" step="1" data-key="taskbar.margin" data-unit=" px" data-zero="None, edge to edge"></label></div>
+        <div data-only="taskbar.style glass blur tint"><label class="slide"><span>Space around it <output class="num"></output></span><input type="range" min="0" max="16" step="1" data-key="taskbar.margin" data-unit=" px" data-zero="None, edge to edge"></label></div>
         <div data-only="taskbar.style dock"><label class="slide"><span>Corners <output class="num"></output></span><input type="range" min="0" max="60" step="1" data-key="taskbar.radius" data-unit=" px" data-zero="Follow the icons"></label></div>
-        <div data-only="taskbar.style glass tint"><div data-if="taskbar.margin 0"><label class="slide"><span>Corners <output class="num"></output></span><input type="range" min="0" max="30" step="1" data-key="taskbar.radius" data-unit=" px" data-zero="Square"></label></div></div>
+        <div data-only="taskbar.style glass blur tint"><div data-if="taskbar.margin 0"><label class="slide"><span>Corners <output class="num"></output></span><input type="range" min="0" max="30" step="1" data-key="taskbar.radius" data-unit=" px" data-zero="Square"></label></div></div>
         <div data-if="taskbar.style dock">
+        <div data-only="taskbar.style glass clear blur tint">
+        <label class="slide"><span>Taskbar height <output class="num"></output></span><input type="range" min="32" max="80" step="2" data-key="taskbar.height" data-unit=" px"></label>
+        <label class="slide"><span>Icon size <output class="num"></output></span><input type="range" min="16" max="48" step="2" data-key="taskbar.icons" data-unit=" px"></label>
+        <label class="row">Slide in and out quickly when it hides itself <input type="checkbox" data-key="taskbar.quick"></label>
+        </div>
+        <p class="hint" data-only="taskbar.style off">Choose any other style to change the height and the size of the icons</p>
         <label class="row">Icons <select id="icons"><option value="left">Left</option><option value="center">Center</option></select></label>
         <div data-if="taskbar.style off"><label class="row">Windows default while a window is maximized <input type="checkbox" data-key="taskbar.solid"></label></div>
         <label class="row">Show what is playing <input type="checkbox" data-key="taskbar.music"></label>
         <p class="hint">Click the song to pause it, scroll on it for the next one</p>
         </div>
-        <p class="hint" data-only="taskbar.style dock">Middle click opens another window, drag moves an app, right click has the rest. Scroll on the sound symbol to change the volume.</p>
+        <p class="hint" data-only="taskbar.style dock">Rest on an app to see its windows and choose one. Middle click opens another, drag moves an app, right click has End task and Task Manager. The clock opens a calendar, and scrolling on the sound symbol changes the volume.</p>
         <p class="hint" id="translucent" hidden>TranslucentTB is styling the taskbar too. Close it so they do not fight.</p>
       </section>
       <section class="card part" id="part-start" aria-label="Start menu" hidden>
         <label class="row">Use RustPaper's Start menu <input type="checkbox" data-key="start.on"></label>
         <p class="hint">Opens with the Windows key, on the main monitor. The Start button and shortcuts like Win+E stay as they are.</p>
-        <dl><dt>Middle click</dt><dd>Pin or unpin an app</dd><dt>Right click</dt><dd>Run as administrator, open its folder, uninstall</dd><dt>Ctrl+Shift+Enter</dt><dd>Run what you searched for as administrator</dd><dt>Shift with Restart</dt><dd>Restart into recovery</dd></dl>
+        <dl><dt>Just type</dt><dd>Apps, files, Windows settings, or a sum like 15% of 80</dd><dt>Ctrl+Right</dt><dd>Ask Google instead, Ctrl+Left goes back</dd><dt>Middle click</dt><dd>Pin or unpin an app</dd><dt>Right click</dt><dd>Run as administrator, open its folder, uninstall</dd><dt>Ctrl+Shift+Enter</dt><dd>Run what you searched for as administrator</dd><dt>Shift with Restart</dt><dd>Restart into recovery</dd></dl>
       </section>
       <section class="card part" id="part-switcher" aria-label="Alt+Tab" hidden>
         <label class="row">Use RustPaper's Alt+Tab <input type="checkbox" data-key="switcher.on"></label>
@@ -830,7 +842,7 @@ function drawColors() {
     box.checked = value === 'auto';
     own.closest('.row').hidden = box.checked;
     if (!box.checked && document.activeElement !== own) own.value = value;
-    box.onchange = () => { setKey(section, key, box.checked ? 'auto' : state.color || '#5c9ce6'); drawColors(); };
+    box.onchange = () => { setKey(section, key, box.checked ? 'auto' : box.dataset.first || state.color || '#5c9ce6'); drawColors(); };
     own.onchange = () => setKey(section, key, own.value);
   }
   for (const part of $$('[data-only]')) {
@@ -1218,7 +1230,7 @@ for (const input of $$('[data-key]')) {
   input.onchange = () => {
     send({ do: 'change', section, key, value: value() });
     // Each style begins at its best; the sliders change it from there.
-    const best = { glass: { margin: 0, radius: 0 }, dock: { radius: 0, opacity: 100 } }[value()];
+    const best = { glass: { margin: 0, radius: 0 }, dock: { radius: 0, opacity: 100 }, blur: { opacity: 35, margin: 0, radius: 0 }, tint: { opacity: 80 } }[value()];
     if (input.dataset.key === 'taskbar.style' && best) for (const k in best) send({ do: 'change', section, key: k, value: best[k] });
   };
 }

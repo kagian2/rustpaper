@@ -224,11 +224,27 @@ pub fn start(what: &str, with: &str, how: windows_core::PCWSTR) {
     let (what, with, how) = (what.to_string(), with.to_string(), how.0 as usize);
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let how = windows_core::PCWSTR(how as _);
-        let r = ShellExecuteW(None, how, &HSTRING::from(&what), &HSTRING::from(&with), None, SW_SHOWNORMAL).0 as usize;
-        // 5 is the user saying no.
-        if r <= 32 && r != 5 {
-            log::warn!("could not start {what}: {r}");
+        let (file, args) = (HSTRING::from(&what), HSTRING::from(&with));
+        // Many programs look for their files where they were started.
+        let path = std::path::Path::new(&what);
+        let folder = path.parent().filter(|_| path.is_absolute() && !what.to_lowercase().ends_with(".lnk")).map(HSTRING::from).unwrap_or_default();
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            // Without this Windows goes on in the background, and gives up on
+            // the program when this thread ends.
+            fMask: SEE_MASK_NOASYNC,
+            lpVerb: windows_core::PCWSTR(how as _),
+            lpFile: windows_core::PCWSTR(file.as_ptr()),
+            lpParameters: windows_core::PCWSTR(args.as_ptr()),
+            lpDirectory: if folder.is_empty() { windows_core::PCWSTR::null() } else { windows_core::PCWSTR(folder.as_ptr()) },
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        match ShellExecuteExW(&mut info) {
+            Ok(()) => log::debug!("started {what}"),
+            // The user said no.
+            Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => {}
+            Err(e) => log::warn!("could not start {what}: {e}"),
         }
     });
 }
@@ -241,6 +257,47 @@ pub fn target(of: &str) -> Option<String> {
         let path = text.to_string().ok();
         CoTaskMemFree(Some(text.0 as _));
         path.filter(|p| !p.is_empty())
+    }
+}
+
+/// End the program behind a window at once, as the Task Manager does.
+pub fn end(window: isize) {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe extern "system" fn other(h: HWND, out: LPARAM) -> windows_core::BOOL {
+        unsafe {
+            let (frame, found) = &mut *(out.0 as *mut (u32, u32));
+            let mut pid = 0;
+            GetWindowThreadProcessId(h, Some(&mut pid));
+            if pid != *frame {
+                *found = pid;
+            }
+            (pid == *frame).into()
+        }
+    }
+    let h = HWND(window as _);
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(h, Some(&mut pid));
+        let file = program(h).unwrap_or_default().to_lowercase();
+        if file.ends_with(r"\applicationframehost.exe") {
+            // Windows lends Store apps this frame; the app itself is inside.
+            let mut look = (pid, 0);
+            let _ = EnumChildWindows(Some(h), Some(other), LPARAM(&mut look as *mut _ as isize));
+            pid = look.1;
+        }
+        // The desktop and the taskbar live in Explorer too.
+        if pid == 0 || pid == GetCurrentProcessId() || file.ends_with(r"\explorer.exe") {
+            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+            return;
+        }
+        let ended = OpenProcess(PROCESS_TERMINATE, false, pid).and_then(|p| {
+            let r = TerminateProcess(p, 1);
+            let _ = CloseHandle(p);
+            r
+        });
+        if let Err(e) = ended {
+            log::warn!("could not end {file}: {e}");
+        }
     }
 }
 

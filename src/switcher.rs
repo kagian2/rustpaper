@@ -215,7 +215,7 @@ fn screen(front: HWND) -> HMONITOR {
 
 /// The part of a window's picture that people see, without the invisible
 /// border. None if there is no picture.
-fn view(on: HWND, window: HWND) -> Option<RECT> {
+pub fn view(on: HWND, window: HWND) -> Option<RECT> {
     unsafe {
         if !IsIconic(window).as_bool() {
             let p = genie::place(window)?;
@@ -351,7 +351,7 @@ thread_local! {
     static CLICK: Cell<Option<(f32, f32)>> = const { Cell::new(None) };
 }
 
-fn title(h: HWND) -> String {
+pub fn title(h: HWND) -> String {
     let mut text = [0u16; 200];
     // Asks Windows, not the program, which may hang.
     let n = unsafe { InternalGetWindowText(h, &mut text) };
@@ -612,7 +612,10 @@ fn run() -> Result<()> {
             let config = CONFIG.lock().unwrap().clone().unwrap_or_default();
             let held = || GetAsyncKeyState(VK_MENU.0 as i32) < 0;
             let mut shown = None;
+            let before = platform::front();
             let taken = session(hwnd, &config, &mut device, &ask, timer, &held, &mut shown);
+            // A game that had to let go of the mouse gets it back.
+            let taken = taken.or(Some(before).filter(|_| platform::front() == hwnd));
             let _ = ShowWindow(hwnd, SW_HIDE);
             OPEN.store(false, SeqCst);
             if let Some(h) = taken {
@@ -751,6 +754,11 @@ fn session(
             broken = s.step(0.0, chosen).is_err();
             // Again on top: a game may have put itself there since.
             raise(hwnd);
+            if !platform::tested() && mouse_is_held() {
+                // Games keep the mouse for as long as they have the keyboard.
+                tap::activate(hwnd);
+                let _ = unsafe { ClipCursor(None) };
+            }
             log::debug!("switcher: there after {:?}", began.elapsed());
             visible = true;
             last = Instant::now();
@@ -774,6 +782,17 @@ fn session(
             wait(40, None);
             last = Instant::now();
         }
+    }
+}
+
+/// Whether a game hides the mouse or keeps it in one place.
+fn mouse_is_held() -> bool {
+    unsafe {
+        let mut c = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
+        let hidden = GetCursorInfo(&mut c).is_ok() && c.flags.0 == 0;
+        let (mut r, all) = (RECT::default(), [SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN].map(|m| GetSystemMetrics(m)));
+        let clipped = GetClipCursor(&mut r).is_ok() && (r.right - r.left < all[0] || r.bottom - r.top < all[1]);
+        hidden || clipped
     }
 }
 

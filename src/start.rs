@@ -32,12 +32,13 @@ use crate::{
     cmd::{self, Cmd},
     colors::Rgb,
     config, dock,
+    find::{self, Kind, kind},
     icons::{self, Icon},
     island::{DAYS, MONTHS, Spring, clock_text},
     paint::{self, Align, Canvas, Layer, WHITE, faded, rect},
     platform,
     popup::{self, Popup, inside, row},
-    tap,
+    sums, tap,
 };
 
 /// In units of 1/96 inch.
@@ -95,6 +96,12 @@ pub fn color(c: Option<Rgb>) {
     LOOK.lock().unwrap().1 = c;
 }
 
+/// The color of the wallpaper.
+pub fn tint() -> D2D1_COLOR_F {
+    let color = LOOK.lock().unwrap().1;
+    color.map_or(WHITE, |[r, g, b]| D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a: 1.0 })
+}
+
 fn wake() {
     unsafe {
         let _ = SetEvent(HANDLE(*WAKE as _));
@@ -130,6 +137,9 @@ enum News {
     /// All programs, and the few to begin with.
     Apps(Vec<App>, Vec<String>),
     Icon(String, i32, Icon),
+    /// For what was typed: files, and what others ask Google.
+    Files(String, Vec<App>),
+    Asks(String, Vec<String>),
 }
 
 /// An icon and its size, or `None` for the names of all programs.
@@ -154,7 +164,7 @@ fn reader(asked: Receiver<Ask>, news: Sender<News>) {
                 let few = suggest(&all, &used(), &on_taskbar());
                 News::Apps(all, few)
             }),
-            Some((id, size)) => icons::load(&id, size).map(|i| News::Icon(id, size, i)),
+            Some((id, size)) => icons::load(&find::icon(&id), size).map(|i| News::Icon(id, size, i)),
         };
         match found {
             Ok(n) => {
@@ -164,6 +174,40 @@ fn reader(asked: Receiver<Ask>, news: Sender<News>) {
                 wake();
             }
             Err(e) => log::debug!("start menu: {e:#}"),
+        }
+    }
+}
+
+/// Looks for files, or for what others ask Google, on a thread of its own as
+/// either may take a moment. What was typed, and whether it is for Google.
+fn seeker(asked: Receiver<(String, bool)>, news: Sender<News>) {
+    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+    let mut index: Option<find::Files> = None;
+    while let Ok(first) = asked.recv() {
+        // Only the last letter counts.
+        let (typed, web) = asked.try_iter().last().unwrap_or(first);
+        let found = if web {
+            find::suggestions(&typed).map(|a| News::Asks(typed, a))
+        } else {
+            (|| {
+                if index.is_none() {
+                    index = Some(find::Files::open()?);
+                }
+                Ok(News::Files(typed.clone(), index.as_ref().unwrap().find(&typed)?))
+            })()
+        };
+        match found {
+            Ok(n) => {
+                if news.send(n).is_err() {
+                    return;
+                }
+                wake();
+            }
+            Err(e) => {
+                log::debug!("search: {e:#}");
+                // It may have been restarted.
+                index = None;
+            }
         }
     }
 }
@@ -244,27 +288,6 @@ fn suggest(all: &[App], used: &HashMap<String, u32>, taskbar: &[String]) -> Vec<
     best.into_iter().take(FEW).map(|b| b.1).collect()
 }
 
-/// Programs for what was typed, best first.
-fn find<'a>(all: &'a [App], pins: &[String], typed: &str) -> Vec<&'a App> {
-    let typed = typed.trim().to_lowercase();
-    let rank = |a: &App| {
-        let n = a.0.to_lowercase();
-        if n.starts_with(&typed) {
-            Some(0)
-        } else if n.split([' ', '-', '.', '(']).any(|w| w.starts_with(&typed)) {
-            Some(1)
-        } else if n.split(' ').filter_map(|w| w.chars().next()).collect::<String>().starts_with(&typed) {
-            Some(2)
-        } else {
-            n.contains(&typed).then_some(3)
-        }
-    };
-    let mut hits: Vec<_> = all.iter().filter_map(|a| Some((rank(a)?, !pins.contains(&a.1), a))).collect();
-    // Stable, so names stay in order.
-    hits.sort_by_key(|h| (h.0, h.1));
-    hits.into_iter().map(|h| h.2).collect()
-}
-
 /// The part of a name one needs below an icon.
 fn short(name: &str) -> &str {
     if name == "Visual Studio Code" {
@@ -301,6 +324,8 @@ enum Do {
     Admin(String),
     Reveal(String),
     Pin(String),
+    /// Text for the clipboard.
+    Copy(String),
     /// Name and id. Asks once more first.
     Uninstall(String, String),
 }
@@ -354,6 +379,8 @@ enum Input {
     Middle(f32, f32),
     /// Enter with Ctrl and Shift.
     Admin,
+    /// To the page for Google, or back from there.
+    Page(bool),
     /// Whether it is down.
     Shift(bool),
     Wheel(f32),
@@ -373,6 +400,8 @@ enum View {
     Home,
     Found,
     All,
+    /// For questions to Google.
+    Web,
 }
 
 /// Something one can choose.
@@ -393,6 +422,12 @@ struct Menu {
     few: Vec<String>,
     icons: HashMap<String, Icon>,
     typed: String,
+    /// What there is for that; see `find.rs` for the ids.
+    found: Vec<App>,
+    /// The last files and questions, and what they were for.
+    files: (String, Vec<App>),
+    asks: (String, Vec<String>),
+    web: bool,
     all: bool,
     /// The small menu, and what it belongs to.
     popup: Popup<Do>,
@@ -434,6 +469,10 @@ impl Menu {
             few: Vec::new(),
             icons: HashMap::new(),
             typed: String::new(),
+            found: Vec::new(),
+            files: Default::default(),
+            asks: Default::default(),
+            web: false,
             all: false,
             popup: Popup::none(),
             of: None,
@@ -454,9 +493,11 @@ impl Menu {
     fn reset(&mut self) {
         (self.all, self.shift, self.spot, self.pressed, self.mouse) = (false, false, None, None, None);
         self.typed.clear();
+        self.web = false;
+        (self.files, self.asks) = Default::default();
+        self.search();
         (self.scroll, self.turn, self.popup) = (Spring::new(0.0), Spring::new(1.0), Popup::none());
-        let color = LOOK.lock().unwrap().1;
-        self.accent = color.map_or(WHITE, |[r, g, b]| D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a: 1.0 });
+        self.accent = tint();
         self.tick();
     }
 
@@ -472,10 +513,67 @@ impl Menu {
 
     fn view(&self) -> View {
         match (self.typed.is_empty(), self.all) {
+            _ if self.web => View::Web,
             (false, _) => View::Found,
             (_, true) => View::All,
             _ => View::Home,
         }
+    }
+
+    /// What is typed decides what there is.
+    fn typing(&self) -> bool {
+        matches!(self.view(), View::Found | View::Web)
+    }
+
+    /// Put together what there is for the typed text.
+    fn search(&mut self) {
+        let typed = self.typed.trim().to_string();
+        let on = match self.spot {
+            Some(Spot::App(i)) if i > 0 => self.found.get(i).map(|a| a.1.clone()),
+            _ => None,
+        };
+        self.found.clear();
+        if typed.is_empty() {
+            return;
+        }
+        if self.web {
+            self.found.push((typed.clone(), find::google(&typed)));
+            let more = self.asks.1.iter().filter(|a| !a.eq_ignore_ascii_case(&typed));
+            self.found.extend(more.map(|a| (a.clone(), find::google(a))));
+        } else {
+            if let Some(a) = sums::answer(&typed) {
+                self.found.push((format!("= {a}"), find::SUM.to_string() + &a.replace(',', "")));
+            }
+            let mut apps = find::programs(&self.apps, &pins(), &typed);
+            // Files come after them and should not be out of sight.
+            apps.truncate(12);
+            if apps.is_empty() && self.found.is_empty() && find::runs(&typed) {
+                self.found.push((format!("Run \u{201C}{typed}\u{201D}"), typed.clone()));
+            }
+            self.found.extend(apps);
+            // Those for fewer letters stay until the new ones are there.
+            let low = typed.to_lowercase();
+            let fits = |name: &str| low.split_whitespace().all(|w| name.to_lowercase().contains(w));
+            self.found.extend(self.files.1.iter().filter(|f| self.files.0 == typed || fits(&f.0)).cloned());
+            self.found.push((format!("Search Google for \u{201C}{typed}\u{201D}"), find::google(&typed)));
+        }
+        // Files come late; what is chosen stays chosen.
+        if let Some(i) = on.and_then(|id| self.found.iter().position(|a| a.1 == id)) {
+            self.spot = Some(Spot::App(i));
+        }
+    }
+
+    /// To the page for Google, or back, with the same text.
+    fn page(&mut self, web: bool) -> Act {
+        if self.web == web {
+            return Act::Nothing;
+        }
+        self.popup.close();
+        (self.web, self.all, self.spot) = (web, false, None);
+        self.search();
+        self.spot = (!self.typed.is_empty()).then_some(Spot::App(0));
+        self.turn();
+        Act::Redraw
     }
 
     /// The programs on the first page.
@@ -487,7 +585,7 @@ impl Menu {
     fn shown(&self) -> Vec<&App> {
         match self.view() {
             View::Home => self.chosen().iter().filter_map(|p| self.apps.iter().find(|a| a.1 == *p)).collect(),
-            View::Found => find(&self.apps, &pins(), &self.typed),
+            View::Found | View::Web => self.found.iter().collect(),
             View::All => self.apps.iter().collect(),
         }
     }
@@ -569,6 +667,7 @@ impl Menu {
     /// The small menu of the power button, the user or a program.
     fn open(&mut self, of: Spot, at: Option<(f32, f32)>) {
         let above = |r: D2D_RECT_F, rows: usize| r.top - 8.0 - popup::tall(rows);
+        let mut head = None;
         let (rows, wide, corner) = match of {
             Spot::User => {
                 let rows = vec![
@@ -582,19 +681,43 @@ impl Menu {
             }
             Spot::App(i) => {
                 let Some((name, id)) = self.shown().get(i).map(|a| (*a).clone()) else { return };
+                head = Some((short(&name).to_string(), id.clone()));
                 let pinned = self.chosen().contains(&id);
                 let mut rows = vec![row(Do::Open(id.clone()), '\u{E8A7}', "Open")];
-                rows.push(row(Do::Admin(id.clone()), '\u{E7EF}', "Run as administrator"));
-                if let Some(file) = icons::target(&id) {
-                    rows.push(row(Do::Reveal(file), '\u{E838}', "Open file location"));
+                match kind(&id) {
+                    Kind::Sum | Kind::Web => return,
+                    Kind::Tool => {
+                        if !id.starts_with("ms-") {
+                            rows.push(row(Do::Admin(id), '\u{E7EF}', "Run as administrator"));
+                        }
+                    }
+                    Kind::File => {
+                        rows.push(row(Do::Reveal(id.clone()), '\u{E838}', "Open file location"));
+                        rows.push(row(Do::Copy(id), '\u{E8C8}', "Copy path"));
+                    }
+                    Kind::App => {
+                        rows.push(row(Do::Admin(id.clone()), '\u{E7EF}', "Run as administrator"));
+                        if let Some(file) = icons::target(&id) {
+                            rows.push(row(Do::Reveal(file), '\u{E838}', "Open file location"));
+                        }
+                        rows.push(match pinned {
+                            true => row(Do::Pin(id.clone()), '\u{E77A}', "Unpin"),
+                            false => row(Do::Pin(id.clone()), '\u{E718}', "Pin"),
+                        });
+                        rows.push(row(Do::Uninstall(name, id), '\u{E74D}', "Uninstall"));
+                    }
                 }
-                rows.push(match pinned {
-                    true => row(Do::Pin(id.clone()), '\u{E77A}', "Unpin"),
-                    false => row(Do::Pin(id.clone()), '\u{E718}', "Pin"),
-                });
-                rows.push(row(Do::Uninstall(name, id), '\u{E74D}', "Uninstall"));
-                let r = self.place(i);
-                (rows, 212.0, at.unwrap_or(((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0)))
+                // Beside what it belongs to, never on top of it.
+                let (r, wide) = (self.place(i), 216.0);
+                let tall = popup::tall(rows.len()) + popup::HEAD;
+                let corner = if self.lines().0 > 1 {
+                    let right = r.right - 8.0;
+                    (if right + wide > ROOM.right { r.left + 8.0 - wide } else { right }, r.top + 4.0)
+                } else {
+                    let x = at.map_or(LINE + 44.0, |a| a.0 - 24.0);
+                    (x, if r.bottom + 4.0 + tall > ROOM.bottom && r.top - 4.0 - tall > ROOM.top { r.top - 4.0 - tall } else { r.bottom + 4.0 })
+                };
+                (rows, wide, corner)
             }
             _ => {
                 let rows = vec![
@@ -606,7 +729,7 @@ impl Menu {
                 (rows, 192.0, (POWER.right - 192.0, above(POWER, 4)))
             }
         };
-        self.popup.show(rows, wide, corner, ROOM);
+        self.popup.show(head, rows, wide, corner, ROOM);
         (self.of, self.sure) = (Some(of), false);
         self.shift(self.shift);
     }
@@ -621,7 +744,12 @@ impl Menu {
 
     fn act(&mut self, s: Spot) -> Act {
         match s {
-            Spot::App(i) => return self.shown().get(i).map_or(Act::Nothing, |a| Act::Do(Do::Open(a.1.clone()))),
+            Spot::App(i) => {
+                return self.shown().get(i).map_or(Act::Nothing, |a| match a.1.strip_prefix(find::SUM) {
+                    Some(answer) => Act::Do(Do::Copy(answer.into())),
+                    None => Act::Do(Do::Open(a.1.clone())),
+                });
+            }
             Spot::Choice(i) => {
                 let Some(row) = self.popup.rows.get_mut(i) else { return Act::Nothing };
                 if matches!(row.what, Do::Uninstall(..)) && !std::mem::replace(&mut self.sure, true) {
@@ -661,6 +789,7 @@ impl Menu {
         self.popup.close();
         self.scroll = Spring::new(0.0);
         self.spot = (!self.typed.is_empty()).then_some(Spot::App(0));
+        self.search();
         if self.view() != before {
             // From all apps, clearing the search leads home.
             self.all = false;
@@ -701,7 +830,11 @@ impl Menu {
             (VK_ESCAPE, _) => {
                 match view {
                     View::Home => return Act::Close,
-                    View::Found => self.typed.clear(),
+                    View::Found => {
+                        self.typed.clear();
+                        self.search();
+                    }
+                    View::Web => return self.page(false),
                     View::All => {}
                 }
                 self.all = false;
@@ -723,7 +856,7 @@ impl Menu {
             }
             (VK_TAB, spot) => match spot {
                 None => app(0),
-                Some(Spot::App(_)) if view != View::Found => Some(Spot::All),
+                Some(Spot::App(_)) if !self.typing() => Some(Spot::All),
                 Some(Spot::App(_) | Spot::All) => Some(Spot::User),
                 Some(Spot::User) => Some(Spot::Power),
                 _ => app(0),
@@ -739,7 +872,7 @@ impl Menu {
                 false => Some(Spot::Power),
             },
             (VK_UP, Some(Spot::App(i))) => match i.checked_sub(columns) {
-                None if view != View::Found => Some(Spot::All),
+                None if !self.typing() => Some(Spot::All),
                 up => app(up.unwrap_or(i)),
             },
             (VK_RIGHT, Some(Spot::App(i))) if columns > 1 => app(i + 1),
@@ -777,14 +910,14 @@ impl Menu {
                     return self.act(s);
                 }
                 // Enter still needs to know which one while typing.
-                let next = if self.view() == View::Found && !self.popup.open { at.or(self.spot) } else { at };
+                let next = if self.typing() && !self.popup.open { at.or(self.spot) } else { at };
                 if next == self.spot {
                     return Act::Nothing;
                 }
                 self.spot = next;
             }
             Input::Out => {
-                if self.view() == View::Found || self.spot.is_none() {
+                if self.typing() || self.spot.is_none() {
                     return Act::Nothing;
                 }
                 self.spot = None;
@@ -825,13 +958,15 @@ impl Menu {
             }
             Input::Middle(x, y) => {
                 return match self.at(x, y) {
-                    Some(Spot::App(i)) => self.shown().get(i).map_or(Act::Nothing, |a| Act::Do(Do::Pin(a.1.clone()))),
+                    Some(Spot::App(i)) => {
+                        self.shown().get(i).filter(|a| kind(&a.1) == Kind::App).map_or(Act::Nothing, |a| Act::Do(Do::Pin(a.1.clone())))
+                    }
                     _ => Act::Nothing,
                 };
             }
             Input::Admin => {
                 let app = match self.spot {
-                    Some(Spot::App(i)) => self.shown().get(i).map(|a| a.1.clone()),
+                    Some(Spot::App(i)) => self.shown().get(i).map(|a| a.1.clone()).filter(|a| matches!(kind(a), Kind::App | Kind::Tool)),
                     _ => None,
                 };
                 let typed = Some(self.typed.trim().to_string()).filter(|t| !t.is_empty());
@@ -842,6 +977,7 @@ impl Menu {
                     return Act::Nothing;
                 }
             }
+            Input::Page(web) => return self.page(web),
             Input::Away => return Act::Close,
         }
         Act::Redraw
@@ -852,17 +988,16 @@ impl Menu {
         let near = self.scroll.at - self.scroll.to;
         let seen = |r: D2D_RECT_F| (r.bottom > 0.0 && r.top < H) || (r.bottom + near > 0.0 && r.top + near < H);
         let shown = self.shown().into_iter().enumerate();
-        shown.filter(|(i, a)| seen(self.place(*i)) && !self.icons.contains_key(&a.1)).map(|(_, a)| a.1.clone()).collect()
+        let drawn = |id: &str| !matches!(kind(id), Kind::Sum | Kind::Web);
+        shown.filter(|(i, a)| seen(self.place(*i)) && drawn(&a.1) && !self.icons.contains_key(&a.1)).map(|(_, a)| a.1.clone()).collect()
     }
 
     /// One quiet line of help at the bottom.
     fn hint(&self) -> &'static str {
-        match self.spot {
-            Some(Spot::App(i)) => match self.shown().get(i) {
-                Some(_) => "Right-click for more",
-                None => "",
-            },
-            _ if self.view() == View::Found => "",
+        match self.view() {
+            View::Found => "Ctrl \u{2192} for Google",
+            View::Web => "Ctrl \u{2190} for apps and files",
+            _ if matches!(self.spot, Some(Spot::App(_))) => "Right-click for more",
             _ => "Type to search",
         }
     }
@@ -881,13 +1016,23 @@ impl Menu {
                 Some(Spot::Choice(i)) => Some(i),
                 _ => None,
             };
-            self.popup.draw(c, chosen, self.pressed.is_some())
+            self.popup.draw(c, chosen, self.pressed.is_some(), |id, r| self.draw_icon(c, brushes, id, (r.left, r.top), r.right - r.left))
         })
+    }
+
+    /// How clear one of the programs is: all but one step back while a menu is
+    /// about that one.
+    fn clear(&self, i: usize) -> f32 {
+        match self.of {
+            Some(Spot::App(j)) if j != i && self.popup.head.is_some() => 1.0 - 0.65 * self.popup.seen.at.clamp(0.0, 1.0),
+            _ => 1.0,
+        }
     }
 
     /// What is under something chosen.
     fn under(&self, c: &Canvas, s: Spot, r: D2D_RECT_F, radius: f32) -> Result<bool> {
-        let on = self.spot == Some(s);
+        let about = matches!(self.of, Some(Spot::App(_))) && self.popup.open;
+        let on = if about && matches!(s, Spot::App(_)) { self.of == Some(s) } else { self.spot == Some(s) };
         if on {
             c.pill(r, radius, faded(WHITE, if self.pressed == Some(s) { 0.12 } else { 0.07 }))?;
         }
@@ -895,6 +1040,14 @@ impl Menu {
     }
 
     fn draw_icon(&self, c: &Canvas, brushes: &mut HashMap<String, ID2D1BitmapBrush>, id: &str, (x, y): (f32, f32), size: f32) -> Result<()> {
+        let sign = match kind(id) {
+            Kind::Sum => Some('\u{E8EF}'),
+            Kind::Web => Some('\u{E721}'),
+            _ => None,
+        };
+        if let Some(g) = sign {
+            return c.glyph(g, size * 0.6, rect(x, y, size, size), faded(WHITE, 0.7));
+        }
         let Some(p) = self.icons.get(id) else {
             return c.pill(rect(x, y, size, size), size * 0.24, faded(WHITE, 0.06));
         };
@@ -924,8 +1077,10 @@ impl Menu {
                     continue;
                 }
                 self.under(c, Spot::App(i), rect(r.left + 4.0, r.top, CELL.0 - 8.0, CELL.1 - 8.0), 14.0)?;
-                self.draw_icon(c, brushes, id, (r.left + (CELL.0 - ICON) / 2.0, r.top + 12.0), ICON)?;
-                c.line(short(name), 12.0, NORMAL, Align::Center, rect(r.left + 2.0, r.top + 64.0, CELL.0 - 4.0, 20.0), faded(WHITE, 0.82))?;
+                c.veil(self.clear(i), 0.0, || {
+                    self.draw_icon(c, brushes, id, (r.left + (CELL.0 - ICON) / 2.0, r.top + 12.0), ICON)?;
+                    c.line(short(name), 12.0, NORMAL, Align::Center, rect(r.left + 2.0, r.top + 64.0, CELL.0 - 4.0, 20.0), faded(WHITE, 0.82))
+                })?;
             }
             Ok(())
         })
@@ -944,7 +1099,16 @@ impl Menu {
         let shown = self.shown();
         // What is typed takes the place of the clock.
         let head = rect(LINE - 2.0, 44.0, W - 2.0 * LINE, 56.0);
-        if view == View::Found {
+        if view != View::All {
+            if view == View::Web {
+                c.line("Google", 13.0, NORMAL, Align::Left, rect(LINE, 26.0, 200.0, 20.0), faded(WHITE, 0.6))?;
+                if self.typed.is_empty() {
+                    c.line("Ask anything", 34.0, LIGHT, Align::Left, rect(head.left + 8.0, head.top, 400.0, 56.0), faded(WHITE, 0.3))?;
+                    for (i, text) in ["Enter opens the results in your browser.", "What you type on this page goes to Google for suggestions."].iter().enumerate() {
+                        c.line(text, 13.0, NORMAL, Align::Left, rect(LINE, LIST + 4.0 + i as f32 * 22.0, W - 2.0 * LINE, 22.0), faded(WHITE, 0.5))?;
+                    }
+                }
+            }
             let room = head.right - head.left - 4.0;
             let wide = c.line_width(&self.typed, 34.0, LIGHT)?;
             // The end of a long text matters most.
@@ -961,10 +1125,7 @@ impl Menu {
             c.glyph('\u{E76B}', 15.0, BACK, faded(WHITE, if over { 0.95 } else { 0.6 }))?;
             c.line("All apps", 34.0, LIGHT, Align::Left, rect(LINE + 36.0, head.top, 400.0, 56.0), WHITE)?;
         }
-        if shown.is_empty() && view == View::Found {
-            let text = format!("No app by that name. Enter runs \u{201C}{}\u{201D}", self.typed.trim());
-            return c.line(&text, 14.0, NORMAL, Align::Left, rect(LINE, LIST, W - 2.0 * LINE, ROW), faded(WHITE, 0.6));
-        }
+
         self.clipped(c, LIST, || {
             for (i, (name, id)) in shown.iter().enumerate() {
                 let r = self.place(i);
@@ -972,10 +1133,30 @@ impl Menu {
                     continue;
                 }
                 let on = self.under(c, Spot::App(i), r, 10.0)?;
-                self.draw_icon(c, brushes, id, (LINE, r.top + (ROW - SMALL) / 2.0), SMALL)?;
                 let ink = faded(WHITE, if on { 1.0 } else { 0.82 });
-                c.line(name, 14.0, NORMAL, Align::Left, rect(LINE + 44.0, r.top, W - 2.0 * LINE - 84.0, ROW), ink)?;
-                if on && view == View::Found {
+                c.veil(self.clear(i), 0.0, || {
+                    self.draw_icon(c, brushes, id, (LINE, r.top + (ROW - SMALL) / 2.0), SMALL)?;
+                    let room = W - 2.0 * LINE - 84.0;
+                    let folder;
+                    // What the name alone does not tell.
+                    let note = match kind(id) {
+                        Kind::Sum => "Enter copies it",
+                        Kind::File => {
+                            folder = id.rsplit('\\').nth(1).unwrap_or("").to_string();
+                            &folder
+                        }
+                        Kind::Tool => "Windows",
+                        _ => "",
+                    };
+                    let mut wide = room;
+                    if !note.is_empty() {
+                        let far = c.line_width(note, 12.0, NORMAL)?.min(room * 0.35) + 2.0;
+                        c.line(note, 12.0, NORMAL, Align::Right, rect(LINE + 44.0 + room - far, r.top, far, ROW), faded(WHITE, 0.45))?;
+                        wide -= far + 14.0;
+                    }
+                    c.line(name, 14.0, NORMAL, Align::Left, rect(LINE + 44.0, r.top, wide, ROW), ink)
+                })?;
+                if on && self.typing() && !self.popup.open {
                     c.glyph('\u{E751}', 12.0, rect(r.right - 36.0, r.top, 24.0, ROW), faded(WHITE, 0.5))?;
                 }
                 let l = letter(name);
@@ -1049,6 +1230,9 @@ fn unmark(bar: HWND) {
     unsafe {
         let _ = RemovePropW(bar, MARK);
         let _ = PostMessageW(Some(bar), FLYOUT, WPARAM(0), LPARAM(0));
+        // It would look after half a second whether to hide. This is the timer
+        // it waits for.
+        let _ = PostMessageW(Some(bar), WM_TIMER, WPARAM(2), LPARAM(0));
     }
 }
 
@@ -1111,6 +1295,16 @@ fn spot(m: RECT, bar: i32, k: f32, left: bool) -> (i32, i32, i32, i32) {
     (if left { m.left + gap } else { (m.left + m.right - w) / 2 }, m.bottom - bar - gap - h, w, h)
 }
 
+/// Start something as typed, which may be a program and what to tell it.
+fn start_line(what: &str) {
+    match what.split_once(' ') {
+        Some((program, rest)) if kind(what) == Kind::App && !what.contains(r"shell:") && !std::path::Path::new(what).exists() => {
+            icons::start(program, rest, w!("open"));
+        }
+        _ => icons::launch(what),
+    }
+}
+
 /// Milliseconds until the clock changes.
 fn minute() -> u32 {
     let t = unsafe { GetLocalTime() };
@@ -1134,6 +1328,10 @@ fn run() -> Result<()> {
         }
         let (ask, asked) = channel();
         let (send, news) = channel();
+        let (seek, sought) = channel();
+        let mut looked = (String::new(), false);
+        let more = send.clone();
+        std::thread::spawn(move || seeker(sought, more));
         std::thread::spawn(move || reader(asked, send));
         // As big as they are drawn, so they stay sharp.
         let pixels = |k: f32| (ICON * k).round() as i32;
@@ -1169,7 +1367,19 @@ fn run() -> Result<()> {
             for n in news.try_iter() {
                 fresh = None;
                 match n {
-                    News::Apps(a, few) => (menu.apps, menu.few) = (a, few),
+                    News::Apps(a, few) => {
+                        (menu.apps, menu.few) = (a, few);
+                        menu.search();
+                    }
+                    News::Files(typed, f) if !menu.web && typed == menu.typed.trim() => {
+                        menu.files = (typed, f);
+                        menu.search();
+                    }
+                    News::Asks(typed, a) if menu.web && typed == menu.typed.trim() => {
+                        menu.asks = (typed, a);
+                        menu.search();
+                    }
+                    News::Files(..) | News::Asks(..) => continue,
                     // For another monitor.
                     News::Icon(_, s, _) if s != size => continue,
                     News::Icon(id, _, i) => {
@@ -1299,6 +1509,14 @@ fn run() -> Result<()> {
                     Act::Do(what) => (close, after) = (true, Some(what)),
                 }
             }
+            let now = (menu.typed.trim().to_string(), menu.web);
+            if now != looked {
+                // One letter is in the name of nearly everything.
+                if now.0.chars().count() > if now.1 { 0 } else { 1 } {
+                    let _ = seek.send(now.clone());
+                }
+                looked = now;
+            }
             redraw |= open && menu.tick();
             // Also while closed: the first page should be ready.
             for id in menu.wanted().into_iter().rev() {
@@ -1333,7 +1551,8 @@ fn run() -> Result<()> {
                 }
             }
             match after {
-                Some(Do::Open(what)) => icons::launch(&what),
+                Some(Do::Open(what)) => start_line(&what),
+                Some(Do::Copy(text)) => find::copy(&text),
                 Some(Do::Admin(what)) => icons::launch_as_admin(&what),
                 Some(Do::Reveal(file)) => icons::reveal(&file),
                 Some(Do::Uninstall(name, id)) => apps::remove(&name, &id),
@@ -1380,6 +1599,9 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         WM_KEYUP if wp.0 as u16 == VK_SHIFT.0 => Some(Input::Shift(false)),
         WM_KEYDOWN if wp.0 as u16 == VK_RETURN.0 && unsafe { GetKeyState(VK_CONTROL.0 as i32) < 0 && GetKeyState(VK_SHIFT.0 as i32) < 0 } => {
             Some(Input::Admin)
+        }
+        WM_KEYDOWN if matches!(VIRTUAL_KEY(wp.0 as u16), VK_LEFT | VK_RIGHT) && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 => {
+            Some(Input::Page(wp.0 as u16 == VK_RIGHT.0))
         }
         WM_KEYDOWN => Some(Input::Key(wp.0 as u16)),
         WM_MOUSEMOVE => {
@@ -1442,7 +1664,7 @@ mod tests {
     #[test]
     fn finds_what_one_means() {
         let all = apps();
-        let names = |typed: &str| find(&all, &["id Counter-Strike 2".into()], typed).into_iter().map(|a| a.0.clone()).collect::<Vec<_>>();
+        let names = |typed: &str| find::programs(&all, &["id Counter-Strike 2".into()], typed).into_iter().map(|a| a.0).collect::<Vec<_>>();
         assert_eq!(names("st")[..3], ["Steam", "Counter-Strike 2", "OBS Studio"]);
         assert_eq!(names("vsc"), ["Visual Studio Code"]);
         assert_eq!(names("DISC "), ["Discord"]);
@@ -1560,6 +1782,37 @@ mod tests {
         assert!(matches!(m.input(Input::Click(a, b)), Act::Redraw));
     }
 
+    #[test]
+    fn sums_and_google() {
+        let mut m = menu();
+        "12*7".chars().for_each(|c| drop(m.input(Input::Letter(c))));
+        assert_eq!(m.shown()[0].0, "= 84");
+        assert!(matches!(m.input(Input::Key(VK_RETURN.0)), Act::Do(Do::Copy(t)) if t == "84"));
+        // The same text on the other page, and back.
+        m.input(Input::Page(true));
+        assert_eq!((m.view(), m.shown().len()), (View::Web, 1));
+        assert!(matches!(m.input(Input::Key(VK_RETURN.0)), Act::Do(Do::Open(u)) if u.ends_with("q=12%2A7")));
+        m.input(Input::Key(VK_ESCAPE.0));
+        assert_eq!((m.view(), m.shown()[0].0.as_str()), (View::Found, "= 84"));
+        // Files come later and change nothing about what is chosen.
+        m.typed = "disc".into();
+        m.spot = Some(Spot::App(0));
+        m.search();
+        let last = m.found.len() - 1;
+        m.spot = Some(Spot::App(last));
+        m.files = ("disc".into(), vec![("disc.txt".into(), r"C:\a\disc.txt".into())]);
+        m.search();
+        assert_eq!((m.spot, kind(&m.found[last].1)), (Some(Spot::App(last + 1)), Kind::File));
+        // A menu says what it is about and leaves that in sight.
+        m.typed.clear();
+        m.reset();
+        let r = m.place(1);
+        let (x, y) = middle(r);
+        m.input(Input::Right(x, y));
+        assert_eq!(m.popup.head.as_ref().map(|h| h.0.as_str()), Some("Discord"));
+        assert!(m.popup.place.left > (r.left + r.right + ICON) / 2.0 && m.clear(1) == 1.0);
+    }
+
     /// Saves how each part looks into `RP_SHOTS`, at 1x and 2x.
     #[test]
     #[ignore]
@@ -1600,9 +1853,26 @@ mod tests {
                 "st".chars().for_each(|c| drop(m.input(Input::Letter(c))));
                 m.turn = Spring::new(1.0);
                 save(&mut m, "found");
+                m.files = ("st".into(), vec![("Steam notes with a rather long name for a file.txt".into(), r"C:\Users\Public\Documents\Steam notes.txt".into())]);
+                m.search();
+                m.open(Spot::App(1), None);
+                m.popup.seen = Spring::new(1.0);
+                save(&mut m, "found_menu");
+                m.popup = Popup::none();
                 "range thing".chars().for_each(|c| drop(m.input(Input::Letter(c))));
                 save(&mut m, "none");
+                m.typed = "15% of 1280".into();
+                m.search();
+                save(&mut m, "sum");
+                m.typed = "minecraft".into();
+                m.asks.1 = ["minecraft skins", "minecraft server hosting", "minecraft java edition"].map(String::from).to_vec();
+                m.page(true);
+                m.turn = Spring::new(1.0);
+                save(&mut m, "web");
                 m.typed.clear();
+                m.search();
+                save(&mut m, "web_empty");
+                m.web = false;
                 (m.all, m.spot) = (true, None);
                 save(&mut m, "all");
                 m.scroll = Spring::new(700.0);

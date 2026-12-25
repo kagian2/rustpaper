@@ -28,15 +28,17 @@ use windows::Win32::{
 use windows_core::w;
 
 use crate::{
+    calendar::{self, Calendar, Part},
     cmd::{self, Cmd},
     colors,
     config::{self, Bar, Hide, Tray},
     icons::{self, Icon},
     island::{DAYS, MONTHS, Spring, clock_text},
     paint::{self, Align, Canvas, Layer, WHITE, faded, rect},
+    peek::Peek,
     platform,
     popup::{self, Popup, inside, row},
-    shell,
+    shell, start,
     status::{self, Status},
     switcher, tap, tray,
 };
@@ -49,12 +51,19 @@ const GAP: f32 = 0.13;
 const TALL: f32 = 420.0;
 /// The mouse may leave for this long.
 const GRACE: Duration = Duration::from_millis(260);
+/// The mouse rests on an icon for this long before its windows show, and on
+/// the next one once they do. They stay for a moment without it.
+const REST: Duration = Duration::from_millis(240);
+const NEXT: Duration = Duration::from_millis(60);
+const STAY: Duration = Duration::from_millis(220);
 /// How far the growing reaches, in icons.
 const REACH: f32 = 2.6;
 /// The tray's pill, and one of its small icons when they are open.
 const LOW: f32 = 40.0;
 const SMALL: f32 = 36.0;
 const ACROSS: usize = 5;
+/// Windows' panel for sound and network.
+const PANEL: &str = "ControlCenterWindow";
 /// Windows: a window asks for attention.
 const FLASH: u32 = HSHELL_REDRAW | 0x8000;
 
@@ -355,6 +364,9 @@ enum Spot {
     Clock,
     Small(usize),
     Choice(usize),
+    /// One of the windows above an icon, and whether it is the cross.
+    Window(usize, bool),
+    Day(Part),
 }
 
 #[derive(Clone, PartialEq, Debug)]
@@ -364,6 +376,7 @@ enum Do {
     Reveal(String),
     Pin(String),
     Close(Vec<isize>),
+    End(Vec<isize>),
     Settings,
 }
 
@@ -437,6 +450,20 @@ struct Dock {
     popup: Popup<Do>,
     /// The small icons are open.
     more: Spring,
+    calendar: Calendar,
+    peek: Peek,
+    /// The icon the mouse is on, and since when. `None` once it was clicked:
+    /// what one wanted is done.
+    rests: Option<(String, Option<Instant>)>,
+    /// When the mouse was last on an icon with windows, or on those.
+    busy: Instant,
+    /// When Windows' panel for sound and network was last in front.
+    panel: Option<Instant>,
+    /// When the button went down.
+    since: Instant,
+    /// Where the button went down, and on which program.
+    down: (f32, f32),
+    held: String,
 }
 
 const SHEET: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.075, g: 0.075, b: 0.085, a: 1.0 };
@@ -465,6 +492,14 @@ impl Dock {
             named: None,
             popup: Popup::none(),
             more: Spring::new(0.0),
+            calendar: Calendar::new(),
+            peek: Peek::new(),
+            rests: None,
+            busy: Instant::now(),
+            panel: None,
+            since: Instant::now(),
+            down: (0.0, 0.0),
+            held: String::new(),
         }
     }
 
@@ -610,6 +645,22 @@ impl Dock {
         rect(s.left + 6.0 + (i % ACROSS) as f32 * SMALL, s.top + 6.0 + (i / ACROSS) as f32 * SMALL, SMALL, SMALL)
     }
 
+    /// Where the calendar is when it is open: above the clock, at the edge of
+    /// the screen.
+    fn month(&self) -> D2D_RECT_F {
+        let Some([.., clock, all]) = self.second() else { return rect(0.0, 0.0, 0.0, 0.0) };
+        let x = match self.wish.dock.tray {
+            Tray::Beside => ((clock.left + clock.right - calendar::WIDE) / 2.0).min(self.wide - calendar::WIDE - 12.0),
+            _ => self.wide - calendar::WIDE - 12.0,
+        };
+        rect(x, all.top - 8.0 - calendar::TALL, calendar::WIDE, calendar::TALL)
+    }
+
+    /// The windows above an icon, and the way there.
+    fn peeking(&self) -> D2D_RECT_F {
+        D2D_RECT_F { bottom: self.pill().top, ..self.peek.place }
+    }
+
     /// Everything the mouse can be on.
     fn areas(&self) -> Vec<D2D_RECT_F> {
         let p = self.pill();
@@ -626,12 +677,25 @@ impl Dock {
         if self.popup.open {
             all.push(self.popup.place);
         }
+        if self.calendar.open {
+            let r = self.month();
+            all.push(D2D_RECT_F { bottom: r.bottom + 8.0, ..r });
+        }
+        if self.peek.open {
+            all.push(self.peeking());
+        }
         all
     }
 
     fn at(&self, x: f32, y: f32) -> Option<Spot> {
         if self.popup.open && inside(self.popup.place, x, y) {
             return self.popup.at(x, y).map(Spot::Choice);
+        }
+        if self.calendar.open && inside(self.month(), x, y) {
+            return Some(Spot::Day(Calendar::at(self.month(), x, y)));
+        }
+        if self.peek.open && inside(self.peek.place, x, y) {
+            return self.peek.at(x, y).map(|(i, cross)| Spot::Window(i, cross));
         }
         if self.more.to > 0.0 && inside(self.shelf(), x, y) {
             return (0..self.small.len()).find(|i| inside(self.small_at(*i), x, y)).map(Spot::Small);
@@ -669,7 +733,7 @@ impl Dock {
 
     fn color(&self) -> D2D1_COLOR_F {
         let t = &self.wish.bar;
-        let ink = colors::parse(&t.color).map_or(SHEET, |[r, g, b]| D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a: 1.0 });
+        let ink = colors::parse(&self.wish.dock.color).map_or(SHEET, |[r, g, b]| D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a: 1.0 });
         faded(ink, t.opacity.clamp(20, 100) as f32 / 100.0)
     }
 
@@ -748,11 +812,22 @@ impl Dock {
                 })?;
             }
             self.draw_label(c, &middles)?;
+            let solid = D2D1_COLOR_F { a: 1.0, ..ink };
+            let over = match self.spot {
+                Some(Spot::Window(i, cross)) => Some((i, cross)),
+                _ => None,
+            };
+            self.peek.draw(c, over, art.front, solid)?;
+            let day = match self.spot {
+                Some(Spot::Day(p)) => Some(p),
+                _ => None,
+            };
+            self.calendar.draw(c, self.month(), day, start::tint(), solid)?;
             let chosen = match self.spot {
                 Some(Spot::Choice(i)) => Some(i),
                 _ => None,
             };
-            self.popup.draw(c, chosen, self.pressed.is_some())
+            self.popup.draw(c, chosen, self.pressed.is_some(), |id, r| Ok(if let Some(b) = art.icons.get(id) { c.show(b, r, 1.0) }))
         })
     }
 
@@ -780,6 +855,7 @@ impl Dock {
 
     /// The menu of an icon, or of the free part of a pill.
     fn menu(&mut self, of: Spot) {
+        let mut head = None;
         let rows = match of {
             Spot::App(i) => {
                 let Some(item) = self.items.get(i) else { return };
@@ -797,15 +873,24 @@ impl Dock {
                     1 => rows.push(row(Do::Close(item.windows.clone()), '\u{E711}', "Close window")),
                     n => rows.push(row(Do::Close(item.windows.clone()), '\u{E711}', &format!("Close {n} windows"))),
                 }
+                if !item.windows.is_empty() {
+                    rows.push(row(Do::End(item.windows.clone()), '\u{E733}', "End task"));
+                }
+                rows.push(row(Do::Open("taskmgr.exe".into()), '\u{E9D9}', "Task Manager"));
+                head = Some((item.app.name.clone(), item.app.id.clone()));
                 rows
             }
-            _ => vec![
-                row(Do::Open("taskmgr.exe".into()), '\u{E9D9}', "Task Manager"),
-                row(Do::Open("ms-settings:".into()), '\u{E713}', "Windows settings"),
-                row(Do::Settings, '\u{E771}', "Dock settings"),
-            ],
+            _ => {
+                let mut rows = vec![row(Do::Open("taskmgr.exe".into()), '\u{E9D9}', "Task Manager")];
+                if of == Spot::Clock {
+                    rows.push(row(Do::Open("ms-actioncenter:".into()), '\u{EA8F}', "Notifications"));
+                }
+                rows.push(row(Do::Open("ms-settings:".into()), '\u{E713}', "Windows settings"));
+                rows.push(row(Do::Settings, '\u{E771}', "Dock settings"));
+                rows
+            }
         };
-        let (wide, h) = (208.0, popup::tall(rows.len()));
+        let (wide, h) = (216.0, popup::tall(rows.len()) + if head.is_some() { popup::HEAD } else { 0.0 });
         let (x, top) = match of {
             Spot::App(i) => {
                 let r = self.icon(i, self.rest().0[i]);
@@ -813,14 +898,16 @@ impl Dock {
             }
             _ => (self.mouse.0 - wide / 2.0, TALL - BELOW - self.high()),
         };
-        self.popup.show(rows, wide, (x, top - 10.0 - h), rect(8.0, 0.0, self.wide - 16.0, TALL - 80.0));
+        self.calendar.close();
+        self.peek.close();
+        self.popup.show(head, rows, wide, (x, top - 10.0 - h), rect(8.0, 0.0, self.wide - 16.0, TALL - 80.0));
         self.more.to = 0.0;
     }
 
     /// Move what is dragged to the place the mouse is at.
     fn pull(&mut self) {
         let Some((i, from, _)) = self.drag else { return };
-        if (self.mouse.0 - from).abs() > 8.0 {
+        if (self.mouse.0 - from).abs() > 16.0 {
             self.drag = Some((i, from, true));
         }
         let Some((i, from, true)) = self.drag else { return };
@@ -865,16 +952,27 @@ impl Dock {
         let front = platform::front().0 as isize;
         let Some(item) = self.items.get_mut(i) else { return };
         item.calls = false;
-        let last = item.windows.last().copied();
-        match item.windows.iter().position(|h| *h == front) {
-            _ if new || last.is_none() => {
-                item.jumps = Some(Instant::now());
-                icons::launch(&item.app.id);
+        match in_front(&item.windows, front) {
+            _ if new || item.windows.is_empty() => {
+                // A double click means it once.
+                if new || item.jumps.is_none_or(|j| j.elapsed() > Duration::from_millis(1500)) {
+                    item.jumps = Some(Instant::now());
+                    icons::launch(&item.app.id);
+                }
             }
-            Some(_) if item.windows.len() == 1 => shell::minimize(HWND(front as _)),
-            // The one not seen for longest, so that each has its turn.
-            Some(_) => tap::activate(HWND(last.unwrap() as _)),
+            // The windows above the icon are there to choose another one.
+            Some(h) => shell::minimize(HWND(h as _)),
             None => tap::activate(HWND(item.windows[0] as _)),
+        }
+    }
+
+    /// The icon that was pressed. It grows and moves under the mouse in the
+    /// meantime, so another one may be there by now.
+    fn meant(&self, pressed: Option<Spot>) -> Option<usize> {
+        let near = (self.mouse.0 - self.down.0).abs() < 16.0 && (self.mouse.1 - self.down.1).abs() < 24.0;
+        match pressed {
+            Some(Spot::App(_)) if near => self.items.iter().position(|i| i.app.id == self.held),
+            _ => None,
         }
     }
 
@@ -894,7 +992,77 @@ impl Dock {
                     let _ = unsafe { PostMessageW(Some(HWND(h as _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
                 }
             }
+            Do::End(all) => all.into_iter().for_each(icons::end),
             Do::Settings => crate::ui::ask_settings(),
+        }
+    }
+
+    /// Windows' panel for sound and network, or away with it. A click outside
+    /// closes it too, but not always, and it may be gone before we look.
+    fn quick(&mut self, down: Option<Instant>) {
+        if platform::class_name(platform::front()) == PANEL {
+            return tap::escape();
+        }
+        let just = |p: Instant| down.is_some_and(|d| d.saturating_duration_since(p) < Duration::from_millis(250));
+        if !self.panel.take().is_some_and(just) {
+            icons::launch("ms-actioncenter:controlcenter/&showFooter=true");
+        }
+    }
+
+    /// Show the windows of the icon the mouse rests on, or put them away.
+    fn peep(&mut self, layer: &Layer, on: HWND) -> Result<bool> {
+        let was = (self.peek.open, self.peek.of.clone());
+        let free = self.drag.is_none() && self.pressed.is_none() && !self.popup.open && !self.calendar.open && self.more.to == 0.0;
+        let there = match self.spot {
+            Some(Spot::App(i)) if free => self.items.get(i).filter(|x| !x.windows.is_empty()).map(|x| (i, x.app.id.clone())),
+            _ => None,
+        };
+        if let Some((i, id)) = there {
+            self.busy = Instant::now();
+            if self.rests.as_ref().is_none_or(|r| r.0 != id) {
+                self.rests = Some((id.clone(), Some(Instant::now())));
+            }
+            let wait = if self.peek.open { NEXT } else { REST };
+            let due = matches!(&self.rests, Some((_, Some(t))) if t.elapsed() >= wait);
+            if due && !self.peek.shows(&id, &self.items[i].windows) {
+                let middle = self.rest().0[i];
+                let r = self.icon(i, middle);
+                let up = TALL - BELOW - self.high() - self.size() * self.lens().more - 10.0;
+                let windows = self.items[i].windows.clone();
+                self.peek.show(&id, &windows, ((r.left + r.right) / 2.0, up), self.wide, on, layer)?;
+            }
+        } else if self.peek.open && free && inside(self.peeking(), self.mouse.0, self.mouse.1) {
+            self.busy = Instant::now();
+            // One of them may have been closed.
+            let of = self.peek.of.clone();
+            match self.items.iter().position(|x| x.app.id == of && !x.windows.is_empty()) {
+                None => self.peek.close(),
+                Some(i) if !self.peek.shows(&of, &self.items[i].windows) => {
+                    let (p, windows) = (self.peek.place, self.items[i].windows.clone());
+                    self.peek.show(&of, &windows, ((p.left + p.right) / 2.0, p.bottom), self.wide, on, layer)?;
+                }
+                Some(_) => {}
+            }
+        } else {
+            self.rests = None;
+            if self.peek.open && (!free || self.busy.elapsed() > STAY) {
+                self.peek.close();
+            }
+        }
+        if !self.peek.is_clear() {
+            if !self.peek.open && self.peek.seen.at < 0.01 {
+                self.peek.clear();
+            }
+            self.peek.pose(layer)?;
+        }
+        Ok(was != (self.peek.open, self.peek.of.clone()))
+    }
+
+    /// Something was clicked, so the windows need not show again for it.
+    fn enough(&mut self) {
+        self.peek.close();
+        if let Some(r) = &mut self.rests {
+            r.1 = None;
         }
     }
 
@@ -911,11 +1079,17 @@ impl Dock {
             if self.more.to > 0.0 && !matches!(spot, Some(Spot::Small(_) | Spot::More)) {
                 self.more.to = 0.0;
             }
+            if self.calendar.open && !matches!(spot, Some(Spot::Day(_) | Spot::Clock)) {
+                self.calendar.close();
+            }
         }
         match i {
             Input::Down => {
                 self.pressed = spot;
+                self.since = Instant::now();
+                self.down = self.mouse;
                 if let Some(Spot::App(i)) = spot {
+                    self.held = self.items[i].app.id.clone();
                     self.drag = self.items[i].pinned.then_some((i, self.mouse.0, false));
                 }
             }
@@ -925,8 +1099,24 @@ impl Dock {
                 if dragged {
                     return self.keep_pins();
                 }
-                match spot.filter(|_| pressed == spot) {
-                    Some(Spot::App(i)) => self.choose(i, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0),
+                let spot = match self.meant(pressed) {
+                    Some(i) => Some(Spot::App(i)),
+                    None => spot.filter(|_| pressed == spot),
+                };
+                match spot {
+                    Some(Spot::App(i)) => {
+                        self.enough();
+                        self.choose(i, unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0);
+                    }
+                    Some(Spot::Window(i, cross)) => {
+                        let Some(h) = self.peek.window(i) else { return };
+                        if cross {
+                            return self.order(Do::Close(vec![h]));
+                        }
+                        self.enough();
+                        tap::activate(HWND(h as _));
+                    }
+                    Some(Spot::Day(p)) => self.calendar.press(p),
                     Some(Spot::Choice(i)) => {
                         self.popup.close();
                         if let Some(what) = self.popup.rows.get(i).map(|r| r.what.clone()) {
@@ -934,8 +1124,8 @@ impl Dock {
                         }
                     }
                     Some(Spot::More) => self.more.to = 1.0 - self.more.to,
-                    Some(Spot::Quick) => icons::launch("ms-actioncenter:controlcenter/&showFooter=true"),
-                    Some(Spot::Clock) => icons::launch("ms-actioncenter:"),
+                    Some(Spot::Quick) => self.quick(Some(self.since)),
+                    Some(Spot::Clock) => if self.calendar.open { self.calendar.close() } else { self.calendar.show() },
                     Some(Spot::Small(i)) => {
                         if let Some(s) = self.small.get(i) {
                             s.press(tray::Press::Left, screen);
@@ -957,10 +1147,21 @@ impl Dock {
                         s.press(tray::Press::Right, screen);
                     }
                 }
-                Some(Spot::Choice(_)) | None => {}
+                Some(Spot::Choice(_) | Spot::Day(_)) | None => {}
+                Some(Spot::Window(..)) => {
+                    let of = self.items.iter().position(|x| x.app.id == self.peek.of);
+                    if let Some(i) = of {
+                        self.menu(Spot::App(i));
+                    }
+                }
                 Some(s) => self.menu(s),
             },
             Input::Middle => {
+                if let Some(Spot::Window(i, _)) = spot
+                    && let Some(h) = self.peek.window(i)
+                {
+                    self.order(Do::Close(vec![h]));
+                }
                 if let Some(Spot::App(i)) = spot {
                     self.choose(i, true);
                 }
@@ -968,6 +1169,9 @@ impl Dock {
             Input::Wheel(by) => {
                 if matches!(spot, Some(Spot::Quick)) {
                     let _ = ask.send(Ask::Volume(by));
+                }
+                if matches!(spot, Some(Spot::Day(_))) {
+                    self.calendar.turn(-by.signum());
                 }
             }
         }
@@ -981,10 +1185,13 @@ impl Dock {
         if on {
             self.focus = x;
         }
-        self.near.to = if on { 1.0 } else { 0.0 };
+        // The icon stays large while one looks at its windows.
+        self.near.to = if on || self.peek.open && inside(self.peeking(), x, y) { 1.0 } else { 0.0 };
         self.spot = self.at(x, y);
         self.pull();
         let named = self.spot.filter(|s| matches!(s, Spot::App(_) | Spot::Small(_)) && !self.popup.open && self.drag.is_none_or(|d| !d.2));
+        // Its windows say more than its name.
+        let named = named.filter(|_| !self.peek.open);
         if named.is_some() {
             self.named = named;
         }
@@ -993,8 +1200,8 @@ impl Dock {
     }
 
     fn springs(&mut self) -> impl Iterator<Item = &mut Spring> {
-        let own = [&mut self.near, &mut self.label, &mut self.more, &mut self.popup.seen];
-        own.into_iter().chain(self.items.iter_mut().flat_map(|i| [&mut i.born, &mut i.slide]))
+        let own = [&mut self.near, &mut self.label, &mut self.more, &mut self.popup.seen, &mut self.peek.seen];
+        own.into_iter().chain(self.calendar.springs()).chain(self.items.iter_mut().flat_map(|i| [&mut i.born, &mut i.slide]))
     }
 
     /// One step of everything that moves. True while something does.
@@ -1027,6 +1234,12 @@ struct Art {
     icons: HashMap<String, ID2D1Bitmap>,
     accent: D2D1_COLOR_F,
     front: isize,
+}
+
+/// Which of these windows is in use, itself or through a dialog of it.
+fn in_front(windows: &[isize], front: isize) -> Option<isize> {
+    let owner = unsafe { GetAncestor(HWND(front as _), GA_ROOTOWNER) }.0 as isize;
+    [front, owner].into_iter().find(|h| *h != 0 && windows.contains(h) && !unsafe { IsIconic(HWND(*h as _)) }.as_bool())
 }
 
 /// The monitor it is on, and pixels in a unit.
@@ -1142,6 +1355,7 @@ fn run() -> Result<()> {
                 let (r, k) = screen();
                 if (r, k) != (place, d.k) {
                     (place, d.k, layer) = (r, k, None);
+                    d.peek = Peek::new();
                     d.wide = (r.right - r.left) as f32 / k;
                     let tall = (TALL * k).ceil() as i32;
                     d.origin = (r.left, r.bottom - tall);
@@ -1172,6 +1386,9 @@ fn run() -> Result<()> {
                 std::mem::take(&mut s.1)
             });
             let front = platform::front().0 as isize;
+            if up && platform::class_name(HWND(front as _)) == PANEL {
+                d.panel = Some(Instant::now());
+            }
             if front != art.front {
                 art.front = front;
                 redraw = true;
@@ -1220,6 +1437,22 @@ fn run() -> Result<()> {
             // In sight or not.
             let hold = HOLD.load(SeqCst);
             let mouse = platform::cursor().map_or((-9999.0, 0.0), |(x, y)| ((x - d.origin.0) as f32 / d.k, (y - d.origin.1) as f32 / d.k));
+            // Tests may not move the mouse; they say what it rests on.
+            let mouse = if !platform::tested() { mouse } else {
+                match std::env::var("RUSTPAPER_REST").as_deref() {
+                    Ok("clock") => {
+                        if !d.calendar.open && up {
+                            d.calendar.show();
+                        }
+                        mouse
+                    }
+                    Ok(name) if up => match d.items.iter().position(|i| i.app.name.contains(name)) {
+                        Some(i) => (d.rest().0[i], TALL - BELOW - 20.0),
+                        None => mouse,
+                    },
+                    _ => mouse,
+                }
+            };
             let buttons = [VK_LBUTTON, VK_RBUTTON].iter().any(|b| GetAsyncKeyState(b.0 as i32) < 0);
             let over = up && (d.areas().iter().any(|r| inside(*r, mouse.0, mouse.1)) || mouse.1 >= TALL - 3.0 && mouse.1 < TALL && (0.0..d.wide).contains(&mouse.0));
             if over || d.drag.is_some() {
@@ -1227,6 +1460,7 @@ fn run() -> Result<()> {
             } else if buttons && up {
                 // A click elsewhere is a click elsewhere.
                 d.popup.close();
+                d.calendar.close();
                 d.more.to = 0.0;
             }
             let free = d.wish.dock.hide == Hide::Covered && !blocked && {
@@ -1238,7 +1472,7 @@ fn run() -> Result<()> {
                 !platform::opaque_windows().iter().any(|w| w.l < r.r && w.r > r.l && w.t < r.b && w.b > r.t)
             };
             let tested = platform::tested() && std::env::var_os("RUSTPAPER_DOCK").is_some();
-            let want = hold || free || tested || d.popup.open || d.more.to > 0.0
+            let want = hold || free || tested || d.popup.open || d.more.to > 0.0 || d.calendar.open
                 || !blocked && (near_edge && !buttons || up && out.elapsed() < GRACE);
             if want && !up {
                 let began = Instant::now();
@@ -1281,7 +1515,9 @@ fn run() -> Result<()> {
                 }
             } else {
                 INPUT.take();
+                d.peek.close();
             }
+            redraw |= d.peep(l, view)?;
             let now = Instant::now();
             let moving = d.step(now.duration_since(last).as_secs_f32().min(0.05));
             last = now;
@@ -1296,6 +1532,7 @@ fn run() -> Result<()> {
                 if let Err(e) = d.draw(l, &art) {
                     log::warn!("dock: {e:#}");
                     let _ = ShowWindow(view, SW_HIDE);
+                    d.peek = Peek::new();
                     (layer, seen, gone) = (None, Spring::new(0.0), None);
                     std::thread::sleep(Duration::from_millis(500));
                     continue;
@@ -1311,10 +1548,17 @@ fn run() -> Result<()> {
                     let r = d.popup.place;
                     parts.push([px(r.left), px(r.top), px(r.right) + 1, px(r.bottom) + 8]);
                 }
+                let mut open = vec![];
                 if d.more.at > 0.0 {
-                    let r = d.shelf();
-                    parts.push([px(r.left), px(r.top), px(r.right) + 1, px(r.bottom) + 8]);
+                    open.push(d.shelf());
                 }
+                if d.calendar.seen.at > 0.0 {
+                    open.push(d.month());
+                }
+                if d.peek.seen.at > 0.0 {
+                    open.push(d.peek.place);
+                }
+                parts.extend(open.iter().map(|r| [px(r.left), px(r.top), px(r.right) + 1, px(r.bottom) + 14]));
                 if parts != region {
                     let all = CreateRectRgn(0, 0, 0, 0);
                     for p in &parts {
@@ -1341,6 +1585,7 @@ fn run() -> Result<()> {
                 let _ = ShowWindow(view, SW_HIDE);
                 (seen, gone) = (Spring::new(0.0), None);
                 d.pressed = None;
+                d.peek.clear();
                 continue;
             }
             if moving {
@@ -1480,6 +1725,72 @@ mod tests {
     }
 
     #[test]
+    fn the_clock_opens_the_calendar() {
+        let mut d = dock(3);
+        d.clock = ("12:00".into(), "Fri 25 Dec".into());
+        let (ask, _asked) = channel();
+        let [.., clock, _] = d.second().unwrap();
+        d.mouse = ((clock.left + clock.right) / 2.0, clock.top + 5.0);
+        let press = |d: &mut Dock| {
+            d.input(Input::Down, &ask);
+            d.input(Input::Click, &ask);
+        };
+        press(&mut d);
+        assert!(d.calendar.open);
+        let m = d.month();
+        assert!(m.top >= 0.0 && m.right <= d.wide);
+        // Inside it nothing closes it; the clock does, and so does the desk.
+        d.mouse = (m.left + 20.0, m.bottom - 20.0);
+        press(&mut d);
+        assert!(d.calendar.open);
+        d.mouse = ((clock.left + clock.right) / 2.0, clock.top + 5.0);
+        press(&mut d);
+        assert!(!d.calendar.open);
+    }
+
+    /// What is in the dock on this computer, and whether Windows knows it.
+    #[test]
+    #[ignore]
+    fn lists_the_real_dock() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+        }
+        let (send, asked) = channel();
+        let (out, news) = channel();
+        send.send(Ask::Apps).unwrap();
+        drop(send);
+        finder(asked, out);
+        let Ok(News::Apps(all, pins)) = news.recv() else { panic!() };
+        let mut d = Dock::new(Wish::default());
+        (d.apps, d.from_windows) = (all, pins);
+        d.arrange(switcher::shown().into_iter().map(|w| (w.0 as isize, icons::identity(w))).collect());
+        for i in &d.items {
+            let known = icons::load(&i.app.id, 32).is_ok();
+            println!("{} | pinned {} | known {known} | {} | {}", i.app.name, i.pinned, i.app.id, i.app.file);
+            for h in &i.windows {
+                let mut r = RECT::default();
+                let _ = unsafe { GetWindowRect(HWND(*h as _), &mut r) };
+                println!("      {} {}x{} min {}", platform::class_name(HWND(*h as _)), r.right - r.left, r.bottom - r.top, unsafe { IsIconic(HWND(*h as _)) }.as_bool());
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_is_for_the_icon_that_was_pressed() {
+        let mut d = dock(4);
+        let (middles, _) = d.rest();
+        d.mouse = ((middles[1] + middles[2]) / 2.0 - 2.0, TALL - 30.0);
+        d.down = d.mouse;
+        d.held = d.items[1].app.id.clone();
+        // The neighbor has grown to where the mouse is.
+        d.mouse.0 += 4.0;
+        assert_eq!(d.meant(Some(Spot::App(1))), Some(1));
+        d.mouse.0 += 40.0;
+        assert_eq!(d.meant(Some(Spot::App(1))), None);
+        assert_eq!((in_front(&[5, 7], 7), in_front(&[5], 7)), (Some(7), None));
+    }
+
+    #[test]
     fn dragging_changes_the_order() {
         let mut d = dock(3);
         let (middles, _) = d.rest();
@@ -1534,6 +1845,15 @@ mod tests {
             d.popup.seen = Spring::new(1.0);
             (d.near, d.label) = (Spring::new(0.0), Spring::new(0.0));
             save(&d, "menu");
+            d.popup = Popup::none();
+            d.calendar.show();
+            d.calendar.seen = Spring::new(1.0);
+            let i = d.items.iter().position(|i| !i.windows.is_empty()).unwrap();
+            let windows = d.items[i].windows.clone();
+            d.peek.show("x", &windows, (d.rest().0[i], TALL - 80.0), d.wide, hwnd, &layer).unwrap();
+            d.peek.seen = Spring::new(1.0);
+            d.spot = Some(Spot::Window(0, true));
+            save(&d, "calendar");
         }
     }
 }

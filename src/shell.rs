@@ -836,10 +836,18 @@ impl Shell {
         let there = self.tell(&style);
         let t = &self.wish.taskbar;
         // Behind a bar that is not clear nobody would see it.
+        let blur = t.style == Bar::Blur;
         let glass = glass::Wish {
-            bar: (there && !off && t.style == Bar::Glass).then_some((t.margin, t.radius)),
-            color: mix(self.color(if t.style == Bar::Glass { &t.color } else { "auto" }), [16, 16, 19], 0.6),
-            look: self.wish.glass.clone(),
+            bar: (there && !off && (blur || t.style == Bar::Glass)).then_some((t.margin, t.radius)),
+            color: match t.color.as_str() {
+                c if blur && c != "auto" => self.color(c),
+                c => mix(self.color(if blur || t.style == Bar::Glass { c } else { "auto" }), [16, 16, 19], 0.6),
+            },
+            // Windows' own is one flat color as soon as its window is not in use.
+            look: match blur {
+                true => config::Glass { frost: 70, bend: 0, tint: t.opacity.min(80) },
+                false => self.wish.glass.clone(),
+            },
         };
         glass::wish(glass);
     }
@@ -885,7 +893,7 @@ impl Shell {
         // Ours takes its place; Explorer only has to bring its own back
         // should we disappear.
         if t.style == Bar::Dock {
-            return "gone;#00000000;0;0".into();
+            return "gone;#00000000;0;0;48;24;0".into();
         }
         let [r, g, b] = match t.color.as_str() {
             "auto" => mix(self.color("auto"), [16, 16, 19], 0.6),
@@ -893,14 +901,13 @@ impl Shell {
         };
         let alpha = t.opacity.min(100) * 255 / 100;
         let mode = match t.style {
-            Bar::Clear | Bar::Glass => "clear",
-            Bar::Blur => "blur",
+            Bar::Clear | Bar::Glass | Bar::Blur => "clear",
             _ => "tint",
         };
-        // Windows blurs the whole bar or nothing. Without space around it, round
-        // corners would only be holes at the edge of the screen.
-        let (margin, radius) = if t.style == Bar::Blur || t.margin == 0 { (0, 0) } else { (t.margin, t.radius) };
-        format!("{mode};#{alpha:02X}{r:02X}{g:02X}{b:02X};{margin};{radius}")
+        // Without space around it, round corners would only be holes at the
+        // edge of the screen.
+        let (margin, radius) = if t.margin == 0 { (0, 0) } else { (t.margin, t.radius) };
+        format!("{mode};#{alpha:02X}{r:02X}{g:02X}{b:02X};{margin};{radius};{};{};{}", t.height, t.icons, t.quick as u8)
     }
 
     fn accent(&mut self) -> Result<()> {
@@ -1018,7 +1025,7 @@ unsafe fn see_through(hwnd: HWND, t: &mut Touched) {
 }
 
 /// Our library inside Explorer; the number is its version.
-const BAR: PCWSTR = w!("RustPaperTaskbar11");
+const BAR: PCWSTR = w!("RustPaperTaskbar17");
 
 /// One for every thread of Explorer that draws a taskbar.
 fn listeners() -> Vec<isize> {
@@ -1089,7 +1096,7 @@ fn enter_explorer() -> Result<()> {
             let enter: unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT = std::mem::transmute(enter);
             let thread = GetWindowThreadProcessId(bar, None);
             let hook = SetWindowsHookExW(WH_CALLWNDPROC, Some(enter), Some(library.into()), thread)?;
-            let message = RegisterWindowMessageW(w!("RustPaperTaskbarEnter11"));
+            let message = RegisterWindowMessageW(w!("RustPaperTaskbarEnter17"));
             SendMessageTimeoutW(bar, message, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 2000, None);
             let _ = UnhookWindowsHookEx(hook);
             for _ in 0..100 {

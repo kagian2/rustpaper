@@ -211,8 +211,8 @@ struct Engine {
     pointer: Option<(i32, i32)>,
     /// The volume to go back to after muting.
     volume: u32,
-    /// The picker hides the screen until the new wallpaper has a picture.
-    covered: bool,
+    /// The picker hides this screen until the new wallpaper has a picture.
+    covered: Option<String>,
     /// The main wallpaper and its color, and a still of it for the lock screen.
     color: Option<(String, Option<colors::Rgb>)>,
     still: Option<std::path::PathBuf>,
@@ -263,7 +263,7 @@ pub fn run(config: Config) -> Result<()> {
         side: 1,
         pointer: None,
         volume: 50,
-        covered: false,
+        covered: None,
         color: None,
         still: None,
         slot: None,
@@ -315,8 +315,12 @@ impl Engine {
                 }
                 next = next.min(Instant::now() + Duration::from_millis(6));
             }
-            if self.covered && self.screens.iter().all(|s| s.wallpaper.as_ref().is_none_or(|w| w.ready())) {
-                self.covered = false;
+            // Only the one that changed: another may rest, and would never say
+            // that it is ready.
+            if let Some(id) = &self.covered
+                && self.screens.iter().filter(|s| s.id == *id).all(|s| s.wallpaper.as_ref().is_none_or(|w| w.ready()))
+            {
+                self.covered = None;
                 picker::arrived();
             }
             self.wait(next);
@@ -922,6 +926,7 @@ impl Engine {
                     self.history.push((s.id.clone(), s.source.clone()));
                 }
                 self.rotated = Instant::now();
+                self.covered = covered.then(|| monitor.clone());
                 if monitor == "all" {
                     self.config.wallpaper.default = source;
                 } else {
@@ -935,7 +940,6 @@ impl Engine {
                 }
                 self.sync();
                 self.config.motion.transition = usual;
-                self.covered = covered;
                 self.side = 1;
             }
             Cmd::Mute => {

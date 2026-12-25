@@ -172,6 +172,8 @@ struct Pane {
     dev: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
     live: Option<Picture>,
+    /// All of the picture, without the tint and the light in front of it.
+    glass: IDCompositionVisual3,
     inner: IDCompositionVisual2,
     /// Moves the picture when the pane is not where it was aimed for.
     shift: IDCompositionVisual2,
@@ -223,7 +225,7 @@ impl Pane {
             light.SetContent(canvas.swap())?;
             root.AddVisual(&light, true, &glass)?;
             Ok(Self {
-                hwnd, dwm, dev, _target: target, live: None, inner, shift, edge, blur, canvas, shape: None,
+                hwnd, dwm, dev, _target: target, live: None, glass: glass.cast()?, inner, shift, edge, blur, canvas, shape: None,
                 at: RECT::default(), rest: RECT::default(), from: RECT::default(), without: Vec::new(), shown: false, again: SETTLE.len(), since: Instant::now(),
             })
         }
@@ -260,6 +262,9 @@ impl Pane {
                 // Aiming is slow, so not while it slides.
                 if fresh || !moved && (covered || self.due()) {
                     (self.again, self.since) = if fresh || covered { (0, Instant::now()) } else { (self.again + 1, self.since) };
+                    if self.live.is_none() {
+                        self.appear()?;
+                    }
                     self.aim(fresh)?;
                 }
                 self.shift.SetOffsetX2((rest.left - at.left) as f32)?;
@@ -276,6 +281,18 @@ impl Pane {
             }
         }
         Ok(())
+    }
+
+    /// The first picture still has the pane itself in it, and jumps when that
+    /// is left out. It comes in once that is over; the tint is there at once.
+    unsafe fn appear(&self) -> Result<()> {
+        unsafe {
+            let a = self.dev.CreateAnimation()?;
+            a.AddCubic(0.0, 0.0, 0.0, 0.0, 0.0)?;
+            a.AddCubic(0.32, 0.0, 5.0, 0.0, 0.0)?;
+            a.End(0.52, 1.0)?;
+            Ok(self.glass.SetOpacity(&a)?)
+        }
     }
 
     /// Point the live pictures at what is behind.
@@ -501,6 +518,8 @@ struct Glass {
     shop: Option<Workshop>,
     bars: Vec<(isize, Pane)>,
     failed: bool,
+    /// A taskbar is there, but something is in front of it.
+    waits: bool,
 }
 
 impl Glass {
@@ -528,6 +547,7 @@ impl Glass {
             self.bars.clear();
             return Ok(());
         };
+        self.waits = false;
         let all = bars();
         self.bars.retain(|(h, _)| all.iter().any(|b| b.0 as isize == *h));
         for bar in all {
@@ -546,7 +566,9 @@ impl Glass {
                 let m = info.rcMonitor;
                 let seen = r.bottom.min(m.bottom) - r.top.max(m.top);
                 // Hidden by itself, all but a thin line of it.
-                if !there || seen < 8 || covered(bar, r) {
+                let away = !there || seen < 8;
+                if away || covered(bar, r) {
+                    self.waits |= !away;
                     pane.hide();
                     continue;
                 }
@@ -581,6 +603,7 @@ fn run() {
         );
         let mut g = Glass::default();
         let mut hooks: Option<(u32, Hooks)> = None;
+        let mut told = Instant::now();
         loop {
             let Some(w) = WISH.lock().unwrap().clone() else { return };
             let on = w.bar.is_some() && !g.failed;
@@ -608,6 +631,10 @@ fn run() {
             }
             let wait = match on {
                 true if g.settling() => 30,
+                // Explorer takes a while to show its bar again or to put it in
+                // front, and says nothing when it is done.
+                true if told.elapsed().as_millis() < 2500 => 50,
+                true if g.waits => 400,
                 // Events tell everything; this is only to be sure.
                 true => 4000,
                 false => u32::MAX,
@@ -623,6 +650,7 @@ fn run() {
                 while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                     if msg.message == WM_WISH {
                         g.failed = false;
+                        told = Instant::now();
                         DIRTY.set(true);
                     }
                     DispatchMessageW(&msg);

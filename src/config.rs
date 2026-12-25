@@ -253,12 +253,20 @@ pub struct Taskbar {
     pub solid: bool,
     /// Cover, title and artist of what is playing, on the taskbar.
     pub music: bool,
+    /// Of the bar and of the icons in it, in units of 1/96 inch. Windows has
+    /// 48 and 24.
+    pub height: u32,
+    pub icons: u32,
+    /// One that hides itself slides like ours do.
+    pub quick: bool,
 }
 
 /// Our own bar of apps, for [`Bar::Dock`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Dock {
+    /// `#rrggbb`, or `auto` for the dark one.
+    pub color: String,
     /// Of the icons, in units of 1/96 inch.
     pub size: u32,
     /// How large the one under the mouse gets, in percent.
@@ -272,7 +280,7 @@ pub struct Dock {
 
 impl Default for Dock {
     fn default() -> Self {
-        Self { size: 52, grow: 145, hide: Hide::Edge, tray: Tray::Corner, pins: Vec::new() }
+        Self { color: "auto".into(), size: 52, grow: 145, hide: Hide::Edge, tray: Tray::Corner, pins: Vec::new() }
     }
 }
 
@@ -322,7 +330,7 @@ pub struct Start {
 
 impl Default for Taskbar {
     fn default() -> Self {
-        Self { style: Bar::Off, color: "auto".into(), opacity: 45, margin: 0, radius: 0, solid: false, music: false }
+        Self { style: Bar::Off, color: "auto".into(), opacity: 45, margin: 0, radius: 0, solid: false, music: false, height: 48, icons: 24, quick: true }
     }
 }
 

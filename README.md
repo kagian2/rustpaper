@@ -69,11 +69,11 @@ The wallpapers come from [MotionBGs](https://motionbgs.com). Your PC downloads t
 
 All of this is off until you turn it on, and turning it off brings back what you had.
 
-- **Taskbar** (Windows 11): clear, blurred, tinted or liquid glass, with a color you choose or one from the wallpaper. It can also show the song that is playing: click to pause, scroll for the next one.
-- **Dock**, instead of the taskbar: a pill in the middle that is just as wide as its large icons, which grow under the mouse. Tray icons, network, sound and the time have a small pill of their own. It starts with the programs you pinned in Windows. Drag to reorder, middle click for another window, right click for the rest. It hides until the mouse reaches the edge, or until nothing covers it.
+- **Taskbar** (Windows 11): clear, blurred, tinted or liquid glass, with a color you choose or one from the wallpaper. You choose how tall it is and how large its icons are, and one that hides itself slides in and out in a sixth of a second. It can also show the song that is playing: click to pause, scroll for the next one.
+- **Dock**, instead of the taskbar: a pill in the middle that is just as wide as its large icons, which grow under the mouse. Tray icons, network, sound and the time have a small pill of their own. It starts with the programs you pinned in Windows. Rest on one to see its windows and choose. Drag to reorder, middle click for another window, right click for the rest, such as ending it or Task Manager. The clock opens a calendar. It hides until the mouse reaches the edge, or until nothing covers it.
 - **App windows**: colored borders, colored or glass title bars, corner shape and see-through windows that are not in use. Windows shrink or pour into the taskbar when minimized, at the full refresh rate of the screen. File Explorer can be see-through. Programs that run as administrator keep the animations of Windows.
 - **Alt+Tab**: live pictures of all windows in one panel on the main monitor, the last used first, also above borderless games. Tab and the arrow keys choose, a click goes straight to a window, and Delete closes one. A short tap switches at once.
-- **Start menu**: a clock, the date and twelve programs, on the Windows key and the main monitor. Type to find any other; Enter starts it, Ctrl+Shift+Enter as administrator. Middle click pins, right click opens the folder, runs as administrator or uninstalls. Your name has account settings, lock, switch user and sign out. Hold Shift for a restart into recovery. The Start button still opens the one of Windows.
+- **Start menu**: a clock, the date and twelve programs, on the Windows key and the main monitor. Type to find any other, a file, a Windows setting such as `cmd`, or the answer to a sum. Ctrl+Right turns to a page that asks Google, Ctrl+Left goes back; Enter starts it, Ctrl+Shift+Enter as administrator. Middle click pins, right click opens the folder, runs as administrator or uninstalls. Your name has account settings, lock, switch user and sign out. Hold Shift for a restart into recovery. The Start button still opens the one of Windows.
 - **One speed for every animation**, from half to three times as fast. Keys work at once, also while something still moves.
 - **Glass**: the taskbar frosts and magnifies what is really behind it, live, and you choose how much. Title bars get the frosted glass of Windows, which costs the graphics card next to nothing. Title bars that an app draws itself, as Chrome, Discord and Explorer do, stay as they are.
 - **Accent color and lock screen** follow the wallpaper.
@@ -81,7 +81,7 @@ All of this is off until you turn it on, and turning it off brings back what you
 
 The taskbar style works by loading a small library, `rustpaper_taskbar.dll`, into Explorer. Some antivirus programs may ask about that. Nothing is loaded while the style is set to the Windows default.
 
-Alt+Tab and the Start menu listen to the keyboard while they are on. They only look for their own keys; nothing you type is stored or sent anywhere.
+Alt+Tab and the Start menu listen to the keyboard while they are on. They only look for their own keys; nothing you type is stored or sent anywhere, with one exception: what you type on the Google page of the Start menu goes to Google, for its suggestions. File search asks the index Windows already has.
 
 ## Making it yours
 
@@ -101,7 +101,6 @@ Also included: a different wallpaper per monitor or one across all of them, soun
 - Clicks and keyboard in web wallpapers. Mouse movement works.
 - Browsing the Steam Workshop, a wallpaper editor, and rules per app.
 - Styling Windows' own Start menu.
-- Blur on a floating taskbar. Windows blurs the whole bar or nothing. Liquid glass can float.
 
 ## Command line
 

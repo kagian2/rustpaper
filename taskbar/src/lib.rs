@@ -8,6 +8,7 @@
 //!
 //! This code runs in Explorer, so it never unwraps and gives up quietly.
 
+mod bar;
 mod xaml;
 
 use std::{
@@ -28,10 +29,10 @@ use windows::Win32::{
 use windows_core::{BOOL, BSTR, GUID, HRESULT, HSTRING, IUnknown, Interface, PCSTR, PCWSTR, Ref, implement, w};
 use xaml::*;
 
-const CLASS: GUID = GUID::from_u128(0x7d1c9a52_4f0e_4b7b_9b0e_5f2a6c1d8e10);
+const CLASS: GUID = GUID::from_u128(0x7d1c9a52_4f0e_4b7b_9b0e_5f2a6c1d8e17);
 /// Raise the number with every change to this library: Explorer keeps the old
 /// one until it restarts, and the new one works beside it.
-const WINDOW: PCWSTR = w!("RustPaperTaskbar11");
+const WINDOW: PCWSTR = w!("RustPaperTaskbar17");
 
 /// Properties changed by the last style, and the first refusal: step and code.
 static DONE: AtomicU64 = AtomicU64::new(0);
@@ -58,7 +59,7 @@ pub unsafe extern "system" fn enter(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
     unsafe {
         if code >= 0 && lp.0 != 0 {
             let m = &*(lp.0 as *const CWPSTRUCT);
-            if m.message == RegisterWindowMessageW(w!("RustPaperTaskbarEnter11")) && !ENTERED.swap(true, SeqCst) {
+            if m.message == RegisterWindowMessageW(w!("RustPaperTaskbarEnter17")) && !ENTERED.swap(true, SeqCst) {
                 std::thread::spawn(|| {
                     if connect().is_none() {
                         ENTERED.store(false, SeqCst);
@@ -169,33 +170,64 @@ fn service_() -> Option<IVisualTreeService2> {
 
 #[derive(Clone, Debug, PartialEq)]
 struct Style {
-    /// `clear`, `tint`, `blur`, or `gone` when RustPaper shows its own.
+    /// `clear`, `tint`, or `gone` when RustPaper shows its own.
     mode: String,
     /// `#AARRGGBB`.
     color: String,
     margin: u32,
     radius: u32,
+    /// Of the bar and the icons in it, in units of 1/96 inch.
+    height: u32,
+    icons: u32,
+    /// Around each of them; not asked for but found.
+    air: u32,
+    /// A bar that hides itself moves the way RustPaper's own things do.
+    quick: bool,
 }
 
+/// What Windows has.
+const HEIGHT: u32 = 48;
+const ICONS: u32 = 24;
+/// Around an icon, at least and as Windows has it.
+const AIR: (u32, u32) = (8, 20);
+
 impl Style {
-    /// `mode;color;margin;radius`, or `off`.
+    /// `mode;color;margin;radius;height;icons;quick`, or `off`.
     fn parse(text: &str) -> Option<Self> {
         let mut parts = text.split(';');
         let (mode, color) = (parts.next()?.to_string(), parts.next()?.to_string());
         let hex = color.strip_prefix('#')?;
-        if !matches!(mode.as_str(), "clear" | "tint" | "blur" | "gone") || hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        if !matches!(mode.as_str(), "clear" | "tint" | "gone") || hex.len() != 8 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
             return None;
         }
-        let mut number = || parts.next()?.parse::<u32>().ok().map(|n| n.min(40));
-        Some(Self { mode, color, margin: number()?, radius: number()? })
+        let mut number = |low: u32, high: u32| parts.next()?.parse::<u32>().ok().map(|n| n.clamp(low, high));
+        let (margin, radius) = (number(0, 40)?, number(0, 40)?);
+        let height = number(32, 80)?;
+        Some(Self { mode, color, margin, radius, height, icons: number(16, 48)?.min(height - 8), air: AIR.1, quick: number(0, 1)? == 1 })
     }
 }
 
-/// A background shape and what it was before.
+#[derive(Clone, Copy, PartialEq)]
+enum Part {
+    /// A background shape. They are hidden...
+    Shape,
+    /// ...and the panel around them gets the style.
+    Panel,
+    /// Everything on one taskbar.
+    Frame,
+    /// An app's button, its inside, and its icon.
+    Button,
+    Inside,
+    Icon,
+    /// All next to the clock, and one symbol of a program there.
+    Side,
+    Tray,
+}
+
+/// An element and what it was before.
 struct Shape {
     handle: Handle,
-    /// The panel around the shapes, which gets the style; the shapes are hidden.
-    panel: bool,
+    part: Part,
     before: HashMap<&'static str, Handle>,
 }
 
@@ -212,6 +244,7 @@ struct State {
 thread_local! {
     static STATE: RefCell<State> = RefCell::default();
     static NUMBERS: RefCell<HashMap<&'static str, u32>> = RefCell::default();
+    static LEFT: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
     static NEXT: RefCell<Option<Option<Style>>> = const { RefCell::new(None) };
 }
 
@@ -230,29 +263,45 @@ impl IVisualTreeServiceCallback_Impl for Watcher_Impl {
             let Ok(mut s) = s.try_borrow_mut() else { return };
             if change != ADD {
                 s.parents.remove(&element.handle);
+                let button = s.shapes.iter().any(|x| x.handle == element.handle && x.part == Part::Button);
                 s.shapes.retain(|x| x.handle != element.handle);
+                if button {
+                    crowd(s.window);
+                }
                 return;
             }
             let kind = unsafe { text(element.kind) };
             s.parents.insert(element.handle, (relation.parent, kind == "Taskbar.TaskbarFrame"));
-            if kind != "Windows.UI.Xaml.Shapes.Rectangle" {
+            let name = || unsafe { text(element.name) };
+            let part = match kind.as_str() {
+                "Windows.UI.Xaml.Shapes.Rectangle" if matches!(name().as_str(), "BackgroundFill" | "BackgroundStroke") => Part::Shape,
+                "Taskbar.TaskbarFrame" => Part::Frame,
+                "Taskbar.TaskListButton" => Part::Button,
+                "Windows.UI.Xaml.Controls.Grid" if name() == "IconPanel" => Part::Inside,
+                "Windows.UI.Xaml.Controls.Image" if name() == "Icon" => Part::Icon,
+                "SystemTray.SystemTrayFrame" => Part::Side,
+                "SystemTray.NotifyIconView" => Part::Tray,
+                _ => return,
+            };
+            // The tray is not inside of it; the rest exists elsewhere too.
+            if !matches!(part, Part::Frame | Part::Side | Part::Tray) && !in_taskbar(&s.parents, relation.parent) {
                 return;
             }
-            let name = unsafe { text(element.name) };
-            if !matches!(name.as_str(), "BackgroundFill" | "BackgroundStroke") || !in_taskbar(&s.parents, relation.parent) {
-                return;
-            }
-            let style = s.style.clone();
-            let mut add = |handle, panel| {
-                let mut shape = Shape { handle, panel, before: HashMap::new() };
-                if let Some(style) = &style {
-                    dress(&mut shape, style);
-                }
+            let (style, here) = (fitting(s.style.clone(), &s.shapes), s.window);
+            let mut add = |handle, part| {
+                let mut shape = Shape { handle, part, before: HashMap::new() };
+                dress(&mut shape, style.as_ref());
                 s.shapes.push(shape);
             };
-            add(element.handle, false);
-            if name == "BackgroundFill" {
-                add(relation.parent, true);
+            add(element.handle, part);
+            if part == Part::Button {
+                crowd(here);
+            }
+            if part != Part::Shape {
+                return;
+            }
+            if name() == "BackgroundFill" {
+                add(relation.parent, Part::Panel);
             }
             if s.window == 0 {
                 s.window = window();
@@ -269,7 +318,7 @@ impl IVisualTreeServiceCallback2_Impl for Watcher_Impl {
 }
 
 fn in_taskbar(parents: &HashMap<Handle, (Handle, bool)>, mut at: Handle) -> bool {
-    for _ in 0..12 {
+    for _ in 0..24 {
         match parents.get(&at) {
             Some((_, true)) => return true,
             Some((up, _)) => at = *up,
@@ -329,77 +378,66 @@ fn set(s: &IVisualTreeService2, shape: &mut Shape, name: &'static str, value: Op
 }
 
 fn brush(s: &IVisualTreeService2, style: &Style) -> Option<Handle> {
-    // Blur comes from the window itself, which has to show through then.
     let color = if style.mode == "tint" { &style.color } else { "#00000000" };
     make(s, "Windows.UI.Xaml.Media.SolidColorBrush", color)
 }
 
-#[repr(C)]
-struct Accent {
-    state: u32,
-    flags: u32,
-    /// Alpha, blue, green, red.
-    color: u32,
-    animation: u32,
+/// The largest icons up to the wished size that leave room for all of them.
+/// When they do not fit Explorer turns to tiny ones, whatever we say.
+fn fit(wished: u32, buttons: usize, wide: u32) -> (u32, u32) {
+    // Start, search and the like, and what is next to the clock.
+    let room = wide.saturating_sub(560) as usize / buttons.max(1);
+    let icons = wished.min((room as u32).saturating_sub(AIR.0)).max(wished.min(ICONS));
+    (icons, (room as u32).saturating_sub(icons).clamp(AIR.0, AIR.1))
 }
 
-#[repr(C)]
-struct Attribute {
-    kind: u32,
-    data: *mut Accent,
-    size: u32,
+fn fitting(style: Option<Style>, shapes: &[Shape]) -> Option<Style> {
+    let buttons = shapes.iter().filter(|s| s.part == Part::Button).count();
+    style.map(|s| {
+        let (icons, air) = fit(s.icons, buttons, bar::wide());
+        Style { icons, air, ..s }
+    })
 }
 
-/// Blur what is behind the taskbar windows, or stop doing so.
-fn blur(style: Option<&Style>) {
-    type Set = unsafe extern "system" fn(HWND, *mut Attribute) -> BOOL;
-    let argb = style.and_then(|s| u32::from_str_radix(s.color.get(1..)?, 16).ok());
-    unsafe {
-        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else { return };
-        // Not documented, and what Windows' own acrylic menus used.
-        let Some(set) = GetProcAddress(user32, PCSTR(c"SetWindowCompositionAttribute".as_ptr() as _)) else { return };
-        let set: Set = std::mem::transmute(set);
-        // Without any color Windows draws it black.
-        let color = argb.map(|c| (c & 0xff00_ff00 | (c & 0xff) << 16 | c >> 16 & 0xff).max(0x0100_0000));
-        for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
-            let mut last = None;
-            while let Ok(h) = FindWindowExW(None, last, class, None) {
-                last = Some(h);
-                let mut accent = Accent { state: if color.is_some() { 4 } else { 0 }, flags: 2, color: color.unwrap_or(0), animation: 0 };
-                let mut attribute = Attribute { kind: 19, data: &mut accent, size: size_of::<Accent>() as u32 };
-                let _ = set(h, &mut attribute);
-                if color.is_none() {
-                    // Has the taskbar set its own effects up again.
-                    let _ = PostMessageW(Some(h), WM_DWMCOMPOSITIONCHANGED, WPARAM(1), LPARAM(0));
-                }
-            }
+/// Give an element what the style wants for it, and what it had before to all
+/// else that was changed.
+fn dress(shape: &mut Shape, style: Option<&Style>) -> usize {
+    let Some(s) = service_() else { return 0 };
+    let mut wanted: Vec<(&'static str, Option<Handle>)> = Vec::new();
+    if let Some(style) = style.filter(|s| s.mode != "gone") {
+        let (m, r) = (style.margin, style.radius);
+        let double = |n: u32| make(&s, "Double", &n.to_string());
+        let (tall, big) = (style.height != HEIGHT, style.icons != ICONS);
+        // Explorer sets sizes of its own again and again. Limits win over them.
+        let wide = |n| [("MinWidth", double(n)), ("MaxWidth", double(n))];
+        let high = |n| [("MinHeight", double(n)), ("MaxHeight", double(n))];
+        match shape.part {
+            Part::Shape => wanted.push(("Opacity", double(0))),
+            Part::Panel => wanted.extend([
+                ("Background", brush(&s, style)),
+                ("Margin", make(&s, "Windows.UI.Xaml.Thickness", &format!("{},{},{},{}", m * 2, m / 2, m * 2, m / 2))),
+                ("CornerRadius", make(&s, "Windows.UI.Xaml.CornerRadius", &format!("{r},{r},{r},{r}"))),
+            ]),
+            Part::Frame | Part::Side if tall => wanted.extend(high(style.height)),
+            // As much air around the icon as Windows leaves.
+            Part::Button | Part::Inside if big => wanted.extend(wide(style.icons + style.air)),
+            Part::Icon if big => wanted.extend(wide(style.icons).into_iter().chain(high(style.icons))),
+            Part::Tray if style.height < HEIGHT => wanted.extend(high(style.height - 4)),
+            _ => {}
         }
     }
+    let done = undress(&s, shape, &wanted.iter().map(|w| w.0).collect::<Vec<_>>());
+    done + wanted.into_iter().filter(|(name, value)| set(&s, shape, name, *value).is_some()).count()
 }
 
-fn dress(shape: &mut Shape, style: &Style) -> usize {
-    let Some(s) = service_() else { return 0 };
-    if style.mode == "gone" {
-        return undress(shape);
-    }
-    let panel = shape.panel;
-    let mut put = |name, value| set(&s, shape, name, value).is_some() as usize;
-    if !panel {
-        return put("Opacity", make(&s, "Double", "0"));
-    }
-    let (m, r) = (style.margin, style.radius);
-    put("Background", brush(&s, style))
-        + put("Margin", make(&s, "Windows.UI.Xaml.Thickness", &format!("{},{},{},{}", m * 2, m / 2, m * 2, m / 2)))
-        + put("CornerRadius", make(&s, "Windows.UI.Xaml.CornerRadius", &format!("{r},{r},{r},{r}")))
-}
-
-fn undress(shape: &mut Shape) -> usize {
-    let Some(s) = service_() else { return 0 };
-    let done = shape.before.len();
-    for (name, old) in shape.before.drain() {
-        if let Some(i) = index(&s, shape.handle, name) {
+fn undress(s: &IVisualTreeService2, shape: &mut Shape, but: &[&str]) -> usize {
+    let old: Vec<_> = shape.before.keys().copied().filter(|k| !but.contains(k)).collect();
+    let done = old.len();
+    for name in old {
+        let old = shape.before.remove(name).unwrap_or(0);
+        if let Some(i) = index(s, shape.handle, name) {
             unsafe {
-                if old == 0 || s.SetProperty(shape.handle, old, i).is_err() {
+                if old == 0 || name.starts_with("M") && name != "Margin" || s.SetProperty(shape.handle, old, i).is_err() {
                     let _ = s.ClearProperty(shape.handle, i);
                 }
             }
@@ -411,7 +449,6 @@ fn undress(shape: &mut Shape) -> usize {
 /// How many properties changed.
 fn restyle(new: Option<Style>) -> usize {
     // Out of the state while XAML may call back into us.
-    let blurs = |s: &Option<Style>| s.as_ref().is_some_and(|s| s.mode == "blur");
     let Some((mut shapes, before)) = STATE.with(|s| {
         let mut s = s.try_borrow_mut().ok()?;
         if s.style == new {
@@ -426,14 +463,11 @@ fn restyle(new: Option<Style>) -> usize {
     if gone(&before) && !gone(&new) {
         back();
     }
-    if blurs(&new) || blurs(&before) {
-        blur(new.as_ref().filter(|s| s.mode == "blur"));
-    }
-    let done = shapes.iter_mut().map(|s| match &new {
-        Some(style) => dress(s, style),
-        None => undress(s),
-    });
-    let done = done.sum();
+    // The window first, or its inside is laid out for the old one.
+    let ours = new.as_ref().filter(|s| s.mode != "gone");
+    bar::shape(ours.map_or(HEIGHT, |s| s.height), ours.is_some_and(|s| s.quick));
+    let fitted = fitting(new.clone(), &shapes);
+    let done = shapes.iter_mut().map(|s| dress(s, fitted.as_ref())).sum();
     STATE.with(|s| {
         if let Ok(mut s) = s.try_borrow_mut() {
             let late = std::mem::replace(&mut s.shapes, shapes);
@@ -443,18 +477,51 @@ fn restyle(new: Option<Style>) -> usize {
     done
 }
 
+/// Explorer has laid its bar out anew, and may have given what is inside its
+/// own height back. Ours goes on once that is over; a few times only, should
+/// it insist.
+fn again() {
+    LEFT.with(|n| {
+        let window = STATE.with(|s| s.try_borrow().map_or(0, |s| s.window));
+        if n.get() > 0 && window != 0 {
+            n.set(n.get() - 1);
+            unsafe { SetTimer(Some(HWND(window as _)), 2, 120, None) };
+        }
+    });
+}
+
+/// There are more or fewer programs now; soon, as they often come together.
+fn crowd(window: isize) {
+    if window != 0 {
+        unsafe { SetTimer(Some(HWND(window as _)), 2, 120, None) };
+    }
+}
+
+fn sizes() {
+    let Some((mut shapes, style)) = STATE.with(|s| {
+        let mut s = s.try_borrow_mut().ok()?;
+        let style = s.style.clone().filter(|s| s.mode != "gone" && (s.height != HEIGHT || s.icons != ICONS))?;
+        Some((std::mem::take(&mut s.shapes), style))
+    }) else {
+        return;
+    };
+    let style = fitting(Some(style), &shapes);
+    for s in shapes.iter_mut().filter(|s| !matches!(s.part, Part::Shape | Part::Panel)) {
+        dress(s, style.as_ref());
+    }
+    STATE.with(|s| {
+        if let Ok(mut s) = s.try_borrow_mut() {
+            let late = std::mem::replace(&mut s.shapes, shapes);
+            s.shapes.extend(late);
+        }
+    });
+}
+
 /// Show the taskbar again that RustPaper hid.
 fn back() {
     unsafe {
-        // RustPaper has a window of that name too; only Explorer's counts.
-        let mut last = None;
-        while let Ok(bar) = FindWindowExW(None, last, w!("Shell_TrayWnd"), None) {
-            let mut process = 0;
-            GetWindowThreadProcessId(bar, Some(&mut process));
-            if process == windows::Win32::System::Threading::GetCurrentProcessId() {
-                let _ = ShowWindowAsync(bar, SW_SHOWNOACTIVATE);
-            }
-            last = Some(bar);
+        for h in bar::all() {
+            let _ = ShowWindowAsync(h, SW_SHOWNOACTIVATE);
         }
     }
 }
@@ -499,24 +566,32 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
             WM_APP => {
                 if let Some(style) = NEXT.with(|n| n.borrow_mut().take()) {
                     REFUSED.store(0, SeqCst);
+                    LEFT.set(6);
                     DONE.store(restyle(style) as u64, SeqCst);
+                    again();
                 }
                 LRESULT(0)
             }
             // How it went, for RustPaper's log.
             m if m == WM_APP + 1 => LRESULT(DONE.load(SeqCst) as isize),
             m if m == WM_APP + 2 => LRESULT(REFUSED.load(SeqCst) as isize),
+            WM_TIMER if wp.0 == 2 => {
+                let _ = KillTimer(Some(hwnd), 2);
+                sizes();
+                LRESULT(0)
+            }
             // RustPaper crashed or was stopped.
             WM_TIMER => {
+                LEFT.set((LEFT.get() + 1).min(6));
                 let owner = STATE.with(|s| s.try_borrow().map_or(0, |s| s.owner));
                 if owner != 0 && !IsWindow(Some(HWND(owner as _))).as_bool() {
                     let _ = KillTimer(Some(hwnd), 1);
                     restyle(None);
                 }
-                // Windows takes the blur off now and then, and monitors come.
+                // Monitors come and go.
                 let style = STATE.with(|s| s.try_borrow().ok().and_then(|s| s.style.clone()));
-                if let Some(s) = style.filter(|s| s.mode == "blur") {
-                    blur(Some(&s));
+                if let Some(s) = style.filter(|s| s.mode != "gone") {
+                    bar::shape(s.height, s.quick);
                 }
                 LRESULT(0)
             }
@@ -531,11 +606,21 @@ mod tests {
 
     #[test]
     fn reads_styles() {
-        let s = Style::parse("blur;#80102030;8;99").unwrap();
-        assert_eq!((s.mode.as_str(), s.margin, s.radius), ("blur", 8, 40));
-        for bad in ["off", "", "blur;#fff;1;1", "paint;#80102030;8;8", "blur;#80102030;x;8", "tint;#8010203\u{e9};1;1"] {
+        let s = Style::parse("tint;#80102030;8;99;36;48;1").unwrap();
+        assert_eq!((s.mode.as_str(), s.margin, s.radius), ("tint", 8, 40));
+        // An icon always fits into its bar.
+        assert_eq!((s.height, s.icons, s.quick), (36, 28, true));
+        for bad in ["off", "", "tint;#fff;1;1;48;24;1", "paint;#80102030;8;8;48;24;1", "tint;#80102030;x;8;48;24;1", "tint;#8010203\u{e9};1;1;48;24;1", "tint;#80102030;8;8"] {
             assert!(Style::parse(bad).is_none(), "{bad}");
         }
+    }
+
+    #[test]
+    fn all_icons_fit() {
+        assert_eq!((fit(36, 10, 1920), fit(18, 200, 1920)), ((36, 20), (18, 8)));
+        let (icons, air) = fit(36, 30, 1920);
+        assert!(icons == 36 && 30 * (icons + air) <= 1920 - 560);
+        assert!(fit(48, 30, 1920).0 < 48);
     }
 
     #[test]
