@@ -1,6 +1,6 @@
 [package]
 name = "rustpaper-taskbar"
-version = "0.15.0"
+version = "0.15.1"
 edition = "2024"
 description = "The part of RustPaper that runs inside Explorer and restyles the taskbar."
 license = "MIT"

@@ -589,7 +589,17 @@ impl Shell {
     /// The window in use went somewhere, perhaps by being maximized.
     fn moved(&mut self, h: isize) {
         let hwnd = HWND(h as _);
-        let Some(t) = self.windows.get(&h).filter(|_| self.wish.windows.animate && !genie::moving(h)) else { return };
+        if genie::moving(h) {
+            // Sent there by tiling: the next move begins here.
+            if let Some(now) = genie::place(hwnd)
+                && genie::was_sent(h, now.all)
+                && let Some(t) = self.windows.get_mut(&h)
+            {
+                t.place = Some(now);
+            }
+            return;
+        }
+        let Some(t) = self.windows.get(&h).filter(|_| self.wish.windows.animate) else { return };
         let Some(now) = genie::place(hwnd) else { return };
         // Maximized, restored or snapped: suddenly another size. Whether it is
         // maximized is only known some time after this.
@@ -701,7 +711,9 @@ impl Shell {
         }
         self.unhover();
         let t = self.windows.get_mut(&h).unwrap();
-        let Some(place) = t.place else { return false };
+        // Asked again: what is known may be from before it was moved.
+        let Some(place) = genie::place(hwnd) else { return false };
+        t.place = Some(place);
         self.hovered = h;
         quiet(hwnd, t, true);
         // Not where the window is round, or lets others through.

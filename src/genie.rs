@@ -232,6 +232,10 @@ fn run(jobs: Receiver<Order>) -> Result<()> {
                 let began = Instant::now();
                 let count = all.len();
                 let windows: Vec<isize> = all.iter().map(|s| s.window).collect();
+                // What waits behind one of them would stay where it was.
+                if shop.behind.as_ref().is_some_and(|b| windows.contains(&(b.0.0 as isize))) {
+                    shop.away();
+                }
                 match shop.shift(all, speed, &mut acts) {
                     Ok(()) => log::debug!("{count} windows move after {:?}", began.elapsed()),
                     Err(e) => log::debug!("windows change places: {e:#}"),

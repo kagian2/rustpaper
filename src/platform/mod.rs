@@ -244,7 +244,12 @@ pub fn game_in_front() -> bool {
         }
         let m = monitor_at((r.left + r.right) / 2, (r.top + r.bottom) / 2);
         let fills = r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom;
-        fills && !matches!(class_name(fg).as_str(), "Progman" | "WorkerW")
+        let mut process = 0;
+        // The overview fills the screen too, and closes with the key that opened it.
+        fills && !matches!(class_name(fg).as_str(), "Progman" | "WorkerW") && {
+            GetWindowThreadProcessId(fg, Some(&mut process));
+            process != std::process::id()
+        }
     }
 }
 

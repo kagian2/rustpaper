@@ -84,6 +84,8 @@ fn wake() {
 
 /// Space around everything and between windows, and the line with a name.
 const EDGE: f32 = 48.0;
+/// Above and below, where the island and the dock are.
+const ENDS: f32 = 92.0;
 const GAP: f32 = 28.0;
 const NAME: f32 = 34.0;
 
@@ -94,7 +96,7 @@ type Spot = [f32; 4];
 /// roughly where they are to each other: what is left stays left.
 fn spread(windows: &[Spot], (w, h): (f32, f32), k: f32) -> Vec<Spot> {
     let n = windows.len();
-    let (edge, gap, name) = (EDGE * k, GAP * k, NAME * k);
+    let (edge, ends, gap, name) = (EDGE * k, ENDS * k, GAP * k, NAME * k);
     let mut best: (f32, Vec<Vec<usize>>) = (0.0, Vec::new());
     let mut down: Vec<usize> = (0..n).collect();
     down.sort_by(|a, b| (windows[*a][1] + windows[*a][3] / 2.0).total_cmp(&(windows[*b][1] + windows[*b][3] / 2.0)));
@@ -115,7 +117,7 @@ fn spread(windows: &[Spot], (w, h): (f32, f32), k: f32) -> Vec<Spot> {
             (w - 2.0 * edge - (r.len() - 1) as f32 * gap) / sum.max(1.0)
         });
         let tall: f32 = rows.iter().map(|r| r.iter().map(|i| windows[*i][3]).fold(0.0, f32::max)).sum();
-        let along = (h - 2.0 * edge - (count - 1) as f32 * gap - count as f32 * name) / tall.max(1.0);
+        let along = (h - 2.0 * ends - (count - 1) as f32 * gap - count as f32 * name) / tall.max(1.0);
         let scale = across.fold(along, f32::min).min(0.92);
         if scale > best.0 {
             best = (scale, rows);
