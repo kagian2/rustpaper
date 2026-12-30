@@ -30,6 +30,7 @@ struct Pack {
 static PACKS: LazyLock<Vec<Pack>> =
     LazyLock::new(|| serde_json::from_str(include_str!("../library/interactive.json")).expect("built-in list"));
 static RUNNING: AtomicBool = AtomicBool::new(false);
+static STOP: AtomicBool = AtomicBool::new(false);
 static GOT: AtomicU64 = AtomicU64::new(0);
 static ERROR: Mutex<String> = Mutex::new(String::new());
 
@@ -86,14 +87,23 @@ pub fn progress() -> Progress {
     }
 }
 
+/// The one on its way is still finished, they are small.
+pub fn stop() {
+    STOP.store(true, SeqCst);
+}
+
 /// Fetch what is missing, in the background.
 pub fn download() {
     if RUNNING.swap(true, SeqCst) {
         return;
     }
+    STOP.store(false, SeqCst);
     ERROR.lock().unwrap().clear();
     std::thread::spawn(|| {
         for p in PACKS.iter() {
+            if STOP.load(SeqCst) {
+                break;
+            }
             if wallpapers(p).is_empty()
                 && let Err(e) = fetch(p)
             {

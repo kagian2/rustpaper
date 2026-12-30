@@ -36,7 +36,7 @@ use crate::{
     platform,
     popup::inside,
     switcher::{self, round, title, view},
-    tap,
+    tap, theme,
     tile::Way,
 };
 
@@ -328,8 +328,11 @@ impl Board {
         let k = self.scale;
         let (w, h) = wide(self.area);
         let all = rect(0.0, 0.0, w / k, h / k);
+        // Names lie on the wallpaper, made darker, whatever the theme.
+        let dark = D2D1_COLOR_F { r: 0.06, g: 0.06, b: 0.07, a: 1.0 };
+        let skin = theme::skin(dark).over(dark);
         c.frame(|| {
-            c.pill(all, 0.0, D2D1_COLOR_F { r: 0.06, g: 0.06, b: 0.07, a: 1.0 })?;
+            c.pill(all, 0.0, dark)?;
             if let Some(b) = &self.behind {
                 // Cut to the shape of the monitor, as the wallpaper is.
                 let size = unsafe { b.GetSize() };
@@ -345,7 +348,7 @@ impl Board {
                 let [x, y, w, h] = i.cell.map(|v| v / k);
                 let on = chosen == Some(i.window);
                 if on {
-                    c.outline(rect(x - 5.0, y - 5.0, w + 10.0, h + 10.0), 13.0, 3.0, faded(WHITE, 0.92))?;
+                    c.outline(rect(x - 5.0, y - 5.0, w + 10.0, h + 10.0), 13.0, 3.0, skin.ring(0.92))?;
                 }
                 let top = y - NAME;
                 let mut left = x + 2.0;
@@ -365,10 +368,11 @@ impl Board {
                 }
                 if here.is_some() || on {
                     let r = cross(i.cell.map(|v| v / k));
-                    if here.is_some_and(|o| o.1) {
-                        c.pill(r, 7.0, D2D1_COLOR_F { r: 0.77, g: 0.17, b: 0.11, a: 1.0 })?;
+                    let closing = here.is_some_and(|o| o.1);
+                    if closing {
+                        c.pill(r, 7.0, skin.bad)?;
                     }
-                    c.glyph('\u{E8BB}', 9.0, r, faded(WHITE, 0.95))?;
+                    c.glyph('\u{E8BB}', 9.0, r, faded(if closing { skin.on(skin.bad) } else { WHITE }, 0.95))?;
                 }
             }
             Ok(())

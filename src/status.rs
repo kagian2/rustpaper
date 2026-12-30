@@ -3,11 +3,13 @@
 use windows::{
     Networking::Connectivity::NetworkInformation,
     Win32::{
+        Foundation::{HWND, LPARAM, PROPERTYKEY},
+        UI::WindowsAndMessaging::{EnumWindows, GW_OWNER, GetWindow, IsWindowVisible},
         Media::Audio::{Endpoints::IAudioEndpointVolume, *},
         System::{Com::*, Power::*, Threading::*},
     },
 };
-use windows_core::{Interface, PWSTR};
+use windows_core::{BOOL, Interface, PWSTR};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Net {
@@ -72,6 +74,100 @@ pub struct Voice {
 
 const SYSTEM: &str = "system";
 
+/// A device for sound, and whether it is the one in use.
+#[derive(Clone, PartialEq, Debug)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub on: bool,
+}
+
+/// Where sound comes from, or where it goes.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Way {
+    In,
+    Out,
+}
+
+impl Way {
+    fn flow(self) -> EDataFlow {
+        if self == Self::In { eCapture } else { eRender }
+    }
+}
+
+const NAME: PROPERTYKEY = PROPERTYKEY { fmtid: windows_core::GUID::from_u128(0xa45c254e_df1c_4efd_8020_67d146a850e0), pid: 14 };
+
+pub fn devices(way: Way) -> Vec<Device> {
+    (|| -> windows_core::Result<Vec<Device>> {
+        unsafe {
+            let all: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+            let id = |d: &IMMDevice| -> windows_core::Result<String> {
+                let p = d.GetId()?;
+                let id = p.to_string().unwrap_or_default();
+                CoTaskMemFree(Some(p.0 as _));
+                Ok(id)
+            };
+            let used = all.GetDefaultAudioEndpoint(way.flow(), eConsole).and_then(|d| id(&d)).unwrap_or_default();
+            let list = all.EnumAudioEndpoints(way.flow(), DEVICE_STATE_ACTIVE)?;
+            let mut found = Vec::new();
+            for i in 0..list.GetCount()? {
+                let Ok(d) = list.Item(i) else { continue };
+                let Ok(id) = id(&d) else { continue };
+                let name = d.OpenPropertyStore(STGM_READ).and_then(|s| s.GetValue(&NAME)).map(|v| v.to_string()).unwrap_or_default();
+                found.push(Device { on: id == used, name: if name.is_empty() { "Unnamed".into() } else { name }, id });
+            }
+            Ok(found)
+        }
+    })()
+    .unwrap_or_default()
+}
+
+/// The one way there is to choose the device that programs use. It is what
+/// Windows' own settings call, and nowhere described; the first ten are never
+/// called here.
+#[windows_core::interface("f8679f50-850a-41cf-9c72-430f290290c8")]
+unsafe trait IPolicyConfig: windows_core::IUnknown {
+    fn a(&self) -> windows_core::HRESULT;
+    fn b(&self) -> windows_core::HRESULT;
+    fn c(&self) -> windows_core::HRESULT;
+    fn d(&self) -> windows_core::HRESULT;
+    fn e(&self) -> windows_core::HRESULT;
+    fn f(&self) -> windows_core::HRESULT;
+    fn g(&self) -> windows_core::HRESULT;
+    fn h(&self) -> windows_core::HRESULT;
+    fn i(&self) -> windows_core::HRESULT;
+    fn j(&self) -> windows_core::HRESULT;
+    fn set_default_endpoint(&self, id: windows_core::PCWSTR, role: i32) -> windows_core::HRESULT;
+}
+
+/// Use this device from now on, for calls too.
+pub fn choose(id: &str) -> windows_core::Result<()> {
+    unsafe {
+        let p: IPolicyConfig = CoCreateInstance(&windows_core::GUID::from_u128(0x870af99c_171d_4f9e_af0d_e63df40c2bc9), None, CLSCTX_ALL)?;
+        let id = windows_core::HSTRING::from(id);
+        for role in [eConsole, eMultimedia, eCommunications] {
+            p.set_default_endpoint(windows_core::PCWSTR(id.as_ptr()), role.0).ok()?;
+        }
+    }
+    Ok(())
+}
+
+fn microphone() -> windows_core::Result<IAudioEndpointVolume> {
+    unsafe {
+        let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+        devices.GetDefaultAudioEndpoint(eCapture, eConsole)?.Activate(CLSCTX_ALL, None)
+    }
+}
+
+/// How loud the microphone in use is, in percent.
+pub fn mic_level() -> Option<u32> {
+    unsafe { microphone().and_then(|m| m.GetMasterVolumeLevelScalar()).ok().map(|v| (v * 100.0).round() as u32) }
+}
+
+pub fn set_mic_level(to: u32) -> windows_core::Result<()> {
+    unsafe { microphone()?.SetMasterVolumeLevelScalar(to.min(100) as f32 / 100.0, &crate::volume::OURS) }
+}
+
 /// What one does to a voice.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Tune {
@@ -128,6 +224,28 @@ fn streams() -> windows_core::Result<Vec<(String, ISimpleAudioVolume)>> {
     Ok(all)
 }
 
+/// Many games and programs run inside one of these, whose name says nothing.
+/// The title of their window does.
+fn what_runs(stem: &str, file: &str) -> Option<String> {
+    let host = ["java", "javaw", "python", "pythonw", "electron", "wscript", "applicationframehost"];
+    if !host.iter().any(|h| h.eq_ignore_ascii_case(stem)) {
+        return None;
+    }
+    unsafe extern "system" fn each(h: HWND, out: LPARAM) -> BOOL {
+        unsafe {
+            if IsWindowVisible(h).as_bool() && GetWindow(h, GW_OWNER).map_or(true, |o| o.is_invalid()) {
+                (*(out.0 as *mut Vec<HWND>)).push(h);
+            }
+        }
+        true.into()
+    }
+    // Those on other desktops too.
+    let mut all: Vec<HWND> = Vec::new();
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(&mut all as *mut _ as isize)) };
+    let mut titles = all.into_iter().map(|w| (w, crate::switcher::title(w))).filter(|(_, t)| !t.is_empty());
+    titles.find(|(w, _)| crate::icons::program(*w).is_some_and(|p| p.to_lowercase() == file)).map(|t| t.1)
+}
+
 /// The speakers, and then all programs with sound.
 pub fn voices() -> Vec<Voice> {
     (|| -> windows_core::Result<Vec<Voice>> {
@@ -145,7 +263,15 @@ pub fn voices() -> Vec<Voice> {
                 }
                 let stem = file.rsplit('\\').next().unwrap_or(&file);
                 let stem = stem.strip_suffix(".exe").unwrap_or(stem);
-                let name = if low == SYSTEM { "System sounds".into() } else { stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect() };
+                let name = if low == SYSTEM {
+                    "System sounds".into()
+                } else if stem.eq_ignore_ascii_case("rustpaper") {
+                    "Wallpapers".into()
+                } else if let Some(title) = what_runs(stem, &low) {
+                    title
+                } else {
+                    stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect()
+                };
                 all.push(Voice { name, file: low, icon: file, volume: percent(v.GetMasterVolume()?), quiet: v.GetMute()?.as_bool() });
             }
         }
@@ -165,8 +291,8 @@ pub fn tune(files: &[String], how: Tune) -> Option<u32> {
             if files.iter().any(String::is_empty) {
                 let s = speakers()?;
                 let (to, quiet) = how.on(s.GetMasterVolumeLevelScalar()?, s.GetMute()?.as_bool());
-                s.SetMasterVolumeLevelScalar(to, std::ptr::null())?;
-                s.SetMute(quiet, std::ptr::null())?;
+                s.SetMasterVolumeLevelScalar(to, &crate::volume::OURS)?;
+                s.SetMute(quiet, &crate::volume::OURS)?;
                 return Ok(Some((to * 100.0).round() as u32));
             }
             let mut to = None;

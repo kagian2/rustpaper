@@ -5,14 +5,14 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 
 use crate::{
     island::Spring,
-    paint::{Align, Canvas, WHITE, faded, rect},
+    paint::{Align, Canvas, rect},
+    theme::Skin,
 };
 
 const ROW: f32 = 36.0;
 const EDGE: f32 = 6.0;
 /// The line that says what a menu belongs to.
 pub const HEAD: f32 = 42.0;
-const INK: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.135, g: 0.135, b: 0.145, a: 1.0 };
 
 pub struct Row<T> {
     pub what: T,
@@ -72,26 +72,26 @@ impl<T> Popup<T> {
     }
 
     /// `icon` draws that of a program.
-    pub fn draw(&self, c: &Canvas, chosen: Option<usize>, pressed: bool, icon: impl FnOnce(&str, D2D_RECT_F) -> Result<()>) -> Result<()> {
+    pub fn draw(&self, c: &Canvas, skin: &Skin, chosen: Option<usize>, pressed: bool, icon: impl FnOnce(&str, D2D_RECT_F) -> Result<()>) -> Result<()> {
         if self.seen.at < 0.01 {
             return Ok(());
         }
         c.veil((self.seen.at * 1.8).min(1.0), (1.0 - self.seen.at) * 6.0, || {
-            c.pill(self.place, 12.0, INK)?;
-            c.outline(self.place, 12.0, 1.0, faded(WHITE, 0.1))?;
+            c.pill(self.place, 12.0, skin.raised)?;
+            c.outline(self.place, 12.0, 1.0, skin.mark(0.1))?;
             if let Some((name, id)) = &self.head {
                 let p = self.place;
                 icon(id, rect(p.left + EDGE + 9.0, p.top + EDGE + 8.0, 22.0, 22.0))?;
-                c.line(name, 13.0, 600, Align::Left, rect(p.left + EDGE + 40.0, p.top + EDGE, p.right - p.left - 58.0, 38.0), faded(WHITE, 0.96))?;
-                c.pill(rect(p.left + EDGE + 4.0, p.top + EDGE + 38.0, p.right - p.left - 20.0, 1.0), 0.0, faded(WHITE, 0.08))?;
+                c.line(name, 13.0, 600, Align::Left, rect(p.left + EDGE + 40.0, p.top + EDGE, p.right - p.left - 58.0, 38.0), skin.ink(0.96))?;
+                c.pill(rect(p.left + EDGE + 4.0, p.top + EDGE + 38.0, p.right - p.left - 20.0, 1.0), 0.0, skin.mark(0.08))?;
             }
             for (i, row) in self.rows.iter().enumerate() {
                 let r = self.row(i);
                 let on = chosen == Some(i);
                 if on {
-                    c.pill(r, 8.0, faded(WHITE, if pressed { 0.13 } else { 0.08 }))?;
+                    c.pill(r, 8.0, skin.mark(if pressed { 0.13 } else { 0.08 }))?;
                 }
-                let ink = faded(WHITE, if on { 1.0 } else { 0.84 });
+                let ink = skin.ink(if on { 1.0 } else { 0.84 });
                 c.glyph(row.icon, 14.0, rect(r.left + 10.0, r.top, 20.0, ROW), ink)?;
                 c.line(&row.text, 13.0, 400, Align::Left, rect(r.left + 40.0, r.top, r.right - r.left - 46.0, ROW), ink)?;
             }

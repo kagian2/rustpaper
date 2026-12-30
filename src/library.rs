@@ -334,7 +334,7 @@ pub fn unpack(url: &str, sha256: &str, to: &Path, mut each: impl FnMut(u64)) -> 
     drop(f);
     ensure!(hash == sha256, "the download was damaged");
     // Part of Windows since 10; by full path, so nothing else can pose as it.
-    let tar = PathBuf::from(std::env::var_os("SystemRoot").context("no SystemRoot")?).join(r"System32\tar.exe");
+    let tar = crate::admin::system("tar.exe");
     let done = crate::render::mpv::quiet(&tar).arg("-xf").arg(&zip).arg("-C").arg(to).status()?;
     ensure!(done.success(), "the archive could not be unpacked");
     Ok(std::fs::remove_file(zip)?)

@@ -28,11 +28,11 @@ use windows_core::{HSTRING, Interface, PCWSTR, w};
 use crate::{
     cmd::{self, Cmd},
     config::Keys,
-    crisp,
+    crisp, guard,
     keys, picker,
     platform::{self, Stir, wide},
     render::web,
-    shell, shop,
+    shell, shop, tap, theme,
     thumbs,
 };
 
@@ -50,8 +50,10 @@ static OPEN: AtomicBool = AtomicBool::new(false);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static STATE: Mutex<String> = Mutex::new(String::new());
 static SHOP_TAG: Mutex<String> = Mutex::new(String::new());
-static KEYS: Mutex<Option<Keys>> = Mutex::new(None);
-static TAKEN: Mutex<Vec<&str>> = Mutex::new(Vec::new());
+/// The shortcuts, and those of single sounds with their names.
+type All = (Keys, Vec<(String, String)>);
+static KEYS: Mutex<Option<All>> = Mutex::new(None);
+static TAKEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
 static AWAY: AtomicBool = AtomicBool::new(false);
 
 struct Settings {
@@ -64,7 +66,7 @@ struct Settings {
 
 thread_local! {
     static SETTINGS: RefCell<Option<Settings>> = const { RefCell::new(None) };
-    static IN_USE: RefCell<Option<Keys>> = const { RefCell::new(None) };
+    static IN_USE: RefCell<Option<All>> = const { RefCell::new(None) };
     static TASKBAR_CREATED: u32 = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
 }
 
@@ -82,13 +84,49 @@ pub fn set_paused(on: bool) {
     }
 }
 
+/// The page may show something else than what is, so tell it all again.
+static RESEND: AtomicBool = AtomicBool::new(false);
+
+/// Windows is asking the user about the helper.
+static ASKING: AtomicBool = AtomicBool::new(false);
+/// The page waits for keys that become a shortcut, so ours must not act.
+static RECORDING: AtomicBool = AtomicBool::new(false);
+/// What the settings window remembers for the next time: its size, and
+/// whatever its page keeps. Loaded when first needed.
+static MEMORY: Mutex<Option<Value>> = Mutex::new(None);
+
+pub fn asking() -> bool {
+    ASKING.load(SeqCst)
+}
+
+pub fn memory() -> Value {
+    let read = || {
+        let text = std::fs::read_to_string(memory_file()).ok()?;
+        serde_json::from_str(&text).ok().filter(Value::is_object)
+    };
+    MEMORY.lock().unwrap().get_or_insert_with(|| read().unwrap_or_else(|| serde_json::json!({}))).clone()
+}
+
+fn memory_file() -> std::path::PathBuf {
+    crate::config::local_dir().join("window.json")
+}
+
+fn remember(key: &str, value: Value) {
+    let mut all = memory();
+    all[key] = value;
+    if let Err(e) = std::fs::write(memory_file(), all.to_string()) {
+        log::warn!("settings window: {e}");
+    }
+    *MEMORY.lock().unwrap() = Some(all);
+}
+
 /// Locked, or the display is off.
 pub fn away() -> bool {
     AWAY.load(SeqCst)
 }
 
-pub fn set_keys(k: &Keys) {
-    let new = Some(k.clone());
+pub fn set_keys(k: &Keys, sounds: Vec<(String, String)>) {
+    let new = Some((k.clone(), sounds));
     let mut now = KEYS.lock().unwrap();
     if *now != new {
         *now = new;
@@ -97,7 +135,7 @@ pub fn set_keys(k: &Keys) {
 }
 
 /// Which shortcuts another program already uses.
-pub fn taken_keys() -> Vec<&'static str> {
+pub fn taken_keys() -> Vec<String> {
     TAKEN.lock().unwrap().clone()
 }
 
@@ -109,15 +147,40 @@ fn tell(message: u32) {
 
 /// Take the shortcuts.
 fn use_keys(hwnd: HWND) {
+    if RECORDING.load(SeqCst) {
+        return;
+    }
     let Some(k) = KEYS.lock().unwrap().clone() else { return };
     if IN_USE.replace(Some(k.clone())).as_ref() != Some(&k) {
         register(hwnd, &k);
     }
 }
 
-fn register(hwnd: HWND, k: &Keys) {
+/// Let go of the shortcuts while the page waits for one, or take them again.
+fn record(on: bool) {
+    if RECORDING.swap(on, SeqCst) == on {
+        return;
+    }
+    if let Some(k) = IN_USE.take().filter(|_| on) {
+        for (i, ..) in list(&k) {
+            unsafe {
+                let _ = UnregisterHotKey(Some(control()), i as i32);
+            }
+        }
+    }
+    if !on {
+        tell(WM_KEYS);
+    }
+}
+
+/// Of the first sound; the others follow.
+const SOUNDS: usize = 100;
+
+fn register(hwnd: HWND, k: &All) {
     let mut taken = Vec::new();
-    for (i, (name, text)) in list(k).into_iter().enumerate() {
+    // There may have been more sounds before.
+    (SOUNDS..SOUNDS + 200).for_each(|i| drop(unsafe { UnregisterHotKey(Some(hwnd), i as i32) }));
+    for (i, name, text) in list(k) {
         unsafe {
             let _ = UnregisterHotKey(Some(hwnd), i as i32);
             if let Some((mods, vk)) = keys::parse(text)
@@ -131,8 +194,11 @@ fn register(hwnd: HWND, k: &Keys) {
     *TAKEN.lock().unwrap() = taken;
 }
 
-fn list(k: &Keys) -> [(&'static str, &str); 6] {
-    [("next", &k.next), ("previous", &k.previous), ("pause", &k.pause), ("mute", &k.mute), ("favorite", &k.favorite), ("pick", &k.pick)]
+fn list((k, sounds): &All) -> Vec<(usize, String, &str)> {
+    let ours = [("next", &k.next), ("previous", &k.previous), ("pause", &k.pause), ("mute", &k.mute), ("favorite", &k.favorite), ("pick", &k.pick),
+        ("top", &k.top), ("scratch", &k.scratch), ("mic", &k.mic), ("quick", &k.quick), ("wheel", &k.wheel), ("board", &k.board), ("replay", &k.replay)];
+    let ours = ours.into_iter().enumerate().map(|(i, (name, text))| (i, name.to_string(), text.as_str()));
+    ours.chain(sounds.iter().take(200).enumerate().map(|(i, (name, text))| (SOUNDS + i, format!("sound:{name}"), text.as_str()))).collect()
 }
 
 /// Give the settings window new contents. Callable from any thread.
@@ -185,6 +251,7 @@ fn run(open_settings: bool) -> Result<()> {
             WS_EX_TOOLWINDOW, CONTROL_CLASS, w!("RustPaper"), WS_POPUP, 0, 0, 0, 0, None, None, Some(instance), None,
         )?;
         CONTROL.store(hwnd.0 as isize, SeqCst);
+        guard::mark();
         tray(NIM_ADD);
         // Settings may have arrived before there was a window.
         tell(WM_KEYS);
@@ -239,8 +306,11 @@ fn tray(action: NOTIFY_ICON_MESSAGE) {
 }
 
 unsafe extern "system" fn window_moved(
-    _: HWINEVENTHOOK, event: u32, _: HWND, _: i32, _: i32, _: u32, _: u32,
+    _: HWINEVENTHOOK, event: u32, window: HWND, _: i32, _: i32, _: u32, _: u32,
 ) {
+    if event == EVENT_SYSTEM_FOREGROUND {
+        tap::fronted(window);
+    }
     platform::stirred(match event {
         EVENT_SYSTEM_MOVESIZESTART => Stir::Held,
         EVENT_SYSTEM_MOVESIZEEND => Stir::LetGo,
@@ -261,7 +331,7 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             WM_STATE => SETTINGS.with_borrow_mut(|s| {
                 // The page works through all of it each time.
                 let state = STATE.lock().unwrap();
-                if let Some(s) = s.as_mut().filter(|s| s.shown != *state) {
+                if let Some(s) = s.as_mut().filter(|s| RESEND.swap(false, SeqCst) || s.shown != *state) {
                     let _ = s.view.PostWebMessageAsJson(&HSTRING::from(state.as_str()));
                     s.shown.clone_from(&state);
                 }
@@ -279,6 +349,7 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 }
             }
             WM_KEYS => use_keys(hwnd),
+            guard::WM_SAID => guard::said(wp.0),
             WM_HOTKEY => match wp.0 {
                 0 => cmd::send(Cmd::Step { back: false, at: None }),
                 1 => cmd::send(Cmd::Step { back: true, at: None }),
@@ -286,6 +357,19 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 3 => cmd::send(Cmd::Mute),
                 4 => cmd::send(Cmd::Like),
                 5 => picker::command("open"),
+                6 => shell::keep_on_top(),
+                7 => crate::scratch::toggle(),
+                8 => crate::volume::toggle_mic(),
+                9 => crate::quick::toggle(),
+                10 => crate::wheel::open(),
+                11 => crate::board::open(),
+                12 => crate::replay::save(),
+                i if i >= SOUNDS => {
+                    let name = IN_USE.with_borrow(|k| k.as_ref().and_then(|k| k.1.get(i - SOUNDS)).map(|s| s.0.clone()));
+                    if let Some(name) = name {
+                        crate::board::play(&name);
+                    }
+                }
                 _ => {}
             },
             WM_COPYDATA => {
@@ -300,6 +384,13 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                         let _ = PostMessageW(Some(hwnd), WM_TRAY, WPARAM(0), LPARAM(WM_LBUTTONUP as isize));
                     }
                     None if words == ["start"] => crate::start::toggle(),
+                    None if words == ["top"] => shell::keep_on_top(),
+                    None if words == ["quick"] => crate::quick::toggle(),
+                    None if words == ["wheel"] => crate::wheel::open(),
+                    None if words == ["snip"] => crate::snip::open(),
+                    None if words == ["board"] => crate::board::open(),
+                    None if words == ["replay"] => crate::replay::save(),
+                    None if words == ["scratch"] => crate::scratch::toggle(),
                     None if words == ["overview"] && crate::overview::on() => crate::overview::toggle(),
                     None if words == ["clipboard"] && crate::clips::on() => crate::start::clips(),
                     None if words[0] == "tile" && crate::tile::on() => match crate::tile::parse(&words[1..]) {
@@ -390,10 +481,49 @@ fn show_settings() {
     }
 }
 
+/// As large as it was the last time, if that still fits on the screen.
+fn window_size(dpi: i32) -> (i32, i32) {
+    let last = memory();
+    let mut room = RECT::default();
+    let _ = unsafe { SystemParametersInfoW(SPI_GETWORKAREA, 0, Some(&mut room as *mut _ as _), Default::default()) };
+    let side = |key: &str, usual: i64, least: i32, most: i32| {
+        let wanted = last["size"][key].as_i64().unwrap_or(usual).clamp(0, 10_000) as i32 * dpi / 96;
+        wanted.min(if most > 0 { most } else { i32::MAX }).max(least * dpi / 96)
+    };
+    (side("w", 1120, 760, room.right - room.left), side("h", 760, 520, room.bottom - room.top))
+}
+
+fn remember_size(hwnd: HWND) {
+    unsafe {
+        // The normal size, also while it is maximized or minimized.
+        let mut place = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+        if GetWindowPlacement(hwnd, &mut place).is_ok() {
+            let (r, dpi) = (place.rcNormalPosition, GetDpiForWindow(hwnd).max(96) as i32);
+            remember("size", serde_json::json!({ "w": (r.right - r.left) * 96 / dpi, "h": (r.bottom - r.top) * 96 / dpi }));
+        }
+    }
+}
+
+/// Before the page is there, and where it is not yet when the window grows.
+fn behind(hwnd: HWND, page: Option<&ICoreWebView2Controller>) {
+    let [r, g, b] = theme::base().unwrap_or([0x14, 0x14, 0x15]);
+    let dark = !theme::base().is_some_and(theme::is_light) as i32;
+    unsafe {
+        let brush = CreateSolidBrush(COLORREF(crate::colors::bgr([r, g, b])));
+        let old = SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, brush.0 as isize);
+        let _ = DeleteObject(HGDIOBJ(old as _));
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
+        if let Some(c) = page.and_then(|p| p.cast::<ICoreWebView2Controller2>().ok()) {
+            let _ = c.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR { A: 255, R: r, G: g, B: b });
+        }
+    }
+}
+
 fn open_settings() -> Result<()> {
     unsafe {
         let instance = GetModuleHandleW(None)?.into();
         let dpi = GetDpiForSystem() as i32;
+        let size = window_size(dpi);
         let hwnd = CreateWindowExW(
             WINDOW_EX_STYLE(0),
             w!("RustPaperSettings"),
@@ -401,22 +531,19 @@ fn open_settings() -> Result<()> {
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            1120 * dpi / 96,
-            760 * dpi / 96,
+            size.0,
+            size.1,
             None,
             None,
             Some(instance),
             None,
         )?;
-        let dark = 1i32;
-        let _ = DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4);
+        behind(hwnd, None);
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let opened = (|| {
             let controller = web::controller(&web::environment("settings")?, hwnd)?;
-            controller.cast::<ICoreWebView2Controller2>()?.SetDefaultBackgroundColor(COREWEBVIEW2_COLOR {
-                A: 255, R: 0x14, G: 0x14, B: 0x15,
-            })?;
+            behind(hwnd, Some(&controller));
             let view = controller.CoreWebView2()?;
             web::lock_down(&view)?;
             std::fs::create_dir_all(thumbs::dir()).context("creating the preview folder")?;
@@ -462,7 +589,18 @@ fn from_page(message: &str) -> Result<()> {
         "remove" => Cmd::Remove(text("source")?),
         "import" => Cmd::Import,
         "download" => Cmd::Download(m["on"] == true),
-        "change" => Cmd::Change(text("section")?, text("key")?, m["value"].clone()),
+        "change" => {
+            let (section, key, value) = (text("section")?, text("key").unwrap_or_default(), m["value"].clone());
+            if m["save"] == false { Cmd::Slide(section, key, value) } else { Cmd::Change(section, key, value) }
+        }
+        "record" => {
+            record(m["on"] == true);
+            return Ok(());
+        }
+        "remember" => {
+            remember("page", m["value"].clone());
+            return Ok(());
+        }
         "adjust" => Cmd::Adjust {
             source: text("source")?,
             adjust: serde_json::from_value(m["adjust"].clone()).context("bad adjustment")?,
@@ -473,17 +611,38 @@ fn from_page(message: &str) -> Result<()> {
             change: m["name"].as_str().map(|n| (n.to_string(), m["value"].clone())).filter(|c| !c.1.is_null()),
             save: m["save"] == true,
         },
-        "extras" => Cmd::Extras,
+        "extras" => Cmd::Extras(m["on"] != false),
+        "profile-save" => Cmd::Profile { name: text("name")?, how: cmd::Keep::Save },
+        "profile-use" => Cmd::Profile { name: text("name")?, how: cmd::Keep::Use },
+        "profile-drop" => Cmd::Profile { name: text("name")?, how: cmd::Keep::Drop },
+        "saver" => Cmd::Saver,
         "uninstall" => Cmd::Uninstall(text("app")?),
         "update" => Cmd::Update,
         "restart" => Cmd::Restart,
         "favorite" => Cmd::Favorite(text("source")?, m["on"] == true),
         "reset" => Cmd::Reset,
-        "folder" => {
-            std::fs::create_dir_all(shop::dir())?;
-            unsafe {
-                ShellExecuteW(None, w!("open"), &HSTRING::from(shop::dir().as_os_str()), None, None, SW_SHOWNORMAL);
-            }
+        "plugin-example" => {
+            crate::plugins::example()?;
+            Cmd::Report
+        }
+        what @ ("folder" | "theme-folder" | "plugin-folder" | "clips-folder") => {
+            let dir = match what {
+                "folder" => shop::dir(),
+                "theme-folder" => theme::dir(),
+                "clips-folder" => crate::replay::folder()?,
+                _ => crate::plugins::dir(),
+            };
+            std::fs::create_dir_all(&dir)?;
+            crate::icons::start(&dir.to_string_lossy(), "", w!("open"));
+            return Ok(());
+        }
+        "theme-import" => {
+            theme_file(None);
+            return Ok(());
+        }
+        // The page says which one is chosen; its colors are those in use.
+        "theme-export" => {
+            theme_file(Some(serde_json::from_str::<Value>(&STATE.lock().unwrap())?["config"]["look"]["colors"].as_str().unwrap_or_default().into()));
             return Ok(());
         }
         "caption" => {
@@ -493,12 +652,36 @@ fn from_page(message: &str) -> Result<()> {
             let bgr = (rgb & 0xff) << 16 | rgb & 0xff00 | rgb >> 16 & 0xff;
             SETTINGS.with_borrow(|s| {
                 if let Some(s) = s {
+                    // The page has other colors now, so what is behind it too.
+                    behind(s.hwnd, Some(&s.controller));
+                    let dark = !theme::is_light([(rgb >> 16) as u8, (rgb >> 8) as u8, rgb as u8]) as i32;
+                    let _ = unsafe { DwmSetWindowAttribute(s.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark as *const _ as _, 4) };
                     let _ = unsafe { DwmSetWindowAttribute(s.hwnd, DWMWA_CAPTION_COLOR, &bgr as *const _ as _, 4) };
                 }
             });
             return Ok(());
         }
         "autostart" => Cmd::Autostart(m["on"] == true),
+        what @ ("guard" | "admin") => {
+            let (on, admin) = (m["on"] == true, what == "admin");
+            // Windows asks the user, which takes as long as it takes.
+            if ASKING.swap(true, SeqCst) {
+                return Ok(());
+            }
+            std::thread::spawn(move || {
+                let done = if admin { crate::admin::set(on) } else { guard::set(on) };
+                ASKING.store(false, SeqCst);
+                // The switch may show what did not happen.
+                RESEND.store(true, SeqCst);
+                match done {
+                    Ok(()) if admin => cmd::send(Cmd::Restart),
+                    Ok(()) => {}
+                    Err(e) => cmd::send(Cmd::Notice(format!("{e:#}"))),
+                }
+                cmd::send(Cmd::Report);
+            });
+            return Ok(());
+        }
         "icons" => {
             crate::platform::set_icons_left(m["left"] == true)?;
             Cmd::Report
@@ -511,8 +694,51 @@ fn from_page(message: &str) -> Result<()> {
             unsafe { PostMessageW(Some(control()), WM_SHOP, WPARAM(0), LPARAM(0))? };
             return Ok(());
         }
+        "programs" => {
+            crate::deeds::read_programs();
+            return Ok(());
+        }
+        "hours-forget" => {
+            crate::hours::forget(&text("id")?);
+            Cmd::Report
+        }
+        "setup-export" => {
+            setup_file(Some(text("name").ok()));
+            return Ok(());
+        }
+        "setup-import" => {
+            setup_file(None);
+            return Ok(());
+        }
+        "scene" => {
+            let monitor = text("monitor").ok();
+            let make = move |path: String| match crate::source::make_scene(path.as_ref()) {
+                Ok(source) => {
+                    cmd::send(Cmd::Add(source.clone()));
+                    cmd::send(Cmd::Set { source, monitor });
+                }
+                Err(e) => cmd::send(Cmd::Notice(format!("RustPaper cannot use this picture: {e:#}"))),
+            };
+            match text("source") {
+                Ok(path) => drop(std::thread::spawn(move || make(path))),
+                Err(_) => pick_file(w!("Pictures"), w!("*.png;*.jpg;*.jpeg;*.bmp;*.webp"), make),
+            }
+            return Ok(());
+        }
+        "sound-play" => {
+            crate::board::play(&text("name")?);
+            return Ok(());
+        }
+        "sound-add" => {
+            pick_file(w!("Sounds"), w!("*.mp3;*.wav;*.m4a;*.aac;*.flac;*.wma;*.ogg;*.opus;*.mp4"), |path| match crate::board::check(&path) {
+                Ok(()) => cmd::send(Cmd::Sound(path)),
+                Err(e) => cmd::send(Cmd::Notice(format!("Windows cannot play this file: {e:#}"))),
+            });
+            return Ok(());
+        }
         "browse" => {
-            pick_file();
+            const ALL: PCWSTR = w!("*.mp4;*.m4v;*.mov;*.mkv;*.webm;*.wmv;*.avi;*.gif;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.html;*.htm;*.glsl;*.frag;project.json;LivelyInfo.json");
+            pick_file(w!("Wallpapers"), ALL, |path| cmd::send(Cmd::Add(path)));
             return Ok(());
         }
         other => anyhow::bail!("unknown action {other:?}"),
@@ -521,16 +747,14 @@ fn from_page(message: &str) -> Result<()> {
 }
 
 /// The file dialog gets its own thread; it must not run inside a page event.
-fn pick_file() {
+fn pick_file(kind: PCWSTR, ends: PCWSTR, then: impl FnOnce(String) + Send + 'static) {
+    let (kind, ends) = unsafe { (HSTRING::from_wide(kind.as_wide()), HSTRING::from_wide(ends.as_wide())) };
     let owner = SETTINGS.with_borrow(|s| s.as_ref().map_or(0, |s| s.hwnd.0 as isize));
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let picked = (|| -> windows_core::Result<String> {
             let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            d.SetFileTypes(&[COMDLG_FILTERSPEC {
-                pszName: w!("Wallpapers"),
-                pszSpec: w!("*.mp4;*.m4v;*.mov;*.mkv;*.webm;*.wmv;*.avi;*.gif;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.html;*.htm;*.glsl;*.frag;project.json;LivelyInfo.json"),
-            }])?;
+            d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kind.as_ptr()), pszSpec: PCWSTR(ends.as_ptr()) }])?;
             d.Show(Some(HWND(owner as _)))?;
             let name = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
             let path = name.to_string().unwrap_or_default();
@@ -539,8 +763,77 @@ fn pick_file() {
         })();
         // An error here is almost always just Cancel.
         if let Ok(path) = picked {
-            cmd::send(Cmd::Add(path));
+            then(path);
         }
+    });
+}
+
+/// Take a setup from a file, or save one, or with no name how it looks now.
+fn setup_file(save: Option<Option<String>>) {
+    let Some(name) = save else {
+        return pick_file(w!("RustPaper setups"), w!("*.rustpaper"), |path| {
+            cmd::send(match crate::setup::import(path.as_ref()) {
+                Ok(f) => Cmd::Setup { name: f.name, look: f.look, wallpaper: f.wallpaper },
+                Err(e) => Cmd::Notice(format!("RustPaper cannot use this file: {e}")),
+            });
+        });
+    };
+    let owner = SETTINGS.with_borrow(|s| s.as_ref().map_or(0, |s| s.hwnd.0 as isize));
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let picked = (|| -> windows_core::Result<String> {
+            let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+            d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("RustPaper setups"), pszSpec: w!("*.rustpaper") }])?;
+            d.SetDefaultExtension(w!("rustpaper"))?;
+            let title = name.as_deref().unwrap_or("My setup");
+            d.SetFileName(&HSTRING::from(title.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], " ")))?;
+            d.Show(Some(HWND(owner as _)))?;
+            let path = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let text = path.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(path.0 as _));
+            Ok(text)
+        })();
+        // An error here is almost always just Cancel.
+        if let Ok(to) = picked {
+            cmd::send(Cmd::Pack { name, to });
+        }
+    });
+}
+
+/// Take a theme from a file, or save the one in use, which is the one with this
+/// id.
+fn theme_file(save: Option<String>) {
+    let owner = SETTINGS.with_borrow(|s| s.as_ref().map_or(0, |s| s.hwnd.0 as isize));
+    std::thread::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let title = save.map(|id| theme::title(&id));
+        let picked = (|| -> windows_core::Result<String> {
+            let d: IFileDialog = match &title {
+                Some(_) => CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?.cast()?,
+                None => CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?.cast()?,
+            };
+            d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: w!("Themes"), pszSpec: w!("*.toml") }])?;
+            d.SetDefaultExtension(w!("toml"))?;
+            if let Some((name, _)) = &title {
+                d.SetFileName(&HSTRING::from(name.replace(['\\', '/', ':', '*', '?', '"', '<', '>', '|'], " ")))?;
+            }
+            d.Show(Some(HWND(owner as _)))?;
+            let name = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
+            let path = name.to_string().unwrap_or_default();
+            CoTaskMemFree(Some(name.0 as _));
+            Ok(path)
+        })();
+        // An error here is almost always just Cancel.
+        let Ok(path) = picked else { return };
+        let done = match title {
+            Some((_, author)) => theme::export(path.as_ref(), &author).map(|()| "The theme is saved. Send the file to anyone with RustPaper.".to_string()),
+            // Whoever takes a theme wants to see it.
+            None => theme::import(path.as_ref()).map(|(id, name)| {
+                cmd::send(Cmd::Change("look".into(), "colors".into(), id.into()));
+                format!("Added {name}")
+            }).map_err(|e| anyhow::anyhow!("RustPaper cannot use this file: {e}")),
+        };
+        cmd::send(Cmd::Notice(done.unwrap_or_else(|e| format!("{e:#}"))));
     });
 }
 
@@ -570,6 +863,8 @@ extern "system" fn settings_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -
             }
             WM_DESTROY => {
                 let _ = KillTimer(Some(control()), TIMER_REPORT);
+                record(false);
+                remember_size(hwnd);
                 // Closing shuts the browser down, so settings cost nothing when closed.
                 if let Some(s) = SETTINGS.take() {
                     let _ = s.controller.Close();

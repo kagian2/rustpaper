@@ -38,9 +38,139 @@ pub struct Config {
     pub overview: Overview,
     pub grab: Grab,
     pub clipboard: Clipboard,
+    pub snip: Snip,
+    pub board: Board,
+    pub replay: Replay,
+    pub hours: Hours,
+    pub lyrics: Lyrics,
+    pub plugins: Plugins,
     pub glass: Glass,
+    pub rules: Rules,
+    pub scratch: Scratch,
+    pub saver: Saver,
+    pub widgets: Widgets,
+    pub wheel: Wheel,
+    pub cursors: Cursors,
+    /// Saved looks of the whole desktop: the parts of these settings they set.
+    pub profiles: BTreeMap<String, serde_json::Value>,
     pub general: General,
 }
+
+/// What is different for single programs.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rules {
+    pub apps: Vec<Rule>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Rule {
+    /// File name of the program, like `game.exe`, in any case.
+    pub app: String,
+    /// Not tiled.
+    pub float: bool,
+    /// Never touched: no tiling, border, title color or fading.
+    pub plain: bool,
+    /// Its windows stay above others.
+    pub top: bool,
+    /// Where its windows open, like `\\.\DISPLAY2`. Empty is anywhere.
+    pub monitor: String,
+    /// While it runs: a wallpaper, `pause`, or empty for no change.
+    pub wallpaper: String,
+}
+
+/// One program that a shortcut brings up over everything and sends away.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Scratch {
+    /// The way `icons.rs` names it. Empty is off.
+    pub app: String,
+}
+
+/// A ring of programs and other things around the mouse.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wheel {
+    /// The way `icons.rs` names them, a file, folder or address, or one of
+    /// `deeds.rs`. Empty is a good mix.
+    pub apps: Vec<String>,
+    /// Percent.
+    pub size: u32,
+}
+
+impl Default for Wheel {
+    fn default() -> Self {
+        Self { apps: Vec::new(), size: 100 }
+    }
+}
+
+/// The mouse pointer.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Cursors {
+    /// See `cursors.rs`. Empty leaves Windows' own.
+    pub pack: String,
+    /// A ring where one clicks.
+    pub ripples: bool,
+}
+
+/// The wallpaper fills the screens while nobody is there.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Saver {
+    pub on: bool,
+    pub minutes: u32,
+    /// Lock the PC when it ends.
+    pub lock: bool,
+}
+
+impl Default for Saver {
+    fn default() -> Self {
+        Self { on: false, minutes: 10, lock: false }
+    }
+}
+
+/// Things on the desktop, above the wallpaper and below the icons.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Widgets {
+    pub clock: Widget,
+    /// Moves with the music.
+    pub bars: Widget,
+    pub stats: Widget,
+    pub song: Widget,
+    /// How long games were played this week.
+    pub games: Widget,
+    pub lyrics: Widget,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Widget {
+    pub on: bool,
+    /// Its middle, in percent of the monitor.
+    pub x: u32,
+    pub y: u32,
+    /// Percent.
+    pub size: u32,
+    /// Empty is the main one.
+    pub monitor: String,
+}
+
+impl Default for Widget {
+    fn default() -> Self {
+        Self { on: false, x: 50, y: 50, size: 100, monitor: String::new() }
+    }
+}
+
+impl Default for Widgets {
+    fn default() -> Self {
+        let at = |x, y| Widget { x, y, ..Default::default() };
+        Self { clock: at(50, 28), bars: at(50, 80), stats: at(86, 20), song: at(14, 84), games: at(86, 60), lyrics: at(50, 90) }
+    }
+}
+
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -51,36 +181,25 @@ pub struct General {
     pub update: bool,
     /// Keyboard and other lights follow the wallpaper, through OpenRGB.
     pub lights: bool,
+    /// `latitude, longitude`, only for sunrise and sunset. It is never sent.
+    pub place: String,
 }
 
 impl Default for General {
     fn default() -> Self {
-        Self { welcomed: false, update: true, lights: false }
+        Self { welcomed: false, update: true, lights: false, place: String::new() }
     }
 }
 
 /// From this time of day on, play this list.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Slot {
-    /// `HH:MM`
+    /// `HH:MM`, or `sunrise` and `sunset`, also with minutes like `sunset+30`.
     pub at: String,
     pub list: String,
-}
-
-impl Slot {
-    /// Minutes since midnight.
-    pub fn minute(&self) -> Option<u32> {
-        let (h, m) = self.at.split_once(':')?;
-        let (h, m) = (h.parse::<u32>().ok()?, m.parse::<u32>().ok()?);
-        (h < 24 && m < 60).then_some(h * 60 + m)
-    }
-}
-
-/// The entry that holds at this minute; yesterday's last one before the first.
-pub fn slot_at(slots: &[Slot], now: u32) -> Option<&Slot> {
-    let timed = || slots.iter().filter_map(|s| Some((s.minute()?, s)));
-    let due = timed().filter(|s| s.0 <= now).max_by_key(|s| s.0);
-    due.or_else(|| timed().max_by_key(|s| s.0)).map(|s| s.1)
+    /// Days it holds on, 1 for Monday to 7 for Sunday. Empty is every day.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub days: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -105,12 +224,17 @@ pub struct Look {
     /// Width of a wallpaper in the library, in pixels.
     pub tile: u32,
     pub names: bool,
+    /// Colors of everything of ours: empty for the original ones, `wallpaper`,
+    /// the id of a theme, or `file:` and the name of an own one.
+    pub colors: String,
+    /// Keep `accent` with a theme.
+    pub keep: bool,
 }
 
 impl Default for Look {
     fn default() -> Self {
         let accent = "#dd7a50".into();
-        Self { theme: Theme::Graphite, accent, frost: 35, tint: 45, bend: 60, tile: 168, names: true }
+        Self { theme: Theme::Graphite, accent, frost: 35, tint: 45, bend: 60, tile: 168, names: true, colors: String::new(), keep: false }
     }
 }
 
@@ -261,8 +385,9 @@ pub struct Taskbar {
     /// 48 and 24.
     pub height: u32,
     pub icons: u32,
-    /// One that hides itself slides like ours do.
+    /// One that hides itself slides like ours do. Only for Windows' own.
     pub quick: bool,
+    pub hide: Hide,
 }
 
 /// Our own bar of apps, for [`Bar::Dock`].
@@ -273,6 +398,8 @@ pub struct Dock {
     pub color: String,
     /// Of the icons, in units of 1/96 inch.
     pub size: u32,
+    /// Space around the icons, in the same units. It makes the dock taller.
+    pub pad: u32,
     /// How large the one under the mouse gets, in percent.
     pub grow: u32,
     pub hide: Hide,
@@ -280,11 +407,15 @@ pub struct Dock {
     /// Programs that are always there, the way `icons.rs` names them. Empty
     /// is the same as on Windows' taskbar.
     pub pins: Vec<String>,
+    /// Load of the PC beside the clock.
+    pub stats: bool,
+    /// Our own panel instead of Windows' for network, sound and the like.
+    pub quick: bool,
 }
 
 impl Default for Dock {
     fn default() -> Self {
-        Self { color: "auto".into(), size: 52, grow: 145, hide: Hide::Edge, tray: Tray::Corner, pins: Vec::new() }
+        Self { color: "auto".into(), size: 52, pad: 10, grow: 145, hide: Hide::Edge, tray: Tray::Corner, pins: Vec::new(), stats: true, quick: true }
     }
 }
 
@@ -296,6 +427,8 @@ pub enum Hide {
     Edge,
     /// It is there until a window needs the room.
     Covered,
+    /// Always there, and windows leave the room for it.
+    Never,
 }
 
 /// The second, small pill: sound, network, small icons and the time.
@@ -333,11 +466,26 @@ pub struct Tiling {
     /// Pixels between windows, and to the edges of the screen.
     pub gap: u32,
     pub edge: u32,
+    pub layout: Layout,
+    /// Show where a window that is dragged will go.
+    pub preview: bool,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Layout {
+    /// Each new window halves the one in use.
+    #[default]
+    Halves,
+    /// One large window, and the others in a stack beside it.
+    Main,
+    Columns,
+}
+
 
 impl Default for Tiling {
     fn default() -> Self {
-        Self { on: false, skip: Vec::new(), gap: 10, edge: 12 }
+        Self { on: false, skip: Vec::new(), gap: 10, edge: 12, layout: Layout::Halves, preview: true }
     }
 }
 
@@ -354,11 +502,13 @@ pub struct Overview {
 pub struct Grab {
     /// Held meanwhile.
     pub hold: Hold,
+    /// Edges of the screen and of other windows hold on to them.
+    pub snap: bool,
 }
 
 impl Default for Grab {
     fn default() -> Self {
-        Self { hold: Hold::Off }
+        Self { hold: Hold::Off, snap: true }
     }
 }
 
@@ -377,18 +527,147 @@ impl Default for Clipboard {
     }
 }
 
-/// Our own Start menu, on the Windows key.
+/// Our own screenshots, on Win+Shift+S and Print Screen.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Snip {
+    pub on: bool,
+    /// Copy at once, instead of first showing the tools to draw with.
+    pub quick: bool,
+    /// Also write each to the folder of screenshots.
+    pub save: bool,
+}
+
+impl Default for Snip {
+    fn default() -> Self {
+        Self { on: false, quick: true, save: true }
+    }
+}
+
+/// The last seconds of a game, to be saved as a film.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Replay {
+    pub on: bool,
+    pub seconds: u32,
+    /// Only while a game fills the screen.
+    pub games: bool,
+    /// At most this many lines; 0 is as many as the monitor has.
+    pub height: u32,
+    pub fps: u32,
+    /// The microphone too.
+    pub mic: bool,
+}
+
+impl Default for Replay {
+    fn default() -> Self {
+        Self { on: false, seconds: 30, games: true, height: 1080, fps: 60, mic: false }
+    }
+}
+
+/// How long games are played.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Hours {
+    pub on: bool,
+    /// A line about it when a new week begins.
+    pub weekly: bool,
+}
+
+impl Default for Hours {
+    fn default() -> Self {
+        Self { on: false, weekly: true }
+    }
+}
+
+/// Widgets that others made, by the name of their folder.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Plugins {
+    pub apps: BTreeMap<String, Plugin>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Plugin {
+    pub on: bool,
+    /// What it asked for when it was turned on.
+    pub allows: Vec<String>,
+    pub at: Widget,
+}
+
+/// The words of songs. A website learns their names, so it is off at first.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Lyrics {
+    pub on: bool,
+    pub island: bool,
+}
+
+impl Default for Lyrics {
+    fn default() -> Self {
+        Self { on: false, island: true }
+    }
+}
+
+/// Short sounds to play, for oneself and for friends.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Board {
+    pub on: bool,
+    /// Percent.
+    pub volume: u32,
+    /// The device where they go together with the microphone, by its id.
+    /// Empty is nowhere.
+    pub send: String,
+    pub sounds: Vec<Sound>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Sound {
+    /// There is only one with each name.
+    pub name: String,
+    /// A file, or one of `board.rs` that starts with a star.
+    pub file: String,
+    /// Percent.
+    pub volume: u32,
+    pub key: String,
+}
+
+impl Default for Sound {
+    fn default() -> Self {
+        Self { name: String::new(), file: String::new(), volume: 100, key: String::new() }
+    }
+}
+
+impl Default for Board {
+    fn default() -> Self {
+        let sounds = crate::board::OWN.iter().map(|(file, name)| Sound { name: name.to_string(), file: file.to_string(), ..Default::default() });
+        Self { on: false, volume: 80, send: String::new(), sounds: sounds.collect() }
+    }
+}
+
+/// Our own Start menu, on the Windows key.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Start {
     pub on: bool,
     /// Programs that come first, the way `icons.rs` names them.
     pub pins: Vec<String>,
+    /// Installed games are found, and have a page.
+    pub games: bool,
+}
+
+impl Default for Start {
+    fn default() -> Self {
+        Self { on: false, pins: Vec::new(), games: true }
+    }
 }
 
 impl Default for Taskbar {
     fn default() -> Self {
-        Self { style: Bar::Off, color: "auto".into(), opacity: 45, margin: 0, radius: 0, solid: false, music: false, height: 48, icons: 24, quick: true }
+        Self { style: Bar::Off, color: "auto".into(), opacity: 45, margin: 0, radius: 0, solid: false, music: false, height: 48, icons: 24, quick: true, hide: Hide::Never }
     }
 }
 
@@ -400,6 +679,17 @@ pub enum Corners {
     Round,
     Small,
     Square,
+}
+
+/// How movements of windows start and end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Curve {
+    #[default]
+    Smooth,
+    Quick,
+    /// A little too far, and back.
+    Bounce,
 }
 
 /// App windows and the colors of Windows itself.
@@ -422,6 +712,9 @@ pub struct Windows {
     pub motion: Flow,
     /// How fast everything of ours moves, in percent.
     pub speed: u32,
+    pub curve: Curve,
+    /// How much darker everything behind the window in use is, 0 to 80.
+    pub dim: u32,
     /// Windows' accent color and lock screen follow the wallpaper.
     pub accent: bool,
     pub lock: bool,
@@ -439,6 +732,8 @@ impl Default for Windows {
             animate: false,
             motion: Flow::Smooth,
             speed: 100,
+            curve: Curve::Smooth,
+            dim: 0,
             accent: false,
             lock: false,
         }
@@ -456,6 +751,19 @@ pub struct Keys {
     pub favorite: String,
     /// Open the picker.
     pub pick: String,
+    /// Mute the microphone.
+    pub mic: String,
+    /// Keep the window in use above the others.
+    pub top: String,
+    /// See [`Scratch`].
+    pub scratch: String,
+    pub quick: String,
+    /// See [`Wheel`].
+    pub wheel: String,
+    /// See [`Board`].
+    pub board: String,
+    /// See [`Replay`].
+    pub replay: String,
 }
 
 impl Default for Keys {
@@ -467,6 +775,13 @@ impl Default for Keys {
             mute: "Ctrl+Win+Alt+U".into(),
             favorite: "Ctrl+Win+Alt+F".into(),
             pick: "Ctrl+Win+Alt+W".into(),
+            mic: "Ctrl+Win+Alt+M".into(),
+            top: "Ctrl+Win+Alt+T".into(),
+            scratch: "Ctrl+Win+Alt+S".into(),
+            quick: "Ctrl+Win+Alt+A".into(),
+            wheel: "Alt+Q".into(),
+            board: "Ctrl+Alt+B".into(),
+            replay: "Alt+F8".into(),
         }
     }
 }
@@ -496,6 +811,12 @@ pub struct Island {
     pub clock: bool,
     pub date: bool,
     pub hours24: bool,
+    /// Show the volume while it changes, and that the microphone is off.
+    pub volume: bool,
+    /// Load of the PC in the open one.
+    pub stats: bool,
+    /// Timers, the to-do list and what was copied, in the open one.
+    pub more: bool,
 }
 
 impl Default for Island {
@@ -511,6 +832,9 @@ impl Default for Island {
             clock: true,
             date: true,
             hours24: true,
+            volume: true,
+            stats: true,
+            more: true,
         }
     }
 }
@@ -590,6 +914,10 @@ pub struct Wallpaper {
     /// The first wallpapers have been fetched.
     pub started: bool,
     pub monitors: BTreeMap<String, String>,
+    /// How far pictures and films move with the mouse, 0 to 100.
+    pub parallax: u32,
+    /// Web wallpapers get clicks on the empty desktop.
+    pub clicks: bool,
     pub adjust: BTreeMap<String, Adjust>,
     /// Changed values of the settings a web wallpaper brings itself.
     pub props: BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
@@ -627,6 +955,8 @@ impl Default for Wallpaper {
             playlists: BTreeMap::new(),
             playing: String::new(),
             schedule: Vec::new(),
+            parallax: 0,
+            clicks: false,
             adjust: BTreeMap::new(),
             props: BTreeMap::new(),
             library: Vec::new(),
@@ -657,6 +987,9 @@ fn base(var: &str) -> PathBuf {
         None => PathBuf::from(std::env::var_os(var).unwrap_or_default()).join("RustPaper"),
     }
 }
+
+/// The settings could not be read, and were set aside.
+pub static BROKEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Cache, log and browser profile: things that are safe to delete.
 pub fn local_dir() -> PathBuf {
@@ -694,7 +1027,33 @@ impl Config {
             }
             Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
         };
-        toml::from_str(&text).with_context(|| format!("parsing {}", path.display()))
+        Self::parse(&text).with_context(|| format!("parsing {}", path.display()))
+    }
+
+    /// One value that is not understood, as from a newer version, loses only
+    /// itself and not all the others.
+    fn parse(text: &str) -> Result<Self> {
+        let whole = match toml::from_str(text) {
+            Ok(c) => return Ok(c),
+            Err(e) => e,
+        };
+        let Ok(table) = text.parse::<toml::Table>() else { return Err(whole.into()) };
+        let mut good = toml::Table::new();
+        for (section, value) in table {
+            let Some(keys) = value.as_table() else { continue };
+            let mut kept = toml::Table::new();
+            for (key, value) in keys {
+                let one = toml::Table::from_iter([(key.clone(), value.clone())]);
+                let all = toml::Table::from_iter([(section.clone(), toml::Value::Table(one))]);
+                if all.try_into::<Self>().is_ok() {
+                    kept.insert(key.clone(), value.clone());
+                } else {
+                    log::warn!("settings: {section}.{key} is not understood, using the default");
+                }
+            }
+            good.insert(section, toml::Value::Table(kept));
+        }
+        Ok(good.try_into()?)
     }
 
     /// Like [`load`](Self::load), but a broken file is set aside, not fatal.
@@ -703,6 +1062,7 @@ impl Config {
             let path = Self::path();
             log::error!("{e:#}; keeping it as config.toml.bad and using defaults");
             let _ = std::fs::rename(&path, path.with_extension("toml.bad"));
+            BROKEN.store(true, std::sync::atomic::Ordering::SeqCst);
             Config::default()
         })
     }
@@ -744,19 +1104,17 @@ mod tests {
     }
 
     #[test]
+    fn one_unknown_value_keeps_the_rest() {
+        let c = Config::parse("[taskbar]\nstyle = \"from-the-future\"\nopacity = 70\n[tiling]\non = true\n").unwrap();
+        assert_eq!((c.taskbar.style, c.taskbar.opacity, c.tiling.on), (Bar::Off, 70, true));
+        assert!(Config::parse("[taskbar\nstyle").is_err());
+    }
+
+    #[test]
     fn reads_v0_1_files() {
         let old = "[wallpaper]\nbackend = \"gradient\"\n[performance]\nmax_fps = 60\nbattery_fps = 24\n";
         let c: Config = toml::from_str(old).unwrap();
         assert_eq!(c.performance.max_fps, 60);
         assert_eq!(c.wallpaper.default, "");
-    }
-
-    #[test]
-    fn schedules_wrap_around_midnight() {
-        let slot = |at: &str, list: &str| Slot { at: at.into(), list: list.into() };
-        let day = [slot("19:30", "night"), slot("07:00", "day"), slot("25:00", "bad")];
-        let at = |m| slot_at(&day, m).map(|s| s.list.as_str());
-        assert_eq!((at(0), at(420), at(1169), at(1170)), (Some("night"), Some("day"), Some("day"), Some("night")));
-        assert_eq!(slot_at(&[], 5), None);
     }
 }

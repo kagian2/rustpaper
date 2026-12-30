@@ -26,14 +26,14 @@ use windows_core::{BOOL, Interface, PCWSTR, w};
 use windows_numerics::Matrix3x2;
 
 use crate::{
-    config, genie,
+    config, genie, guard,
     glass::{Dwm, Picture, unseen},
     icons::{self, Icon},
     island::Spring,
-    paint::{self, Align, Layer, WHITE, faded, rect},
+    paint::{self, Align, Layer, faded, rect},
     platform::{self, class_name},
     popup::inside,
-    tap,
+    tap, theme,
 };
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -50,8 +50,8 @@ pub enum Word {
 
 /// Only shown when the keys are held longer than this, and only made ready
 /// when they are held longer than that.
-const TAP: Duration = Duration::from_millis(80);
-const EARLY: Duration = Duration::from_millis(35);
+const TAP: Duration = Duration::from_millis(55);
+const EARLY: Duration = Duration::from_millis(12);
 /// Memory and driver go cold when this was not used for a while.
 const COLD: Duration = Duration::from_secs(5);
 /// Sizes of icons: beside a name, and in place of a picture.
@@ -124,13 +124,8 @@ pub fn configure(c: &config::Switcher) {
     *CONFIG.lock().unwrap() = Some(c.clone());
     if c.on {
         START.call_once(|| {
-            std::thread::spawn(|| {
-                if let Err(e) = run() {
-                    log::error!("switcher: {e:#}");
-                }
-                // Alt+Tab goes back to Windows.
-                tap::no_tab();
-            });
+            // Until it is ready again, Alt+Tab is Windows' own.
+            platform::keep("switcher", run, || tap::alive(tap::Part::Tab, false));
         });
     }
 }
@@ -237,7 +232,7 @@ fn pick(said: &[Word]) -> Option<HWND> {
 fn hand(taps: Receiver<Vec<Word>>) {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
     }
     while let Ok(said) = taps.recv() {
         let began = Instant::now();
@@ -497,6 +492,8 @@ impl Shown {
     fn new(
         device: ID3D11Device, hwnd: HWND, windows: &[HWND], monitor: HMONITOR, chosen: usize, config: &config::Switcher, old: Option<Shown>,
     ) -> Result<Self> {
+        // Right after signing in there may be none.
+        anyhow::ensure!(chosen < windows.len(), "no windows");
         unsafe {
             let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
             let _ = GetMonitorInfoW(monitor, &mut info);
@@ -599,20 +596,21 @@ impl Shown {
 
     fn write(&self) -> Result<()> {
         let c = &self.layer.canvas;
+        let skin = theme::skin(SHEET);
         for (item, card) in self.items.iter().zip(&self.cards) {
             let [x, y, w, h] = *card;
             // The name does not jump when the icon arrives.
             let left = x + PAD + if item.picture.is_some() { 28.0 } else { 4.0 };
             let wide = x + w - PAD - 30.0 - left;
             if item.picture.is_none() {
-                c.pill(rect(x + PAD, y + PAD + NAME, w - 2.0 * PAD, h - NAME - 2.0 * PAD), 8.0, faded(WHITE, 0.05))?;
+                c.pill(rect(x + PAD, y + PAD + NAME, w - 2.0 * PAD, h - NAME - 2.0 * PAD), 8.0, skin.mark(0.05))?;
             }
             if let Some(icon) = &item.icon {
                 let (x, y, size) = item.place(*card);
                 unsafe { c.dc.FillRectangle(&rect(x, y, size, size), icon) };
             }
             if wide > 10.0 {
-                c.text(&item.title, 13.0, false, Align::Left, rect(left, y + PAD, wide, 30.0), faded(WHITE, 0.92))?;
+                c.text(&item.title, 13.0, false, Align::Left, rect(left, y + PAD, wide, 30.0), skin.ink(0.92))?;
             }
         }
         Ok(())
@@ -624,12 +622,13 @@ impl Shown {
         }
         let c = &self.layer.canvas;
         let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
+        let skin = theme::skin(SHEET);
         c.frame(|| {
-            c.pill(rect(0.0, 0.0, w, h), 20.0, D2D1_COLOR_F { r: 0.075, g: 0.075, b: 0.085, a: 0.94 })?;
-            c.outline(rect(0.0, 0.0, w, h), 20.0, 1.0, faded(WHITE, 0.1))?;
+            c.pill(rect(0.0, 0.0, w, h), 20.0, faded(skin.base, 0.94))?;
+            c.outline(rect(0.0, 0.0, w, h), 20.0, 1.0, skin.mark(0.1))?;
             let [x, y, rw, rh] = self.ring.map(|s| s.at);
-            c.pill(rect(x, y, rw, rh), 14.0, faded(WHITE, 0.1))?;
-            c.outline(rect(x, y, rw, rh), 14.0, 2.0, faded(WHITE, 0.85))?;
+            c.pill(rect(x, y, rw, rh), 14.0, skin.mark(0.1))?;
+            c.outline(rect(x, y, rw, rh), 14.0, 2.0, skin.ring(0.85))?;
             if let Some(names) = &self.names {
                 unsafe { c.dc.DrawImage(names, None, None, D2D1_INTERPOLATION_MODE_LINEAR, D2D1_COMPOSITE_MODE_SOURCE_OVER) };
             }
@@ -637,9 +636,9 @@ impl Shown {
                 let r = cross(*card);
                 let (here, on) = self.over.filter(|o| o.0 == i).map_or((false, false), |o| (true, o.1));
                 if on {
-                    c.pill(r, 7.0, D2D1_COLOR_F { r: 0.77, g: 0.17, b: 0.11, a: 1.0 })?;
+                    c.pill(r, 7.0, skin.bad)?;
                 }
-                c.glyph('\u{E8BB}', 9.0, r, faded(WHITE, if here { 0.95 } else { 0.5 }))?;
+                c.glyph('\u{E8BB}', 9.0, r, if on { faded(skin.on(skin.bad), 0.95) } else { skin.ink(if here { 0.95 } else { 0.5 }) })?;
             }
             Ok(())
         })
@@ -688,6 +687,8 @@ pub fn round(clip: &IDCompositionRectangleClip, w: f32, h: f32, r: f32) -> windo
     }
 }
 
+const SHEET: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.075, g: 0.075, b: 0.085, a: 1.0 };
+
 fn window() -> Result<HWND> {
     unsafe {
         let me = GetModuleHandleW(None)?.into();
@@ -722,7 +723,8 @@ fn pump() {
 fn run() -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+        // Seldom at work, and then before a game that takes all of the CPU.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let hwnd = window()?;
         THREAD.store(GetCurrentThreadId(), SeqCst);
         // Others are up to 16 ms late.
@@ -747,6 +749,7 @@ fn run() -> Result<()> {
         let _ = ask.send(all.iter().map(|h| (h.0 as isize, SMALL)).collect());
         let _ = Shown::new(paint::warm(&mut device)?, hwnd, &all[..all.len().min(1)], screen(HWND::default()), 0, &Default::default(), None)
             .and_then(|mut s| s.draw());
+        tap::alive(tap::Part::Tab, true);
         let (mut newest, mut done, mut warmed) = (0, 0, Instant::now());
         loop {
             let round = loop {
@@ -758,7 +761,7 @@ fn run() -> Result<()> {
                 pump();
                 if SOON.swap(false, SeqCst) && warmed.elapsed() > COLD {
                     let _ = paint::warm(&mut device)
-                        .and_then(|d| Shown::new(d, hwnd, &windows()[..1.min(shown().len())], screen(HWND::default()), 0, &Default::default(), None))
+                        .and_then(|d| Shown::new(d, hwnd, &windows().into_iter().take(1).collect::<Vec<_>>(), screen(HWND::default()), 0, &Default::default(), None))
                         .and_then(|mut s| s.draw());
                     warmed = Instant::now();
                 }
@@ -770,7 +773,7 @@ fn run() -> Result<()> {
                 }
             };
             let config = CONFIG.lock().unwrap().clone().unwrap_or_default();
-            let held = || GetAsyncKeyState(VK_MENU.0 as i32) < 0;
+            let held = || guard::far() || GetAsyncKeyState(VK_MENU.0 as i32) < 0;
             let mut shown = None;
             let before = platform::front();
             let taken = session(round, hwnd, &config, &mut device, &ask, timer, &held, &mut shown);
@@ -946,8 +949,9 @@ fn session(
             broken = s.step(0.0, chosen).is_err();
             // Again on top: a game may have put itself there since.
             raise(hwnd);
-            if !platform::tested() && mouse_is_held() {
-                // Games keep the mouse for as long as they have the keyboard.
+            if !platform::tested() && (mouse_is_held() || tap::exclusive()) {
+                // Games keep the mouse for as long as they have the keyboard, and
+                // some also keep everything else off the screen.
                 tap::activate(hwnd);
                 let _ = unsafe { ClipCursor(None) };
             }
@@ -978,7 +982,7 @@ fn session(
 }
 
 /// Whether a game hides the mouse or keeps it in one place.
-fn mouse_is_held() -> bool {
+pub fn mouse_is_held() -> bool {
     unsafe {
         let mut c = CURSORINFO { cbSize: size_of::<CURSORINFO>() as u32, ..Default::default() };
         let hidden = GetCursorInfo(&mut c).is_ok() && c.flags.0 == 0;
@@ -1033,6 +1037,62 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 mod tests {
     use super::*;
 
+    /// How long the panel takes for the windows that are open now, never
+    /// shown; alone, and while other parts draw as well.
+    #[test]
+    #[ignore]
+    fn cost_of_the_panel() {
+        use std::sync::atomic::AtomicBool;
+        static STOP: AtomicBool = AtomicBool::new(false);
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let (all, hwnd) = (windows(), window().unwrap());
+        let mut kept = None;
+        let mut round = |name: &str| {
+            let (mut make, mut first, mut later) = (vec![], vec![], vec![]);
+            for _ in 0..25 {
+                let t = Instant::now();
+                let mut s = Shown::new(paint::warm(&mut kept).unwrap(), hwnd, &all, screen(all[0]), 0, &Default::default(), None).unwrap();
+                make.push(t.elapsed());
+                let t = Instant::now();
+                s.step(0.0, 0).unwrap();
+                first.push(t.elapsed());
+                let t = Instant::now();
+                s.step(0.01, 1).unwrap();
+                later.push(t.elapsed());
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            for (what, mut v) in [("made", make), ("first picture", first), ("next picture", later)] {
+                v.sort();
+                println!("{name}: {what} {:?}, slow {:?}", v[12], v[23]);
+            }
+        };
+        println!("{} windows", all.len());
+        round("alone");
+        let others: Vec<_> = (0..3)
+            .map(|_| {
+                std::thread::spawn(|| {
+                    let c = paint::Canvas::bare(paint::device().unwrap(), (1920, 400), 1.0).unwrap();
+                    while !STOP.load(SeqCst) {
+                        c.frame(|| {
+                            for i in 0..30 {
+                                c.text("Some words here", 14.0, false, Align::Left, rect(i as f32 * 40.0, 10.0, 200.0, 30.0), paint::WHITE)?;
+                            }
+                            Ok(())
+                        })
+                        .unwrap();
+                        std::thread::sleep(Duration::from_millis(4));
+                    }
+                })
+            })
+            .collect();
+        round("with others");
+        STOP.store(true, SeqCst);
+        others.into_iter().for_each(|t| t.join().unwrap());
+    }
+
     /// Everything but showing it: windows out of sight, a picture into `RP_SHOTS`.
     #[test]
     #[ignore]
@@ -1078,6 +1138,23 @@ mod tests {
                 s = Shown::new(paint::warm(&mut kept).unwrap(), hwnd, &all, screen(all[0]), 0, &Default::default(), None).unwrap();
                 s.step(0.0, 0).unwrap();
             }
+        }
+    }
+
+    /// Saves how it looks into `RP_SHOTS`, with windows that are never shown.
+    #[test]
+    #[ignore]
+    fn picture_of_the_panel() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            theme::wear();
+            let make = |name| CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, w!("STATIC"), name, WS_POPUP, -9000, -9000, 900, 500, None, None, None, None).unwrap();
+            let all = [make(w!("A game")), make(w!("Notes for the weekend")), make(w!("Music"))];
+            let mut s = Shown::new(paint::device().unwrap(), window().unwrap(), &all, screen(all[0]), 0, &Default::default(), None).unwrap();
+            s.over = Some((0, true));
+            while s.step(1.0 / 60.0, 1).unwrap() {}
+            let dir = std::path::PathBuf::from(std::env::var("RP_SHOTS").unwrap());
+            s.layer.canvas.snapshot().unwrap().save(dir.join("panel.png")).unwrap();
         }
     }
 

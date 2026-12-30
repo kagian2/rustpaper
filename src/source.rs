@@ -16,6 +16,8 @@ pub enum Media {
     /// A page inside a folder, served from a private local address.
     Page { root: PathBuf, file: String, props: Props },
     Url(String),
+    /// A picture that `render/scene.rs` moves.
+    Scene { picture: PathBuf, props: Value },
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +42,15 @@ impl Media {
             Media::Gif(_) => "GIF",
             Media::Video(_) => "Video",
             Media::Page { .. } | Media::Url(_) => "Web",
+            Media::Scene { .. } => "Living picture",
+        }
+    }
+
+    /// What it lets people change.
+    pub fn props(&self) -> Option<&Value> {
+        match self {
+            Media::Page { props: Props::Lively(p) | Props::WallpaperEngine(p), .. } | Media::Scene { props: p, .. } => Some(p),
+            _ => None,
         }
     }
 }
@@ -47,7 +58,7 @@ impl Media {
 impl Item {
     /// Put the user's values in place of the defaults.
     pub fn with(mut self, values: Option<&Map<String, Value>>) -> Self {
-        if let Media::Page { props: Props::Lively(p) | Props::WallpaperEngine(p), .. } = &mut self.media {
+        if let Media::Page { props: Props::Lively(p) | Props::WallpaperEngine(p), .. } | Media::Scene { props: p, .. } = &mut self.media {
             for (name, value) in values.into_iter().flatten() {
                 if let Some(old) = p.get_mut(name).and_then(|d| d.get_mut("value")) {
                     *old = value.clone();
@@ -59,6 +70,9 @@ impl Item {
 
     /// What the page lets people change, for the settings window.
     pub fn choices(&self) -> Value {
+        if let Media::Scene { props, .. } = &self.media {
+            return props.clone();
+        }
         let Media::Page { root, props: Props::Lively(p) | Props::WallpaperEngine(p), .. } = &self.media else {
             return Value::Null;
         };
@@ -159,7 +173,54 @@ fn inside(dir: &Path, name: &str) -> Result<PathBuf> {
     Ok(path)
 }
 
+const SCENE: &str = "scene.json";
+
+/// Where living pictures are kept, each in a folder of its own.
+pub fn scenes() -> PathBuf {
+    crate::config::local_dir().join("scenes")
+}
+
+/// Turn a picture into one that moves. Returns its folder.
+pub fn make_scene(picture: &Path) -> Result<String> {
+    make_scene_in(picture, &scenes())
+}
+
+fn make_scene_in(picture: &Path, all: &Path) -> Result<String> {
+    if !matches!(by_extension(picture)?, Media::Image(_)) {
+        bail!("it must be a picture");
+    }
+    let name: String = stem(picture).chars().map(|c| if c.is_alphanumeric() || " -_".contains(c) { c } else { ' ' }).take(50).collect();
+    // Never only a name that Windows keeps for itself, like con.
+    let name = format!("{} living", name.trim()).trim().to_string();
+    std::fs::create_dir_all(all)?;
+    let dir = (1..1000).map(|n| all.join(if n == 1 { name.clone() } else { format!("{name} {n}") })).find(|d| std::fs::create_dir(d).is_ok()).context("its folder cannot be made")?;
+    let file = format!("picture.{}", picture.extension().unwrap_or_default().to_string_lossy().to_lowercase());
+    let done = std::fs::copy(picture, dir.join(&file))
+        .map_err(anyhow::Error::from)
+        .and_then(|_| Ok(std::fs::write(dir.join(SCENE), serde_json::to_vec_pretty(&serde_json::json!({ "title": stem(picture), "picture": file, "values": {} }))?)?))
+        .and_then(|()| image::ImageReader::open(dir.join(&file))?.with_guessed_format()?.into_dimensions().context("this picture cannot be read"));
+    if let Err(e) = done {
+        let _ = std::fs::remove_dir_all(&dir);
+        return Err(e);
+    }
+    Ok(dir.to_string_lossy().into_owned())
+}
+
+fn scene(dir: &Path) -> Result<Item> {
+    let info = read_json(&dir.join(SCENE))?;
+    let picture = inside(dir, info["picture"].as_str().unwrap_or_default())?;
+    if !matches!(by_extension(&picture)?, Media::Image(_)) || !picture.is_file() {
+        bail!("its picture is gone");
+    }
+    let title = info["title"].as_str().filter(|t| !t.is_empty()).unwrap_or("Untitled").to_string();
+    let props = crate::render::scene::knobs(info["values"].as_object().unwrap_or(&Map::new()));
+    Ok(Item { title, media: Media::Scene { picture, props }, preview: None })
+}
+
 fn resolve_folder(dir: &Path) -> Result<Item> {
+    if dir.join(SCENE).is_file() {
+        return scene(dir);
+    }
     if dir.join("LivelyInfo.json").is_file() {
         return lively(dir);
     }
@@ -316,6 +377,22 @@ mod tests {
             panic!("expected a page with properties")
         };
         assert_eq!(serde_json::to_string(&lively_values(&p)).unwrap(), r#"{"speed":3}"#);
+        std::fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_picture_comes_alive() {
+        let d = std::env::temp_dir().join(format!("rp-scene-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        image::RgbImage::new(32, 18).save(d.join("My photo.png")).unwrap();
+        std::fs::write(d.join("no.png"), b"nothing").unwrap();
+        let made = make_scene_in(&d.join("My photo.png"), &d.join("all")).unwrap();
+        assert!(make_scene_in(&d.join("My photo.png"), &d.join("all")).unwrap().ends_with("My photo living 2"));
+        assert!(make_scene_in(&d.join("no.png"), &d.join("all")).is_err() && make_scene_in(&d.join("a.mp4"), &d.join("all")).is_err());
+        assert_eq!(std::fs::read_dir(d.join("all")).unwrap().count(), 2, "a failed one leaves nothing");
+        let item = resolve(&made).unwrap().with(serde_json::json!({ "rain": 80 }).as_object());
+        assert_eq!((item.title.as_str(), item.media.kind()), ("My photo", "Living picture"));
+        assert_eq!((item.choices()["rain"]["value"].as_f64(), item.choices()["depth"]["value"].as_f64()), (Some(80.0), Some(60.0)));
         std::fs::remove_dir_all(d).unwrap();
     }
 

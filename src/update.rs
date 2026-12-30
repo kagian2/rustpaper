@@ -121,7 +121,7 @@ fn find() -> Result<Option<(String, String, String)>> {
 fn install(version: &str, file: &str, sha256: &str) -> Result<()> {
     let exe = std::env::current_exe()?;
     let home = exe.parent().context("no folder")?;
-    let new = local_dir().join("update");
+    let new = crate::admin::code_dir()?.join("update");
     let _ = std::fs::remove_dir_all(&new);
     std::fs::create_dir_all(&new)?;
     library::unpack(&format!("{RELEASES}/download/v{version}/{file}"), sha256, &new, |_| {})?;
@@ -169,7 +169,8 @@ fn replace(from: &Path, home: &Path, exe: &Path) -> Result<()> {
 /// Delete what the last update replaced.
 pub fn tidy() {
     // Copies of the taskbar library; the one Explorer uses cannot be deleted.
-    for f in std::fs::read_dir(local_dir()).into_iter().flatten().flatten() {
+    let code = crate::admin::code_dir().unwrap_or_else(|_| local_dir());
+    for f in std::fs::read_dir(code).into_iter().flatten().flatten() {
         let name = f.file_name().to_string_lossy().into_owned();
         if name.starts_with("taskbar-") && name.ends_with(".dll") {
             let _ = std::fs::remove_file(f.path());

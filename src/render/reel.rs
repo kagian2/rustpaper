@@ -189,6 +189,15 @@ pub fn reader(manager: &IMFDXGIDeviceManager, path: &Path, callback: Option<&IMF
         t.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
         t.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_NV12)?;
         r.SetCurrentMediaType(VIDEO, None, &t).context("no decoder for this film")?;
+        // Our own copies have their pictures in order, so the decoder need not
+        // keep some back to sort them. Other films would come out mixed up.
+        if path.starts_with(super::fit::dir()) {
+            let mut p = std::ptr::null_mut();
+            let decoder = r.GetServiceForStream(VIDEO, &GUID::zeroed(), &IMFTransform::IID, &mut p).map(|()| IMFTransform::from_raw(p));
+            if let Err(e) = decoder.and_then(|d| d.GetAttributes()?.SetUINT32(&MF_LOW_LATENCY, 1)) {
+                log::debug!("the decoder keeps its pictures: {e}");
+            }
+        }
         Ok(r)
     }
 }
@@ -535,3 +544,37 @@ impl Projector {
             Ok(c.VideoProcessorBlt(&self.processor, out, 0, &[stream])?)
         }
     }}
+
+#[cfg(test)]
+mod cost {
+    use super::*;
+
+    fn private() -> usize {
+        use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
+        let mut m = PROCESS_MEMORY_COUNTERS_EX::default();
+        unsafe { GetProcessMemoryInfo(GetCurrentProcess(), &mut m as *mut _ as _, size_of_val(&m) as u32).unwrap() };
+        m.PrivateUsage >> 20
+    }
+
+    /// Memory of a playing film. RP_FILM; in RUSTPAPER_HOME/fit it counts as one of ours.
+    #[test]
+    #[ignore]
+    fn cost_of_a_film() {
+        let gpu = Gpu::new().unwrap();
+        println!("device {} MB", private());
+        let film = PathBuf::from(std::env::var("RP_FILM").unwrap());
+        let r = Reel::get(&gpu.video, &film, 0.0).unwrap();
+        println!("open {} MB", private());
+        r.play(1, Some(true));
+        let (began, mut last) = (Instant::now(), -1.0);
+        while began.elapsed() < Duration::from_secs(std::env::var("RP_FOR").map_or(3, |v| v.parse().unwrap())) {
+            r.tick(1.0 / 30.0).unwrap();
+            for s in &r.inbox.lock().unwrap().shots {
+                assert!(s.at >= last, "{} after {last}", s.at);
+            }
+            last = r.now.borrow().as_ref().map_or(-1.0, |s| s.at);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        println!("playing {} MB, {} pictures", private(), r.count.get());
+    }
+}

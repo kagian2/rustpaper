@@ -6,9 +6,10 @@ use windows::Win32::Graphics::Direct2D::Common::*;
 
 use crate::{
     island::Spring,
-    paint::{Align, Canvas, WHITE, faded, rect},
+    paint::{Align, Canvas, rect},
     popup::inside,
     status::Voice,
+    theme::Skin,
 };
 
 pub const WIDE: f32 = 320.0;
@@ -101,51 +102,51 @@ impl Mixer {
 
     /// `icon` draws the one of a program, if it has it.
     pub fn draw(
-        &self, c: &Canvas, at: D2D_RECT_F, over: Option<Part>, held: Option<usize>, accent: D2D1_COLOR_F, sheet: D2D1_COLOR_F,
+        &self, c: &Canvas, at: D2D_RECT_F, over: Option<Part>, held: Option<usize>, skin: &Skin,
         icon: impl Fn(&str, D2D_RECT_F) -> bool,
     ) -> Result<()> {
         if self.seen.at < 0.01 {
             return Ok(());
         }
         c.veil((self.seen.at * 1.8).min(1.0), (1.0 - self.seen.at) * 14.0, || {
-            c.pill(at, 18.0, sheet)?;
-            c.outline(at, 18.0, 1.0, faded(WHITE, 0.1))?;
-            c.line("Sound", 14.0, 600, Align::Left, rect(at.left + EDGE + 8.0, at.top + 10.0, 160.0, 24.0), WHITE)?;
+            c.pill(at, 18.0, skin.base)?;
+            c.outline(at, 18.0, 1.0, skin.mark(0.1))?;
+            c.line("Sound", 14.0, 600, Align::Left, rect(at.left + EDGE + 8.0, at.top + 10.0, 160.0, 24.0), skin.text)?;
             let gear = Self::settings(at);
             if over == Some(Part::Settings) {
-                c.pill(gear, 8.0, faded(WHITE, 0.09))?;
+                c.pill(gear, 8.0, skin.mark(0.09))?;
             }
-            c.glyph('\u{E713}', 13.0, gear, faded(WHITE, 0.75))?;
+            c.glyph('\u{E713}', 13.0, gear, skin.ink(0.75))?;
             for (i, v) in self.voices.iter().enumerate() {
                 let r = Self::row(at, i);
                 let sign = rect(r.left + 4.0, r.top + 6.0, 34.0, 34.0);
                 if over == Some(Part::Sign(i)) {
-                    c.pill(sign, 9.0, faded(WHITE, 0.09))?;
+                    c.pill(sign, 9.0, skin.mark(0.09))?;
                 }
                 let quiet = v.quiet || v.volume == 0;
                 let small = rect(sign.left + 6.0, sign.top + 6.0, 22.0, 22.0);
                 let drawn = !v.file.is_empty() && !quiet && icon(&v.icon, small);
                 if !drawn {
-                    c.glyph(if quiet { '\u{E74F}' } else { '\u{E767}' }, 15.0, sign, faded(WHITE, if quiet { 0.5 } else { 0.9 }))?;
+                    c.glyph(if quiet { '\u{E74F}' } else { '\u{E767}' }, 15.0, sign, skin.ink(if quiet { 0.5 } else { 0.9 }))?;
                 }
                 let l = Self::line(at, i);
-                let ink = faded(WHITE, if quiet { 0.5 } else { 0.92 });
+                let ink = skin.ink(if quiet { 0.5 } else { 0.92 });
                 c.line(&v.name, 12.5, 400, Align::Left, rect(l.left, r.top + 3.0, l.right - l.left - 44.0, 18.0), ink)?;
                 let text = if v.quiet { "Off".to_string() } else { v.volume.to_string() };
-                c.line(&text, 12.0, 400, Align::Right, rect(l.right - 40.0, r.top + 3.0, 40.0, 18.0), faded(WHITE, 0.6))?;
-                c.pill(l, 3.0, faded(WHITE, 0.14))?;
+                c.line(&text, 12.0, 400, Align::Right, rect(l.right - 40.0, r.top + 3.0, 40.0, 18.0), skin.ink(0.6))?;
+                c.pill(l, 3.0, skin.mark(0.14))?;
                 let to = l.left + (l.right - l.left) * v.volume as f32 / 100.0;
                 if to > l.left + 1.0 {
-                    let color = if quiet { faded(WHITE, 0.3) } else if i == 0 { faded(WHITE, 0.9) } else { accent };
+                    let color = if quiet { skin.mark(0.3) } else if i == 0 { skin.mark(0.9) } else { skin.accent };
                     c.pill(D2D_RECT_F { right: to.max(l.left + 6.0), ..l }, 3.0, color)?;
                 }
                 // The handle shows where the hand is near it.
                 if held == Some(i) || held.is_none() && over == Some(Part::Line(i)) {
-                    c.pill(rect(to - 7.0, l.top - 4.0, 14.0, 14.0), 7.0, WHITE)?;
+                    c.pill(rect(to - 7.0, l.top - 4.0, 14.0, 14.0), 7.0, skin.text)?;
                 }
             }
             if self.voices.is_empty() {
-                c.line("No sound device", 12.5, 400, Align::Center, Self::row(at, 0), faded(WHITE, 0.55))?;
+                c.line("No sound device", 12.5, 400, Align::Center, Self::row(at, 0), skin.ink(0.55))?;
             }
             Ok(())
         })

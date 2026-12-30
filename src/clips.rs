@@ -195,6 +195,27 @@ pub fn take(id: &str, window: Option<HWND>) {
     });
 }
 
+/// Copy something of ours, and remember it like everything else.
+fn put(what: What, small: Option<Icon>) -> Result<()> {
+    write(&what)?;
+    if on() {
+        add(what, small);
+    }
+    Ok(())
+}
+
+pub fn put_text(text: &str) {
+    if let Err(e) = put(What::Text(text.into()), None) {
+        log::warn!("clipboard: {e:#}");
+    }
+}
+
+pub fn put_picture(p: &RgbaImage) -> Result<()> {
+    let mut png = std::io::Cursor::new(Vec::new());
+    p.write_to(&mut png, ImageFormat::Png)?;
+    put(What::Picture(png.into_inner(), p.dimensions()), Some(shrink(p)))
+}
+
 /// Drop the oldest ones there is no room for.
 fn tidy(all: &mut Vec<Clip>) {
     all.truncate(KEEP.load(SeqCst) as usize);

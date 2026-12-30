@@ -13,9 +13,10 @@ use windows_numerics::Matrix3x2;
 use crate::{
     glass::{self, Dwm, Picture},
     island::Spring,
-    paint::{Align, Canvas, Layer, WHITE, faded, rect},
+    paint::{Align, Canvas, Layer, faded, rect},
     popup::inside,
     switcher,
+    theme::Skin,
 };
 
 /// How tall the pictures are at most, and the line with the name above them.
@@ -180,30 +181,30 @@ impl Peek {
         Some((i, inside(Self::cross(self.cards[i].at), x, y)))
     }
 
-    pub fn draw(&self, c: &Canvas, over: Option<(usize, bool)>, front: isize, sheet: D2D1_COLOR_F) -> Result<()> {
+    pub fn draw(&self, c: &Canvas, over: Option<(usize, bool)>, front: isize, skin: &Skin) -> Result<()> {
         if self.seen.at < 0.01 || self.cards.is_empty() {
             return Ok(());
         }
         c.veil((self.seen.at * 1.8).min(1.0), self.down(), || {
-            c.pill(self.place, 14.0, sheet)?;
-            c.outline(self.place, 14.0, 1.0, faded(WHITE, 0.11))?;
+            c.pill(self.place, 14.0, skin.base)?;
+            c.outline(self.place, 14.0, 1.0, skin.mark(0.11))?;
             for (i, card) in self.cards.iter().enumerate() {
                 let on = over.filter(|o| o.0 == i);
                 if on.is_some() || card.window == front {
-                    c.pill(card.at, 10.0, faded(WHITE, if on.is_some() { 0.11 } else { 0.05 }))?;
+                    c.pill(card.at, 10.0, skin.mark(if on.is_some() { 0.11 } else { 0.05 }))?;
                 }
                 let room = card.at.right - card.at.left - 2.0 * PAD - if on.is_some() { 24.0 } else { 0.0 };
-                c.line(&card.title, 12.0, 400, Align::Left, rect(card.at.left + PAD + 1.0, card.at.top, room, NAME), faded(WHITE, 0.92))?;
+                c.line(&card.title, 12.0, 400, Align::Left, rect(card.at.left + PAD + 1.0, card.at.top, room, NAME), skin.ink(0.92))?;
                 if let Some((_, cross)) = on {
                     let r = Self::cross(card.at);
                     if cross {
-                        c.pill(r, 7.0, D2D1_COLOR_F { r: 0.77, g: 0.17, b: 0.11, a: 1.0 })?;
+                        c.pill(r, 7.0, skin.bad)?;
                     }
-                    c.glyph('\u{E8BB}', 8.5, r, faded(WHITE, 0.9))?;
+                    c.glyph('\u{E8BB}', 8.5, r, if cross { faded(skin.on(skin.bad), 0.9) } else { skin.ink(0.9) })?;
                 }
                 if card.live.is_none() {
                     let r = rect(card.at.left + PAD, card.at.top + NAME, card.at.right - card.at.left - 2.0 * PAD, card.at.bottom - card.at.top - NAME - PAD);
-                    c.pill(r, 6.0, faded(WHITE, 0.05))?;
+                    c.pill(r, 6.0, skin.mark(0.05))?;
                 }
             }
             Ok(())

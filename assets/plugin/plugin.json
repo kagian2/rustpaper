@@ -1,0 +1,13 @@
+{
+  "name": "Day progress",
+  "author": "RustPaper",
+  "about": "How much of today is over, and the song that plays",
+  "page": "index.html",
+  "width": 320,
+  "height": 96,
+  "wants": ["music"],
+  "sites": [],
+  "actions": [
+    { "id": "swap", "name": "Swap day and week" }
+  ]
+}

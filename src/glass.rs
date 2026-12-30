@@ -25,17 +25,17 @@ use windows::Win32::{
     Foundation::*,
     Graphics::{Direct2D::{Common::*, *}, Direct3D11::ID3D11Device, DirectComposition::*, Dwm::*, Dxgi::IDXGIDevice, Gdi::*},
     System::{Com::*, LibraryLoader::*, Threading::GetCurrentThreadId},
-    UI::{Accessibility::*, HiDpi::GetDpiForWindow, WindowsAndMessaging::*},
+    UI::{Accessibility::*, WindowsAndMessaging::*},
 };
 use windows_core::{HRESULT, Interface, PCSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
-use crate::{colors::Rgb, config, paint::{self, Canvas, WHITE, faded, rect}, platform::{self, class_name}};
+use crate::{colors::Rgb, config, dock, island::Spring, paint::{self, Canvas, WHITE, faded, rect}, platform};
 
 #[derive(Clone, PartialEq)]
 pub struct Wish {
-    /// Space around the taskbar and its corners.
-    pub bar: Option<(u32, u32)>,
+    /// Behind the bar that `dock.rs` shows.
+    pub bar: bool,
     pub color: Rgb,
     pub look: config::Glass,
 }
@@ -51,7 +51,7 @@ pub fn wish(new: Wish) {
     if now.as_ref() == Some(&new) {
         return;
     }
-    let on = new.bar.is_some();
+    let on = new.bar;
     *now = Some(new);
     drop(now);
     match THREAD.load(SeqCst) {
@@ -212,6 +212,7 @@ struct Pane {
     dwm: Dwm,
     dev: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
+    root: IDCompositionVisual2,
     live: Option<Picture>,
     /// All of the picture, without the tint and the light in front of it.
     glass: IDCompositionVisual3,
@@ -266,7 +267,7 @@ impl Pane {
             light.SetContent(canvas.swap())?;
             root.AddVisual(&light, true, &glass)?;
             Ok(Self {
-                hwnd, dwm, dev, _target: target, live: None, glass: glass.cast()?, inner, shift, edge, blur, canvas, shape: None,
+                hwnd, dwm, dev, _target: target, root, live: None, glass: glass.cast()?, inner, shift, edge, blur, canvas, shape: None,
                 at: RECT::default(), rest: RECT::default(), from: RECT::default(), without: Vec::new(), shown: false, again: SETTLE.len(), since: Instant::now(),
             })
         }
@@ -475,41 +476,16 @@ unsafe extern "system" fn event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object
         EVENT_SYSTEM_FOREGROUND => true,
         // Some window went above or below others.
         EVENT_OBJECT_REORDER => hwnd == unsafe { GetDesktopWindow() },
-        _ => object == OBJID_WINDOW.0 && child == 0 && is_bar(hwnd),
+        _ => object == OBJID_WINDOW.0 && child == 0,
     };
     if matters {
         DIRTY.set(true);
     }
 }
 
-fn is_bar(h: HWND) -> bool {
-    matches!(class_name(h).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd")
-}
-
-fn bars() -> Vec<HWND> {
-    let mut all = Vec::new();
-    for class in [w!("Shell_TrayWnd"), w!("Shell_SecondaryTrayWnd")] {
-        let mut last = None;
-        while let Ok(h) = unsafe { FindWindowExW(None, last, class, None) } {
-            all.push(h);
-            last = Some(h);
-        }
-    }
-    all
-}
-
 fn hook(from: u32, to: u32, process: u32) -> HWINEVENTHOOK {
     // Our own changes to the order are no news.
     unsafe { SetWinEventHook(from, to, None, Some(event), process, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS) }
-}
-
-/// Whether something else is where the middle of a taskbar is, as a game in
-/// full screen is.
-fn covered(bar: HWND, r: RECT) -> bool {
-    unsafe {
-        let top = GetWindowLongPtrW(bar, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0;
-        !top && GetAncestor(WindowFromPoint(POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 }), GA_ROOT) != bar
-    }
 }
 
 /// Whether Windows draws the title bar of this window, and not the app.
@@ -548,19 +524,13 @@ impl Drop for Hooks {
     }
 }
 
-fn process(h: HWND) -> u32 {
-    let mut id = 0;
-    unsafe { GetWindowThreadProcessId(h, Some(&mut id)) };
-    id
-}
-
 #[derive(Default)]
 struct Glass {
     shop: Option<Workshop>,
     bars: Vec<(isize, Pane)>,
     failed: bool,
-    /// A taskbar is there, but something is in front of it.
-    waits: bool,
+    /// When it last came or went.
+    moves: Option<(Instant, f32)>,
 }
 
 impl Glass {
@@ -584,51 +554,46 @@ impl Glass {
     }
 
     fn taskbars(&mut self, w: &Wish) -> Result<()> {
-        let Some((margin, radius)) = w.bar else {
+        if !w.bar {
             self.bars.clear();
             return Ok(());
+        }
+        let Some(b) = dock::band() else {
+            self.bars.iter_mut().for_each(|b| b.1.hide());
+            self.moves = None;
+            return Ok(());
         };
-        self.waits = false;
-        let all = bars();
-        self.bars.retain(|(h, _)| all.iter().any(|b| b.0 as isize == *h));
-        for bar in all {
-            let key = bar.0 as isize;
-            if !self.bars.iter().any(|b| b.0 == key) {
-                let pane = self.pane()?;
-                self.bars.push((key, pane));
+        if self.bars.is_empty() {
+            let pane = self.pane()?;
+            self.bars.push((b.window, pane));
+        }
+        let pane = &mut self.bars[0].1;
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        unsafe {
+            let bar = HWND(b.window as _);
+            let _ = GetMonitorInfoW(MonitorFromRect(&b.at, MONITOR_DEFAULTTONEAREST), &mut info);
+            if self.moves != Some(b.moves) {
+                // It comes and goes together with what is on it.
+                self.moves = Some(b.moves);
+                let on = b.moves.1 > 0.0;
+                let from = Spring { to: b.moves.1, ..Spring::new(1.0 - b.moves.1) };
+                paint::glide(&pane.dev, &pane.root, from, b.deep, if on { 1.0 } else { dock::HASTE })?;
             }
-            let Some((_, pane)) = self.bars.iter_mut().find(|b| b.0 == key) else { continue };
-            let mut r = RECT::default();
-            unsafe {
-                let monitor = MonitorFromWindow(bar, MONITOR_DEFAULTTONEAREST);
-                let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-                let _ = GetMonitorInfoW(monitor, &mut info);
-                let there = GetWindowRect(bar, &mut r).is_ok() && IsWindowVisible(bar).as_bool();
-                let m = info.rcMonitor;
-                let seen = r.bottom.min(m.bottom) - r.top.max(m.top);
-                // Hidden by itself, all but a thin line of it.
-                let away = !there || seen < 8;
-                if away || covered(bar, r) {
-                    self.waits |= !away;
-                    pane.hide();
-                    continue;
-                }
-                let scale = GetDpiForWindow(bar).max(96) as f32 / 96.0;
-                let (x, y) = ((margin as f32 * 2.0 * scale) as i32, (margin as f32 / 2.0 * scale) as i32);
-                let at = RECT { left: r.left + x, top: r.top + y, right: r.right - x, bottom: r.bottom - y };
-                let radius = (margin > 0).then(|| (radius as f32 * scale).min((at.bottom - at.top) as f32 / 2.0));
-                let up = (r.bottom - m.bottom).max(0) - (m.top - r.top).max(0);
-                let rest = RECT { top: at.top - up, bottom: at.bottom - up, ..at };
-                pane.show(at, rest, m, radius, w, vec![key, pane.hwnd.0 as isize])?;
-                // Directly below the bar, whatever comes to the front.
-                if GetWindow(bar, GW_HWNDNEXT).ok() != Some(pane.hwnd) {
-                    let _ = SetWindowPos(pane.hwnd, Some(bar), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
-                }
+            pane.show(b.at, b.at, info.rcMonitor, b.round, w, vec![b.window, pane.hwnd.0 as isize])?;
+            // Directly below the bar, whatever comes to the front.
+            if GetWindow(bar, GW_HWNDNEXT).ok() != Some(pane.hwnd) {
+                let _ = SetWindowPos(pane.hwnd, Some(bar), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
             }
         }
         Ok(())
     }
+}
 
+/// The bar moved.
+pub fn wake() {
+    if let id @ 1.. = THREAD.load(SeqCst) {
+        let _ = unsafe { PostThreadMessageW(id, WM_WISH, WPARAM(0), LPARAM(0)) };
+    }
 }
 
 fn run() {
@@ -643,23 +608,17 @@ fn run() {
             windows::Win32::System::Threading::THREAD_PRIORITY_HIGHEST,
         );
         let mut g = Glass::default();
-        let mut hooks: Option<(u32, Hooks)> = None;
+        let mut hooks: Option<Hooks> = None;
         let mut told = Instant::now();
         loop {
             let Some(w) = WISH.lock().unwrap().clone() else { return };
-            let on = w.bar.is_some() && !g.failed;
+            let on = w.bar && !g.failed;
             if on {
-                let explorer = bars().first().map_or(0, |b| process(*b));
-                if hooks.as_ref().map(|h| h.0) != Some(explorer) {
-                    let mut all = vec![
+                if hooks.is_none() {
+                    hooks = Some(Hooks(vec![
                         hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND, 0),
                         hook(EVENT_OBJECT_REORDER, EVENT_OBJECT_REORDER, 0),
-                    ];
-                    if explorer != 0 {
-                        all.push(hook(EVENT_OBJECT_CREATE, EVENT_OBJECT_HIDE, explorer));
-                        all.push(hook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, explorer));
-                    }
-                    hooks = Some((explorer, Hooks(all)));
+                    ]));
                 }
             } else {
                 hooks = None;
@@ -675,7 +634,6 @@ fn run() {
                 // Explorer takes a while to show its bar again or to put it in
                 // front, and says nothing when it is done.
                 true if told.elapsed().as_millis() < 2500 => 50,
-                true if g.waits => 400,
                 // Events tell everything; this is only to be sure.
                 true => 4000,
                 false => u32::MAX,
@@ -727,44 +685,5 @@ mod tests {
         // At the bottom edge the picture still reaches the end of the pane.
         let m = lens((1920.0, 48.0), 100, (0, SPARE));
         assert!((48 + SPARE) as f32 * m.M22 + m.M32 >= 48.0 && m.M31 <= 0.0);
-    }
-
-    /// A stand-in taskbar slides in at the bottom of the monitor at `RP_AT`
-    /// ("x,y,width,height"), twice, with glass behind it.
-    #[test]
-    #[ignore]
-    fn glass_behind_a_bar() {
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            let _ = windows::Win32::UI::HiDpi::SetThreadDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-            let at: Vec<i32> = std::env::var("RP_AT").unwrap().split(',').map(|v| v.parse().unwrap()).collect();
-            let (x, wide, end) = (at[0], at[2], at[1] + at[3]);
-            let me = GetModuleHandleW(None).unwrap();
-            RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(proc), hInstance: me.into(), lpszClassName: w!("Shell_SecondaryTrayWnd"), ..Default::default() });
-            let ex = WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT;
-            let bar = CreateWindowExW(ex, w!("Shell_SecondaryTrayWnd"), None, WS_POPUP, x, end - 2, wide, 48, None, None, Some(me.into()), None).unwrap();
-            let _ = SetLayeredWindowAttributes(bar, COLORREF(0), 1, LWA_ALPHA);
-            let _ = ShowWindow(bar, SW_SHOWNOACTIVATE);
-            let w = Wish { bar: Some(std::env::var("RP_FLOAT").map_or((0, 0), |_| (5, 22))), color: [40, 30, 30], look: config::Glass::default() };
-            let mut g = Glass::default();
-            let mut slide = |from: i32, to: i32, hold: u64| {
-                let start = Instant::now();
-                let mut slowest = 0;
-                while (start.elapsed().as_millis() as u64) < 200 + hold {
-                    let t = (start.elapsed().as_millis() as f32 / 200.0).min(1.0);
-                    let top = end - (from as f32 + (to - from) as f32 * t) as i32;
-                    let _ = SetWindowPos(bar, None, x, top, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-                    let one = Instant::now();
-                    g.update(&w).unwrap();
-                    slowest = slowest.max(one.elapsed().as_millis());
-                    let _ = DwmFlush();
-                }
-                println!("BAR {from} to {to}: slowest update {slowest} ms");
-            };
-            for _ in 0..2 {
-                slide(2, 48, 2200);
-                slide(48, 2, 300);
-            }
-        }
     }
 }

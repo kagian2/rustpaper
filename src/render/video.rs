@@ -33,6 +33,7 @@ use super::{
 use crate::{
     config::{Adjust, Config, Fit},
     gpu::{Gpu, Surface},
+    parallax,
 };
 
 #[implement(IMFMediaEngineNotify)]
@@ -251,6 +252,8 @@ pub struct Video {
     volume: u32,
     position: f64,
     adjust: Adjust,
+    parallax: u32,
+    drift: [f32; 2],
 }
 
 impl Video {
@@ -274,6 +277,8 @@ impl Video {
             volume: 0,
             position: 0.0,
             adjust: Adjust::default(),
+            parallax: 0,
+            drift: [0.0; 2],
         })
     }
 
@@ -389,7 +394,8 @@ impl Video {
     /// The part of a film of this size to show, 0..1, and where on the screen.
     fn cut(&self, size: (u32, u32)) -> (MFVideoNormalizedRect, RECT) {
         let (dw, dh) = self.surface.size;
-        let (scale, offset) = place_adjusted(size, (dw, dh), self.fit, &self.adjust);
+        let at = place_adjusted(size, (dw, dh), self.fit, &self.adjust);
+        let (scale, offset) = parallax::moved(at, self.parallax, self.drift, self.fit == Fit::Contain);
         // Cropping happens on the source side, black bars on the target side.
         let clip = |s: f32, o: f32| (o.max(0.0), (o + s).min(1.0));
         let (l, r) = clip(scale[0], offset[0]);
@@ -449,6 +455,8 @@ impl Wallpaper for Video {
         if std::mem::replace(&mut self.fps, frame.fps) != frame.fps {
             self.news = None;
         }
+        // Seen with the next picture; a film needs no more of them for that.
+        self.drift = frame.drift;
         if matches!(self.film, Film::Resting) {
             self.wake()?;
         }
@@ -526,8 +534,15 @@ impl Wallpaper for Video {
         self.shown > 0
     }
 
+    fn drifts(&self) -> bool {
+        self.parallax > 0
+    }
+
     fn configure(&mut self, config: &Config) {
         self.volume = config.wallpaper.volume.min(100);
+        if std::mem::replace(&mut self.parallax, config.wallpaper.parallax) != self.parallax {
+            self.shown = 0;
+        }
         // Sound came on, or went off: the other player takes over in place.
         let right = match self.film {
             Film::Resting => true,
@@ -609,7 +624,7 @@ mod tests {
             let mut run = |v: &mut Video, secs: f64| {
                 let began = Instant::now();
                 while began.elapsed().as_secs_f64() < secs {
-                    v.frame(&gpu, &Frame { time: 0.0, fps: env("RP_FPS", 30.0) as u32, cursor: None, audio: &bands }).unwrap();
+                    v.frame(&gpu, &Frame { time: 0.0, fps: env("RP_FPS", 30.0) as u32, cursor: None, drift: [0.0; 2], taps: &[], audio: &bands }).unwrap();
                     calls += 1;
                     let left = v.next().unwrap_or(Instant::now() + ASK).saturating_duration_since(Instant::now());
                     if !left.is_zero() {
@@ -655,7 +670,7 @@ mod tests {
             let began = Instant::now();
             while began.elapsed() < Duration::from_secs(secs) {
                 for v in all.iter_mut() {
-                    v.frame(&gpu, &Frame { time: 0.0, fps: 30, cursor: None, audio: &crate::audio::SILENCE }).unwrap();
+                    v.frame(&gpu, &Frame { time: 0.0, fps: 30, cursor: None, drift: [0.0; 2], taps: &[], audio: &crate::audio::SILENCE }).unwrap();
                 }
                 std::thread::sleep(ASK);
             }

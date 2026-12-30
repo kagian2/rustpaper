@@ -15,14 +15,19 @@ pub enum Cmd {
     /// `None` means every monitor.
     Set { source: String, monitor: Option<String> },
     Add(String),
+    /// A file for the soundboard.
+    Sound(String),
     Remove(String),
     Import,
     /// Fetch the wallpaper library, or stop doing so.
     Download(bool),
     /// Library files that are ready to use.
     Downloaded(Vec<String>),
-    /// Settings changed in the window: section, key, value.
+    /// Settings changed in the window: section, key, value. Without a key, the
+    /// value holds several of them.
     Change(String, String, serde_json::Value),
+    /// The same while a slider moves. It is not written to disk.
+    Slide(String, String, serde_json::Value),
     Autostart(bool),
     Pause(Option<bool>),
     Next,
@@ -42,8 +47,16 @@ pub enum Cmd {
     Adjust { source: String, adjust: Option<Adjust>, save: bool },
     /// One of the settings a web wallpaper brings itself; `None` resets all.
     Property { source: String, change: Option<(String, serde_json::Value)>, save: bool },
-    /// Get the interactive wallpapers.
-    Extras,
+    /// Save, use or drop a look of the whole desktop.
+    Profile { name: String, how: Keep },
+    /// Save a setup as a file: which one, or none for how it is now.
+    Pack { name: Option<String>, to: String },
+    /// A setup from a file, with its wallpaper.
+    Setup { name: String, look: serde_json::Value, wallpaper: Option<String> },
+    /// Begin the screensaver now.
+    Saver,
+    /// Get the interactive wallpapers, or stop doing so.
+    Extras(bool),
     Favorite(String, bool),
     /// Take another wallpaper program off this PC.
     Uninstall(String),
@@ -63,6 +76,13 @@ pub enum Cmd {
     /// The settings window wants fresh numbers.
     Report,
     Quit,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum Keep {
+    Save,
+    Use,
+    Drop,
 }
 
 static QUEUE: Mutex<VecDeque<Cmd>> = Mutex::new(VecDeque::new());
@@ -94,11 +114,21 @@ RustPaper: live wallpapers that stay off your GPU
                                         open the picker, or steer it
   rustpaper start | overview | clipboard
                                         open or close one of them
+  rustpaper profile <name>              use a saved look of the desktop
+  rustpaper profile save|drop <name>    save the one of now, or forget one
+  rustpaper saver                       begin the screensaver now
   rustpaper tile left|right|up|down [move|size]
                                         use the window there, change places
                                         with it, or move the line between
   rustpaper tile float | monitor        let the window in use float, or stop
                                         arranging windows on its monitor
+  rustpaper tile fill                   let it fill the monitor for a moment
+  rustpaper top                         keep the window in use above others
+  rustpaper snip                        take a screenshot
+  rustpaper board                       open the soundboard
+  rustpaper replay                      save the last seconds of a game
+  rustpaper scratch                     bring up the chosen program, or send
+                                        it away
   rustpaper snapshot <shader> <out.png> render one frame to a file
 
 <wallpaper> is an image, GIF, video, .html or .glsl file, a web address, a
@@ -117,6 +147,10 @@ pub fn parse(words: &[&str]) -> Option<Cmd> {
         ["resume"] => Cmd::Pause(Some(false)),
         ["next"] => Cmd::Next,
         ["previous"] => Cmd::Step { back: true, at: None },
+        ["profile", name] => Cmd::Profile { name: name.to_string(), how: Keep::Use },
+        ["profile", "save", name] => Cmd::Profile { name: name.to_string(), how: Keep::Save },
+        ["profile", "drop", name] => Cmd::Profile { name: name.to_string(), how: Keep::Drop },
+        ["saver"] => Cmd::Saver,
         ["reload"] => Cmd::Reload,
         ["quit"] => Cmd::Quit,
         _ => return None,
@@ -135,5 +169,9 @@ mod tests {
         assert_eq!(parse(&["set", "a b.mp4", "two"]), None);
         assert_eq!(parse(&["resume"]), Some(Cmd::Pause(Some(false))));
         assert_eq!(parse(&["frobnicate"]), None);
+        let profile = |name: &str, how| Some(Cmd::Profile { name: name.into(), how });
+        assert_eq!(parse(&["profile", "At work"]), profile("At work", Keep::Use));
+        assert_eq!(parse(&["profile", "save", "At work"]), profile("At work", Keep::Save));
+        assert_eq!(parse(&["profile"]), None);
     }
 }

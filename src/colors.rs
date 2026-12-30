@@ -47,7 +47,7 @@ pub fn of_file(path: &Path) -> Option<Rgb> {
 
 /// `#rrggbb`.
 pub fn parse(text: &str) -> Option<Rgb> {
-    let n = u32::from_str_radix(text.strip_prefix('#').filter(|t| t.len() == 6)?, 16).ok()?;
+    let n = u32::from_str_radix(text.strip_prefix('#').filter(|t| t.len() == 6 && t.bytes().all(|b| b.is_ascii_hexdigit()))?, 16).ok()?;
     Some([(n >> 16) as u8, (n >> 8) as u8, n as u8])
 }
 
@@ -67,6 +67,7 @@ mod tests {
         assert!(b > r && b > g && light([r as f32, g as f32, b as f32]) >= 130.0);
         assert_eq!(accent(grey), [200, 200, 205]);
         assert_eq!((parse("#ff8000"), parse("#ff80"), parse("auto")), (Some([255, 128, 0]), None, None));
+        assert_eq!((parse("#+f8000"), parse("#\u{e9}\u{e9}\u{e9}")), (None, None));
         assert_eq!(bgr([1, 2, 3]), 0x030201);
     }
 }

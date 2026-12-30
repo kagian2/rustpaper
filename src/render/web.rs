@@ -137,6 +137,8 @@ impl Browser {
             engine: matches!(from, Media::Page { props: Props::WallpaperEngine(_), .. }),
             sent_fps: 0,
             cursor: None,
+            clicks: false,
+            pressed: false,
             style: Default::default(),
         };
         let view = &web.view;
@@ -146,6 +148,7 @@ impl Browser {
             )?;
             web.controller.SetBounds(RECT { left: 0, top: 0, right: size.0 as i32, bottom: size.1 as i32 })?;
             lock_down(view)?;
+            stay(view)?;
             let props = match from {
                 Media::Page { props: Props::Lively(p), .. } => {
                     serde_json::json!({ "lively": lively_values(p) })
@@ -223,6 +226,9 @@ pub struct Web {
     engine: bool,
     sent_fps: u32,
     cursor: Option<(i32, i32)>,
+    /// Clicks are passed on, as set, and the button is down.
+    clicks: bool,
+    pressed: bool,
     /// CSS filter and transform.
     style: [String; 2],
 }
@@ -233,6 +239,82 @@ impl Web {
             let _ = self.view.PostWebMessageAsJson(&HSTRING::from(json.to_string()));
         }
     }
+}
+
+impl Web {
+    /// Tell the page about the mouse, in pixels from its top left.
+    fn mouse(&self, what: &str, (x, y): (i32, i32)) -> Result<()> {
+        let mut scale = 1.0;
+        unsafe {
+            let _ = self.controller.cast::<ICoreWebView2Controller3>()?.RasterizationScale(&mut scale);
+            let mut event = serde_json::json!({ "type": what, "x": x as f64 / scale, "y": y as f64 / scale });
+            if self.pressed || what != "mouseMoved" {
+                event["button"] = "left".into();
+                event["buttons"] = ((what != "mouseReleased") as u32).into();
+                event["clickCount"] = ((what != "mouseMoved") as u32).into();
+            }
+            let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
+            let _ = self.view.CallDevToolsProtocolMethod(w!("Input.dispatchMouseEvent"), &HSTRING::from(event.to_string()), &done);
+        }
+        Ok(())
+    }
+
+    fn press(&mut self, down: bool, at: (i32, i32)) -> Result<()> {
+        if self.pressed == down {
+            return Ok(());
+        }
+        self.pressed = down;
+        self.mouse(if down { "mousePressed" } else { "mouseReleased" }, at)
+    }
+}
+
+/// A click may not turn the wallpaper into another site, start a program or
+/// fetch a file.
+fn stay(view: &ICoreWebView2) -> Result<()> {
+    let mut token = 0;
+    unsafe {
+        view.add_NavigationStarting(
+            &NavigationStartingEventHandler::create(Box::new(|here, args| {
+                let (Some(here), Some(a)) = (here, args) else { return Ok(()) };
+                let (mut by_hand, mut to, mut from) = (Default::default(), PWSTR::null(), PWSTR::null());
+                a.IsUserInitiated(&mut by_hand)?;
+                a.Uri(&mut to)?;
+                here.Source(&mut from)?;
+                let (to, from) = (take_pwstr(to), take_pwstr(from));
+                // Our own first step counts as one by hand, too.
+                if by_hand.as_bool() && from != "about:blank" && host(&to) != host(&from) {
+                    a.SetCancel(true)?;
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        if let Ok(v) = view.cast::<ICoreWebView2_4>() {
+            v.add_DownloadStarting(
+                &DownloadStartingEventHandler::create(Box::new(|_, args| match args {
+                    Some(a) => a.SetCancel(true),
+                    None => Ok(()),
+                })),
+                &mut token,
+            )?;
+        }
+        if let Ok(v) = view.cast::<ICoreWebView2_18>() {
+            v.add_LaunchingExternalUriScheme(
+                &LaunchingExternalUriSchemeEventHandler::create(Box::new(|_, args| match args {
+                    Some(a) => a.SetCancel(true),
+                    None => Ok(()),
+                })),
+                &mut token,
+            )?;
+        }
+    }
+    Ok(())
+}
+
+/// `https://a.b/c?d` is at `https://a.b`.
+fn host(url: &str) -> &str {
+    let start = url.find("://").map_or(0, |i| i + 3);
+    url[start..].find(['/', '?', '#']).map_or(url, |i| &url[..start + i])
 }
 
 /// A cover as text, the way pages take it.
@@ -291,29 +373,24 @@ impl Wallpaper for Web {
                 self.send(serde_json::json!({ "system": l }));
             }
         }
-        if let Some((x, y)) = f.cursor
+        if let Some(at) = f.cursor
             && self.cursor != f.cursor
         {
             // The desktop swallows mouse input, so moves are passed along.
-            let mut scale = 1.0;
-            unsafe {
-                let _ = self.controller.cast::<ICoreWebView2Controller3>()?.RasterizationScale(&mut scale);
-                let event = serde_json::json!({
-                    "type": "mouseMoved", "x": x as f64 / scale, "y": y as f64 / scale
-                });
-                let done = CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(())));
-                let _ = self.view.CallDevToolsProtocolMethod(
-                    w!("Input.dispatchMouseEvent"),
-                    &HSTRING::from(event.to_string()),
-                    &done,
-                );
-            }
+            self.mouse("mouseMoved", at)?;
         }
         self.cursor = f.cursor;
+        for &(down, at) in f.taps {
+            self.press(down, at)?;
+        }
         Ok(())
     }
 
     fn set_paused(&mut self, paused: bool, hidden: bool) {
+        if paused && self.pressed {
+            // It would be held forever.
+            let _ = self.press(false, self.cursor.unwrap_or_default());
+        }
         self.send(serde_json::json!({ "paused": paused }));
         self.sent_fps = 0;
         unsafe {
@@ -365,10 +442,15 @@ impl Wallpaper for Web {
         if let Ok(v) = self.view.cast::<ICoreWebView2_8>() {
             let _ = unsafe { v.SetIsMuted(config.wallpaper.volume == 0) };
         }
+        self.clicks = config.wallpaper.clicks;
     }
 
     fn wants_audio(&self) -> bool {
         self.wants_audio.get()
+    }
+
+    fn wants_taps(&self) -> bool {
+        self.clicks || self.pressed
     }
 }
 
@@ -389,5 +471,79 @@ mod tests {
     fn base64_like_everyone_else() {
         let all = ["", "f", "fo", "foo", "foob"].map(|t| super::base64(t.as_bytes()));
         assert_eq!(all, ["", "Zg==", "Zm8=", "Zm9v", "Zm9vYg=="]);
+    }
+
+    #[test]
+    fn knows_when_a_link_leads_away() {
+        use super::host;
+        assert_eq!(host("https://a.b/c?d"), host("https://a.b#x"));
+        assert_ne!(host("https://a.b.evil/c"), host("https://a.b/c"));
+        assert_ne!(host("steam://run/1"), host("https://run/1"));
+        assert_eq!((host("mailto:x@y.z"), host("https://ü.de/ß")), ("mailto:x@y.z", "https://ü.de"));
+    }
+
+    /// A page in a window nobody sees. Set `RUSTPAPER_HOME` to an empty folder.
+    #[test]
+    #[ignore]
+    fn clicks_arrive_and_links_stay() {
+        use super::*;
+        use windows::Win32::{System::Com::*, UI::WindowsAndMessaging::*};
+        assert!(std::env::var_os("RUSTPAPER_HOME").is_some());
+        let root = std::env::temp_dir().join(format!("rustpaper-click-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.html"), "<body style='margin:0'><a href='https://example.com/' style='position:absolute;left:300px;top:0;width:100px;height:100px'>away</a>\
+            <a href='steam://nothing' style='position:absolute;left:300px;top:200px;width:100px;height:100px'>program</a><script>let t='';\
+            for (const k of ['pointerdown','mousemove','pointerup','click']) addEventListener(k, e => { t += k[5]+k[7]+e.buttons+(e.isTrusted?'':'!')+' '; document.title = t; })</script>").unwrap();
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).unwrap();
+            let hwnd = CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP | WS_DISABLED, 0, 0, 800, 600, None, None, None, None).unwrap();
+            let front = GetForegroundWindow();
+            let gpu = Gpu::new().unwrap();
+            let mut web = Browser::default().open(hwnd, (800, 600), &Media::Page { root: root.clone(), file: "a.html".into(), props: Props::None }).unwrap();
+            let mut c = Config::default();
+            web.configure(&c);
+            assert!(!web.wants_taps());
+            c.wallpaper.clicks = true;
+            web.configure(&c);
+            assert!(web.wants_taps());
+            let run = |web: &mut Web, cursor, taps: &[(bool, (i32, i32))]| {
+                web.frame(&gpu, &Frame { time: 0.0, fps: 30, cursor, drift: [0.0; 2], taps, audio: &crate::audio::SILENCE }).unwrap();
+                for _ in 0..30 {
+                    let mut m = MSG::default();
+                    while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&m);
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            let read = |web: &Web| {
+                let (mut title, mut url) = (PWSTR::null(), PWSTR::null());
+                web.view.DocumentTitle(&mut title).unwrap();
+                web.view.Source(&mut url).unwrap();
+                (take_pwstr(title), take_pwstr(url))
+            };
+            for _ in 0..20 {
+                run(&mut web, None, &[]);
+                if web.arrived {
+                    break;
+                }
+            }
+            assert!(web.arrived, "the page did not load");
+            run(&mut web, Some((50, 50)), &[(true, (50, 50))]);
+            run(&mut web, Some((80, 60)), &[]);
+            run(&mut web, Some((80, 60)), &[(false, (80, 60))]);
+            let (title, url) = read(&web);
+            println!("{title} at {url}");
+            for at in [(350, 50), (350, 250)] {
+                run(&mut web, Some(at), &[(true, at), (false, at)]);
+                run(&mut web, Some(at), &[]);
+                run(&mut web, Some(at), &[]);
+                assert_eq!(read(&web).1, url, "a link led away");
+            }
+            println!("{}", read(&web).0);
+            println!("the window in use changed: {}", GetForegroundWindow() != front);
+            assert!(!web.pressed && !title.contains('!'));
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

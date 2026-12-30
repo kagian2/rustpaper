@@ -17,16 +17,18 @@ use windows::{
     Management::Deployment::PackageManager,
     Win32::{
         Foundation::ERROR_SUCCESS,
+        Storage::EnhancedStorage::PKEY_FileDescription,
         System::{Com::*, Registry::*},
-        UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL},
+        UI::{Shell::{IShellItem2, SHCreateItemFromParsingName, ShellExecuteW}, WindowsAndMessaging::SW_SHOWNORMAL},
     },
 };
 use windows_core::{HSTRING, PCWSTR, PWSTR, w};
 
 use crate::{
     cmd::{self, Cmd},
+    icons,
     platform::wide,
-    shop,
+    shop, switcher,
 };
 
 /// How a program leaves.
@@ -60,7 +62,7 @@ static FOUND: Mutex<(Vec<App>, Option<Instant>)> = Mutex::new((Vec::new(), None)
 static ASKED: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
 
 /// What is installed, as of a few seconds ago. The first call knows nothing.
-pub fn installed() -> Vec<App> {
+pub fn installed() -> Option<Vec<App>> {
     static LOOKING: AtomicBool = AtomicBool::new(false);
     let found = FOUND.lock().unwrap();
     if found.1.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) && !LOOKING.swap(true, SeqCst) {
@@ -73,8 +75,70 @@ pub fn installed() -> Vec<App> {
             LOOKING.store(false, SeqCst);
         });
     }
+    found.1?;
     let asked = ASKED.lock().unwrap();
-    found.0.iter().cloned().map(|a| App { asked: asked.contains(&a.id), ..a }).collect()
+    Some(found.0.iter().cloned().map(|a| App { asked: asked.contains(&a.id), ..a }).collect())
+}
+
+/// A program with a window, for the settings to choose from.
+#[derive(Clone, PartialEq, Serialize)]
+pub struct Running {
+    /// File name, like `game.exe`.
+    pub exe: String,
+    pub name: String,
+    /// The way `icons.rs` names it.
+    pub app: String,
+}
+
+/// Programs with a window, as of a few seconds ago. Only the open settings
+/// ask, and nothing is looked at when nobody does.
+pub fn running() -> Vec<Running> {
+    static LOOKING: AtomicBool = AtomicBool::new(false);
+    static NOW: Mutex<(Vec<Running>, Option<Instant>)> = Mutex::new((Vec::new(), None));
+    let now = NOW.lock().unwrap();
+    if now.1.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) && !LOOKING.swap(true, SeqCst) {
+        let before = now.0.clone();
+        std::thread::spawn(move || {
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let all = windowed(&before);
+            *NOW.lock().unwrap() = (all, Some(Instant::now()));
+            LOOKING.store(false, SeqCst);
+        });
+    }
+    now.0.clone()
+}
+
+/// `before` has names that need not be looked up again.
+fn windowed(before: &[Running]) -> Vec<Running> {
+    let mut all: Vec<Running> = Vec::new();
+    for window in switcher::shown() {
+        let Some(path) = icons::program(window) else { continue };
+        let exe = path.rsplit('\\').next().unwrap_or_default().to_string();
+        // Windows shows many Store apps through the same program.
+        let ours = std::env::current_exe().is_ok_and(|e| e == Path::new(&path));
+        if ours || exe.eq_ignore_ascii_case("ApplicationFrameHost.exe") || all.iter().any(|r| r.exe.eq_ignore_ascii_case(&exe)) {
+            continue;
+        }
+        let app = icons::source(window).unwrap_or_else(|| path.clone());
+        let known = before.iter().find(|r| r.app == app).map(|r| r.name.clone());
+        let name = known.or_else(|| described(&path)).unwrap_or_else(|| exe.trim_end_matches(".exe").to_string());
+        all.push(Running { exe, name, app });
+    }
+    all.sort_by_cached_key(|r| r.name.to_lowercase());
+    all
+}
+
+/// What a program calls itself.
+pub fn described(path: &str) -> Option<String> {
+    unsafe {
+        let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(path), None).ok()?;
+        let text = item.GetString(&PKEY_FileDescription).ok()?;
+        let name = text.to_string().ok();
+        CoTaskMemFree(Some(text.0 as _));
+        name.map(|n| n.trim().chars().take(60).collect::<String>()).filter(|n| !n.is_empty())
+    }
 }
 
 fn look() -> Vec<App> {
@@ -147,6 +211,9 @@ fn split(command: &str) -> Option<(&str, &str)> {
 }
 
 fn open(what: &str, with: &str) -> Result<()> {
+    if crate::admin::on() {
+        return crate::admin::start_normal(what, with, "", "open");
+    }
     let r = unsafe { ShellExecuteW(None, w!("open"), &HSTRING::from(what), &HSTRING::from(with), None, SW_SHOWNORMAL) };
     ensure!(r.0 as usize > 32, "Windows could not open {what}");
     Ok(())
@@ -321,5 +388,9 @@ mod tests {
             println!("found {}: {way}", a.name);
         }
         println!("found TranslucentTB at work: {}", translucent_runs());
+        let began = Instant::now();
+        let all = windowed(&[]);
+        println!("{} programs with a window in {:?}", all.len(), began.elapsed());
+        all.iter().for_each(|r| println!("  {} = {} ({})", r.exe, r.name, r.app));
     }
 }

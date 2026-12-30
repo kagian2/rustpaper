@@ -9,6 +9,7 @@
 use std::{
     sync::{
         Mutex,
+        atomic::{AtomicU8, Ordering::SeqCst},
         mpsc::{Receiver, RecvTimeoutError, Sender, channel},
     },
     time::{Duration, Instant},
@@ -22,10 +23,28 @@ use windows::Win32::{
     UI::WindowsAndMessaging::*,
 };
 use windows_core::{BOOL, Interface, w};
-use crate::{config::Flow, glass::{Dwm, Picture, unseen}};
+use crate::{config::{Curve, Flow}, glass::{Dwm, Picture, unseen}};
 
 /// Seconds.
 const LENGTH: f32 = 0.3;
+/// How far `Bounce` goes past the end, as a part of the way.
+const PAST: f32 = 1.0 / 27.0;
+
+static CURVE: AtomicU8 = AtomicU8::new(0);
+
+/// How movements of windows start and end.
+pub fn configure(c: Curve) {
+    CURVE.store(c as u8, SeqCst);
+}
+
+fn curve() -> Curve {
+    [Curve::Smooth, Curve::Quick, Curve::Bounce][CURVE.load(SeqCst) as usize % 3]
+}
+
+/// Seconds that a movement takes.
+fn length(speed: f32) -> f32 {
+    LENGTH / speed * if curve() == Curve::Quick { 0.75 } else { 1.0 }
+}
 /// Width of what arrives at the taskbar.
 const NECK: f32 = 44.0;
 
@@ -577,7 +596,7 @@ impl Act {
     fn seen(&self) -> Option<RECT> {
         let (from, to) = self.track?;
         let t = self.began.elapsed().as_secs_f32() / self.length.as_secs_f32().max(0.001);
-        let [l, t, r, b] = glide(t, sides(from), sides(to)).map(|v| v.round() as i32);
+        let [l, t, r, b] = glide(curve(), t, sides(from), sides(to)).map(|v| v.round() as i32);
         Some(RECT { left: l, top: t, right: r, bottom: b })
     }
 
@@ -586,7 +605,8 @@ impl Act {
         let t = (self.began.elapsed().as_secs_f32() / self.length.as_secs_f32()).min(1.0);
         match self.what {
             Move::Glide(_) => 0.0,
-            what => sunk(what, self.motion, t),
+            // Bouncing it may be a little above its place.
+            what => sunk(curve(), what, self.motion, t).max(0.0),
         }
     }
 }
@@ -712,6 +732,8 @@ impl Shop {
             holder: IDCompositionVisual2,
             before: RECT,
         }
+        // The same for all of it, should the setting change meanwhile.
+        let how = curve();
         let mut going: Vec<Going> = Vec::new();
         let mut old_acts = Vec::new();
         let now = Instant::now();
@@ -737,7 +759,7 @@ impl Shop {
                     let matrix = self.dev.CreateMatrixTransform()?;
                     holder.SetTransform(&matrix)?;
                     // The stage covers both places, also on two monitors.
-                    let room = around(from, s.to);
+                    let room = room(how, from, s.to);
                     pose(&matrix, (w, h), local(from, room))?;
                     self.dev.Commit()?;
                     SetWindowPos(over, Some(HWND_TOPMOST), room.left, room.top, room.right - room.left, room.bottom - room.top, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
@@ -782,14 +804,14 @@ impl Shop {
         while asked.elapsed() < Duration::from_millis(90) && !going.iter().all(there) {
             std::thread::sleep(Duration::from_millis(1));
         }
-        let length = LENGTH / speed;
+        let length = length(speed);
         let mut ready = Vec::new();
         for mut g in going {
             let result = (|| -> Result<()> {
                 let p = place(g.act.window).context("gone")?;
                 let (w, h) = (p.seen.right - p.seen.left, p.seen.bottom - p.seen.top);
                 let (x, y) = p.border;
-                let room = around(g.from, g.to);
+                let room = room(how, g.from, g.to);
                 unsafe {
                     let over = g.act.stage.over;
                     let picture = self.dwm.picture(over, g.act.window, RECT { left: x, top: y, right: x + w, bottom: y + h }, (w, h), &self.dev)?;
@@ -798,7 +820,7 @@ impl Shop {
                     let (a, b) = (local(g.from, room), local(p.seen, room));
                     let size = (w as f32, h as f32);
                     let at = |t: f32| {
-                        let [l, t, r, b] = glide(t, a, b);
+                        let [l, t, r, b] = glide(how, t, a, b);
                         [(r - l) / size.0, (b - t) / size.1, l, t]
                     };
                     for (k, (row, column)) in [(0, 0), (1, 1), (2, 0), (2, 1)].into_iter().enumerate() {
@@ -924,24 +946,26 @@ impl Shop {
             let (from, to) = (local(from), local(to));
             let point = ((point.0 - m.left) as f32, (point.1 - m.top) as f32);
             let (w, h) = (w as f32, h as f32);
-            let first = sunk_by.map_or(0.0, |s| resume(what, motion, s));
-            let length = LENGTH / speed * (1.0 - first);
+            let how = curve();
+            let first = sunk_by.map_or(0.0, |s| resume(how, what, motion, s));
+            let whole = length(speed);
+            let length = whole * (1.0 - first);
             let part = |t: f32| first + (1.0 - first) * t;
             // Scale and place of a strip at any time from 0 to 1.
             let path = |rows: (f32, f32), t: f32| -> [f32; 6] {
                 let t = part(t);
                 if pours {
-                    let line = |y| row(y, sunk(what, motion, t), from, point);
+                    let line = |y| row(y, sunk(how, what, motion, t), from, point);
                     return taper(w, rows.1 - rows.0, line(rows.0), line(rows.1));
                 }
                 let [l, top, r, b] = match what {
-                    Move::Glide(_) => glide(t, from, to),
-                    _ => shrink(sunk(what, motion, t), from, point),
+                    Move::Glide(_) => glide(how, t, from, to),
+                    _ => shrink(sunk(how, what, motion, t), from, point),
                 };
                 [(r - l) / w, (b - top) / h, l, top, 0.0, 0.0]
             };
             let fades = !pours && !matches!(what, Move::Glide(_));
-            let seen = |t: f32| 1.0 - smooth((sunk(what, motion, part(t)) - 0.3) / 0.7);
+            let seen = |t: f32| 1.0 - smooth((sunk(how, what, motion, part(t)) - 0.3) / 0.7);
             for s in &act.strips {
                 let at = path(s.rows, 0.0);
                 for (k, e) in s.matrix.elements().iter().enumerate() {
@@ -968,7 +992,7 @@ impl Shop {
             }
             self.dev.Commit()?;
             let now = Instant::now();
-            act.length = Duration::from_secs_f32(LENGTH / speed);
+            act.length = Duration::from_secs_f32(whole);
             act.began = now.checked_sub(act.length.mul_f32(first)).unwrap_or(now);
             // One picture later than the compositor, which begins at the next.
             act.end = now + Duration::from_secs_f32(length) + Duration::from_millis(12);
@@ -1015,6 +1039,19 @@ fn around(a: RECT, b: RECT) -> RECT {
     RECT { left: a.left.min(b.left), top: a.top.min(b.top), right: a.right.max(b.right), bottom: a.bottom.max(b.bottom) }
 }
 
+/// Everywhere a window comes by on its way, also when it goes too far.
+fn room(how: Curve, from: RECT, to: RECT) -> RECT {
+    if how != Curve::Bounce {
+        return around(from, to);
+    }
+    let past = |a: i32, b: i32| {
+        let more = (b - a) as f32 * PAST;
+        b + if more < 0.0 { more.floor() } else { more.ceil() } as i32
+    };
+    let far = RECT { left: past(from.left, to.left), top: past(from.top, to.top), right: past(from.right, to.right), bottom: past(from.bottom, to.bottom) };
+    around(around(from, to), far)
+}
+
 /// Put a picture of this size there.
 unsafe fn pose(m: &IDCompositionMatrixTransform, (w, h): (i32, i32), [l, t, r, b]: [f32; 4]) -> windows_core::Result<()> {
     unsafe {
@@ -1026,8 +1063,14 @@ unsafe fn pose(m: &IDCompositionMatrixTransform, (w, h): (i32, i32), [l, t, r, b
 }
 
 /// Quick at once, then a long soft end.
-fn arrive(t: f32) -> f32 {
-    1.0 - (1.0 - t.clamp(0.0, 1.0)).powi(4)
+fn arrive(how: Curve, t: f32) -> f32 {
+    let left = 1.0 - t.clamp(0.0, 1.0);
+    match how {
+        Curve::Smooth => 1.0 - left.powi(4),
+        Curve::Quick => 1.0 - left.powi(6),
+        // There halfway, then a little too far (see `PAST`), and back.
+        Curve::Bounce => 1.0 + left * left * (1.0 - 2.0 * left),
+    }
 }
 
 /// Sets off at once and speeds away.
@@ -1037,17 +1080,17 @@ fn leave(t: f32) -> f32 {
 }
 
 /// How far into the taskbar a window is at time `t` of its way, 0 to 1.
-fn sunk(what: Move, motion: Flow, t: f32) -> f32 {
+fn sunk(how: Curve, what: Move, motion: Flow, t: f32) -> f32 {
     match (what, motion) {
         (Move::Rise(_), Flow::Genie) => (1.0 - t).powi(2),
-        (Move::Rise(_), Flow::Smooth) => 1.0 - arrive(t),
+        (Move::Rise(_), Flow::Smooth) => 1.0 - arrive(how, t),
         (_, Flow::Genie) => t,
         (_, Flow::Smooth) => leave(t),
     }
 }
 
 /// The time at which a window is that far.
-fn resume(what: Move, motion: Flow, far: f32) -> f32 {
+fn resume(how: Curve, what: Move, motion: Flow, far: f32) -> f32 {
     if matches!(what, Move::Glide(_)) {
         return 0.0;
     }
@@ -1055,7 +1098,7 @@ fn resume(what: Move, motion: Flow, far: f32) -> f32 {
     let (mut a, mut b) = (0.0, 1.0);
     for _ in 0..16 {
         let t = (a + b) / 2.0;
-        if (sunk(what, motion, t) < far) != up { a = t } else { b = t }
+        if (sunk(how, what, motion, t) < far) != up { a = t } else { b = t }
     }
     // Never all of it: something should be seen to move.
     f32::min(a, 0.85)
@@ -1072,8 +1115,8 @@ fn shrink(t: f32, from: [f32; 4], to: (f32, f32)) -> [f32; 4] {
 }
 
 /// Between two places, quick at first and soft at the end.
-fn glide(t: f32, from: [f32; 4], to: [f32; 4]) -> [f32; 4] {
-    let at = arrive(t);
+fn glide(how: Curve, t: f32, from: [f32; 4], to: [f32; 4]) -> [f32; 4] {
+    let at = arrive(how, t);
     std::array::from_fn(|i| from[i] + (to[i] - from[i]) * at)
 }
 
@@ -1121,10 +1164,10 @@ mod tests {
 
     #[test]
     fn turning_around_goes_on_from_there() {
-        for motion in [Flow::Smooth, Flow::Genie] {
+        for (how, motion) in [Curve::Smooth, Curve::Quick, Curve::Bounce].into_iter().flat_map(|h| [(h, Flow::Smooth), (h, Flow::Genie)]) {
             for what in [Move::Rise((0, 0)), Move::Pour(Place { seen: RECT::default(), all: RECT::default(), border: (0, 0) }, (0, 0))] {
                 for far in [0.2, 0.5, 0.7] {
-                    assert!((sunk(what, motion, resume(what, motion, far)) - far).abs() < 0.01, "{what:?} {motion:?} {far}");
+                    assert!((sunk(how, what, motion, resume(how, what, motion, far)) - far).abs() < 0.01, "{how:?} {what:?} {motion:?} {far}");
                 }
             }
         }
@@ -1140,6 +1183,21 @@ mod tests {
     #[test]
     fn gliding_starts_and_ends_in_place() {
         let (a, b) = ([10.0, 20.0, 300.0, 200.0], [0.0, 0.0, 1920.0, 1032.0]);
-        assert_eq!((glide(0.0, a, b), glide(1.0, a, b)), (a, b));
+        for how in [Curve::Smooth, Curve::Quick, Curve::Bounce] {
+            assert_eq!((glide(how, 0.0, a, b), glide(how, 1.0, a, b)), (a, b));
+        }
+    }
+
+    #[test]
+    fn bouncing_is_never_cut_off() {
+        let (a, b) = (RECT { left: 100, top: 900, right: 500, bottom: 1000 }, RECT { left: 700, top: 10, right: 1900, bottom: 1030 });
+        for (from, to) in [(a, b), (b, a)] {
+            let r = sides(room(Curve::Bounce, from, to));
+            let way: Vec<[f32; 4]> = (0..=200).map(|t| glide(Curve::Bounce, t as f32 / 200.0, sides(from), sides(to))).collect();
+            assert!(way.iter().all(|w| w[0] >= r[0] && w[1] >= r[1] && w[2] <= r[2] && w[3] <= r[3]));
+        }
+        let most = (0..=300).map(|t| arrive(Curve::Bounce, t as f32 / 300.0)).fold(0.0, f32::max);
+        assert!(most > 1.03 && most <= 1.0 + PAST + 1e-5, "{most}");
+        assert_eq!(room(Curve::Smooth, a, b), around(a, b));
     }
 }

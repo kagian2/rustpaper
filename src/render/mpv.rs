@@ -40,15 +40,15 @@ const VERSION: &str = "0.42.0";
 const ZIP: &str = "/mpv-player/mpv/releases/download/v0.42.0/mpv-v0.42.0-x86_64-w64-mingw32-full.zip";
 const ZIP_SHA256: &str = "c7d4ff6a67dd33659f71d81efa56335fea2213c7522fd67235f3abf0d9ea1dbd";
 
-fn exe() -> PathBuf {
-    local_dir().join(format!("mpv-{VERSION}")).join("mpv.exe")
+fn exe() -> Result<PathBuf> {
+    Ok(crate::admin::code_dir()?.join(format!("mpv-{VERSION}")).join("mpv.exe"))
 }
 
 /// The path of mpv, downloading it first if need be.
 pub fn get() -> Result<PathBuf> {
     static ONE: Mutex<()> = Mutex::new(());
     let _one = ONE.lock().unwrap();
-    let exe = exe();
+    let exe = exe()?;
     if exe.exists() {
         return Ok(exe);
     }
@@ -356,6 +356,10 @@ impl Wallpaper for Clip {
         matches!(&self.player, Player::Windows(v) if v.ready())
     }
 
+    fn drifts(&self) -> bool {
+        matches!(&self.player, Player::Windows(v) if v.drifts())
+    }
+
     fn configure(&mut self, config: &Config) {
         let volume = config.wallpaper.volume.min(100);
         match &mut self.player {
@@ -379,6 +383,6 @@ impl Wallpaper for Clip {
     }
 
     fn note(&self) -> Option<&'static str> {
-        (matches!(self.player, Player::Fetching(_)) && !exe().exists()).then_some("Getting the mpv player for this video")
+        (matches!(self.player, Player::Fetching(_)) && !exe().is_ok_and(|e| e.exists())).then_some("Getting the mpv player for this video")
     }
 }

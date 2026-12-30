@@ -33,12 +33,15 @@ use crate::{
     colors::Rgb,
     config, dock,
     find::{self, Kind, kind},
+    games, hours,
     icons::{self, Icon},
     island::{DAYS, MONTHS, Spring, clock_text},
-    paint::{self, Align, Canvas, Layer, WHITE, faded, rect},
+    paint::{self, Align, Canvas, Layer, WHITE, rect},
     platform,
     popup::{self, Popup, inside, row},
     sums, tap,
+    theme::{self, Skin},
+    timer, todo,
 };
 
 /// In units of 1/96 inch.
@@ -58,6 +61,13 @@ const ROW: f32 = 44.0;
 const SMALL: f32 = 28.0;
 /// And for what was copied, where pictures need some room.
 const CLIP: f32 = 58.0;
+/// The page with games: how many are in a row, one of them with its name, and
+/// its cover. The outer covers line up with the text above.
+const ACROSS: usize = 5;
+const TILE: (f32, f32) = (104.0, 200.0);
+const COVER: (f32, f32) = (2.0 * ICON, 3.0 * ICON);
+/// Marks the id of a game when its cover is meant.
+const ART: &str = "cover ";
 /// The letters at the right of all apps.
 const LETTERS: f32 = W - 36.0;
 /// How many programs are chosen for those who did not choose any.
@@ -82,16 +92,19 @@ pub fn configure(c: &config::Start, hours24: bool) {
     static START: Once = Once::new();
     *CONFIG.lock().unwrap() = Some(c.clone());
     LOOK.lock().unwrap().0 = hours24;
+    games::configure(c.games, c.on || dock::on());
     if c.on || clips::on() {
         START.call_once(|| {
-            std::thread::spawn(|| {
-                if let Err(e) = run() {
-                    log::error!("start menu: {e:#}");
-                }
-            });
+            // Until it is ready again, the key is Windows' own.
+            platform::keep("start menu", run, || tap::alive(tap::Part::Start, false));
         });
         wake();
     }
+}
+
+/// Whether there is one of ours.
+pub fn on() -> bool {
+    CONFIG.lock().unwrap().as_ref().is_some_and(|c| c.on)
 }
 
 pub fn color(c: Option<Rgb>) {
@@ -104,13 +117,16 @@ pub fn tint() -> D2D1_COLOR_F {
     color.map_or(WHITE, |[r, g, b]| D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a: 1.0 })
 }
 
-fn wake() {
+pub fn wake() {
     unsafe {
         let _ = SetEvent(HANDLE(*WAKE as _));
     }
 }
 
 pub fn toggle() {
+    if crate::ui::away() {
+        return;
+    }
     if CONFIG.lock().unwrap().as_ref().is_some_and(|c| c.on) {
         TOGGLE.fetch_add(1, SeqCst);
         wake();
@@ -130,6 +146,14 @@ static COPIED: AtomicBool = AtomicBool::new(false);
 pub fn soon() {
     SOON.store(true, SeqCst);
     wake();
+}
+
+/// When it last began to close.
+static CLOSED: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// It was open until a moment ago.
+pub fn just_left() -> bool {
+    CLOSED.lock().unwrap().is_some_and(|c| c.elapsed() < Duration::from_millis(600))
 }
 
 /// RustPaper is closing.
@@ -175,7 +199,11 @@ fn reader(asked: Receiver<Ask>, news: Sender<News>) {
                 let few = suggest(&all, &used(), &on_taskbar());
                 News::Apps(all, few)
             }),
-            Some((id, size)) => icons::load(&find::icon(&id), size).map(|i| News::Icon(id, size, i)),
+            Some((id, size)) => match id.strip_prefix(ART) {
+                Some(game) => games::cover(game, size * 3),
+                None => icons::load(&find::icon(&id), size),
+            }
+            .map(|i| News::Icon(id, size, i)),
         };
         match found {
             Ok(n) => {
@@ -281,6 +309,11 @@ const COMMON: [&str; 24] = [
 
 /// A good first choice: often used, then common ones, those on the taskbar
 /// before others, then the rest of the taskbar.
+/// The programs to begin with, before anybody chose some.
+pub fn first(all: &[App]) -> Vec<String> {
+    suggest(all, &used(), &on_taskbar())
+}
+
 fn suggest(all: &[App], used: &HashMap<String, u32>, taskbar: &[String]) -> Vec<String> {
     let mut best: Vec<_> = all
         .iter()
@@ -335,6 +368,10 @@ enum Do {
     Admin(String),
     Reveal(String),
     Pin(String),
+    /// The same for our dock.
+    Dock(String),
+    /// See `timer.rs`.
+    Timer(String),
     /// Text for the clipboard.
     Copy(String),
     /// Something copied before: into the window one came from, only onto the
@@ -350,7 +387,7 @@ enum Do {
 fn power(p: Power) {
     let system = |args: &'static str| {
         std::thread::spawn(move || {
-            let exe = std::env::var("SystemRoot").unwrap_or(r"C:\Windows".into()) + r"\System32\shutdown.exe";
+            let exe = crate::admin::system("shutdown.exe").to_string_lossy().into_owned();
             use std::os::windows::process::CommandExt;
             // Without force: programs with unsaved work may still object.
             let done = std::process::Command::new(&exe).args(args.split(' ')).creation_flags(CREATE_NO_WINDOW.0).status();
@@ -421,6 +458,7 @@ enum View {
     Web,
     /// What was copied.
     Clips,
+    Games,
 }
 
 /// Something one can choose.
@@ -431,6 +469,8 @@ enum Spot {
     All,
     /// To what was copied, or back from there.
     Clips,
+    /// The same for games.
+    Games,
     User,
     Power,
     Choice(usize),
@@ -441,6 +481,15 @@ enum Spot {
 struct Menu {
     apps: Vec<App>,
     few: Vec<String>,
+    /// Last played first; and all that typing finds, if there are any.
+    games: Vec<App>,
+    /// Seconds played, by the id of the game.
+    totals: HashMap<String, u64>,
+    both: Vec<App>,
+    /// Their page is shown.
+    play: bool,
+    /// How their names break into lines, and the size of the letters.
+    names: RefCell<HashMap<String, (Vec<String>, f32)>>,
     icons: HashMap<String, Icon>,
     typed: String,
     /// What there is for that; see `find.rs` for the ids.
@@ -466,7 +515,7 @@ struct Menu {
     /// The view fades in.
     turn: Spring,
     clock: (String, String),
-    accent: D2D1_COLOR_F,
+    skin: Skin,
     user: String,
 }
 
@@ -481,6 +530,11 @@ enum Act {
 const ALL: D2D_RECT_F = D2D_RECT_F { left: W - LINE - 84.0, top: 124.0, right: W - LINE + 12.0, bottom: 156.0 };
 /// To what was copied, left of that.
 const CLIPS: D2D_RECT_F = D2D_RECT_F { left: ALL.left - 100.0, top: ALL.top, right: ALL.left - 4.0, bottom: ALL.bottom };
+/// To the games, left of all that.
+fn games_link() -> D2D_RECT_F {
+    let right = if clips::on() { CLIPS.left } else { ALL.left } - 4.0;
+    D2D_RECT_F { left: right - 72.0, right, ..ALL }
+}
 /// The arrow back from all apps.
 const BACK: D2D_RECT_F = D2D_RECT_F { left: LINE - 12.0, top: 54.0, right: LINE + 24.0, bottom: 90.0 };
 const USER: D2D_RECT_F = D2D_RECT_F { left: LINE - 8.0, top: H - 54.0, right: LINE + 160.0, bottom: H - 14.0 };
@@ -493,6 +547,11 @@ impl Menu {
         Self {
             apps: Vec::new(),
             few: Vec::new(),
+            games: Vec::new(),
+            totals: HashMap::new(),
+            both: Vec::new(),
+            play: false,
+            names: RefCell::default(),
             icons: HashMap::new(),
             typed: String::new(),
             found: Vec::new(),
@@ -512,7 +571,7 @@ impl Menu {
             scroll: Spring::new(0.0),
             turn: Spring::new(1.0),
             clock: Default::default(),
-            accent: WHITE,
+            skin: theme::skin(SHEET),
             user: std::env::var("USERNAME").unwrap_or_default(),
         }
     }
@@ -521,11 +580,11 @@ impl Menu {
     fn reset(&mut self) {
         (self.all, self.shift, self.spot, self.pressed, self.mouse) = (false, false, None, None, None);
         self.typed.clear();
-        (self.web, self.clips, self.direct) = (false, false, false);
+        (self.web, self.clips, self.direct, self.play) = (false, false, false, false);
         (self.files, self.asks) = Default::default();
         self.search();
         (self.scroll, self.turn, self.popup) = (Spring::new(0.0), Spring::new(1.0), Popup::none());
-        self.accent = tint();
+        self.skin = theme::skin(SHEET);
         self.tick();
     }
 
@@ -544,6 +603,7 @@ impl Menu {
             _ if self.clips => View::Clips,
             _ if self.web => View::Web,
             (false, _) => View::Found,
+            _ if self.play => View::Games,
             (_, true) => View::All,
             _ => View::Home,
         }
@@ -577,10 +637,12 @@ impl Menu {
             let more = self.asks.1.iter().filter(|a| !a.eq_ignore_ascii_case(&typed));
             self.found.extend(more.map(|a| (a.clone(), find::google(a))));
         } else {
+            self.found.extend(timer::offers(&typed));
+            self.found.extend(todo::offers(&typed));
             if let Some(a) = sums::answer(&typed) {
                 self.found.push((format!("= {a}"), find::SUM.to_string() + &a.replace(',', "")));
             }
-            let mut apps = find::programs(&self.apps, &pins(), &typed);
+            let mut apps = find::programs(if self.games.is_empty() { &self.apps } else { &self.both }, &pins(), &typed);
             // Files come after them and should not be out of sight.
             apps.truncate(12);
             if apps.is_empty() && self.found.is_empty() && find::runs(&typed) {
@@ -599,10 +661,59 @@ impl Menu {
         }
     }
 
+    /// Put games among the programs, in place of those that are the same.
+    fn mix(&mut self) {
+        let is_game = |a: &App| self.games.iter().any(|g| games::same(g, a));
+        self.both = self.apps.iter().filter(|a| !is_game(a)).chain(&self.games).cloned().collect();
+        self.both.sort_by_cached_key(|a| a.0.to_lowercase());
+        self.search();
+    }
+
+    /// Another list of games.
+    fn take(&mut self, all: &[games::Game]) {
+        let on = match self.spot {
+            Some(Spot::App(i)) if self.view() == View::Games => self.games.get(i).map(|g| g.1.clone()),
+            _ => None,
+        };
+        self.games = all.iter().map(|g| (g.name.clone(), g.id.clone())).collect();
+        self.totals = hours::all_totals();
+        self.names.borrow_mut().clear();
+        if let Some(id) = on {
+            self.popup.close();
+            self.spot = self.games.iter().position(|g| g.1 == id).map(Spot::App);
+        }
+        if self.games.is_empty() && self.play {
+            self.play(false);
+        }
+        self.mix();
+    }
+
+    /// To the games, or back.
+    fn play(&mut self, on: bool) -> Act {
+        if on && self.games.is_empty() {
+            return Act::Nothing;
+        }
+        self.popup.close();
+        (self.play, self.web, self.all, self.spot) = (on, false, false, None);
+        self.turn();
+        Act::Redraw
+    }
+
+    /// Covers far from what is in sight, once there are many.
+    fn far(&self) -> Vec<String> {
+        let covers = self.icons.keys().filter(|k| k.starts_with(ART));
+        if covers.clone().count() < 60 {
+            return Vec::new();
+        }
+        let near = |i: usize| (-2.0 * H..3.0 * H).contains(&self.place(i).top);
+        let near: HashSet<&str> = self.games.iter().enumerate().filter(|(i, _)| near(*i)).map(|(_, g)| g.1.as_str()).collect();
+        covers.filter(|k| !near.contains(&k[ART.len()..])).cloned().collect()
+    }
+
     /// To what was copied, or back.
     fn copied(&mut self, on: bool) {
         self.popup.close();
-        (self.clips, self.web, self.all) = (on, false, false);
+        (self.clips, self.web, self.all, self.play) = (on, false, false, false);
         self.typed.clear();
         self.spot = None;
         self.search();
@@ -616,7 +727,7 @@ impl Menu {
             return Act::Nothing;
         }
         self.popup.close();
-        (self.web, self.all, self.spot) = (web, false, None);
+        (self.web, self.all, self.play, self.spot) = (web, false, false, None);
         self.search();
         self.spot = (!self.typed.is_empty()).then_some(Spot::App(0));
         self.turn();
@@ -631,9 +742,10 @@ impl Menu {
 
     fn shown(&self) -> Vec<&App> {
         match self.view() {
-            View::Home => self.chosen().iter().filter_map(|p| self.apps.iter().find(|a| a.1 == *p)).collect(),
+            View::Home => self.chosen().iter().filter_map(|p| self.apps.iter().chain(&self.games).find(|a| a.1 == *p)).collect(),
             View::Found | View::Web | View::Clips => self.found.iter().collect(),
             View::All => self.apps.iter().collect(),
+            View::Games => self.games.iter().collect(),
         }
     }
 
@@ -659,6 +771,7 @@ impl Menu {
         match self.view() {
             View::Home => (COLUMNS, CELL.1, GRID.1),
             View::Clips => (1, CLIP, LIST),
+            View::Games => (ACROSS, TILE.1, LIST),
             _ => (1, ROW, LIST),
         }
     }
@@ -669,7 +782,8 @@ impl Menu {
         if columns == 1 {
             rect(LINE - 12.0, y, W - 2.0 * LINE + 24.0, tall)
         } else {
-            rect(GRID.0 + (i % columns) as f32 * CELL.0, y, CELL.0, tall)
+            let wide = if columns == ACROSS { TILE.0 } else { CELL.0 };
+            rect((W - columns as f32 * wide) / 2.0 + (i % columns) as f32 * wide, y, wide, tall)
         }
     }
 
@@ -693,6 +807,9 @@ impl Menu {
         }
         if (view == View::Home && clips::on() && inside(CLIPS, x, y)) || (view == View::Clips && !self.direct && inside(BACK, x, y)) {
             return Some(Spot::Clips);
+        }
+        if (view == View::Home && !self.games.is_empty() && inside(games_link(), x, y)) || (view == View::Games && inside(BACK, x, y)) {
+            return Some(Spot::Games);
         }
         let top = self.lines().2;
         if !(top..H - FOOT).contains(&y) {
@@ -739,7 +856,23 @@ impl Menu {
                 let pinned = self.chosen().contains(&id);
                 let mut rows = vec![row(Do::Open(id.clone()), '\u{E8A7}', "Open")];
                 match kind(&id) {
-                    Kind::Sum | Kind::Web => return,
+                    Kind::Sum | Kind::Web | Kind::Timer => return,
+                    Kind::Game => {
+                        rows = vec![row(Do::Open(id.clone()), '\u{E768}', "Play")];
+                        if let Some(g) = games::find(&id).filter(|g| !g.folder.is_empty()) {
+                            rows.push(row(Do::Open(g.folder), '\u{E838}', "Open its folder"));
+                        }
+                        rows.push(match pinned {
+                            true => row(Do::Pin(id.clone()), '\u{E77A}', "Unpin from Start"),
+                            false => row(Do::Pin(id.clone()), '\u{E718}', "Pin to Start"),
+                        });
+                        if dock::on() {
+                            rows.push(match dock::has(&id) {
+                                true => row(Do::Dock(id), '\u{E77A}', "Remove from dock"),
+                                false => row(Do::Dock(id), '\u{E718}', "Keep in dock"),
+                            });
+                        }
+                    }
                     Kind::Clip => {
                         head = None;
                         rows = vec![
@@ -811,6 +944,7 @@ impl Menu {
                 return self.shown().get(i).map_or(Act::Nothing, |a| match a.1.strip_prefix(find::SUM) {
                     Some(answer) => Act::Do(Do::Copy(answer.into())),
                     None if kind(&a.1) == Kind::Clip => Act::Do(Do::Paste(a.1.clone())),
+                    None if kind(&a.1) == Kind::Timer => Act::Do(Do::Timer(a.1.clone())),
                     None => Act::Do(Do::Open(a.1.clone())),
                 });
             }
@@ -830,6 +964,7 @@ impl Menu {
                 self.turn();
             }
             Spot::Clips => self.copied(!self.clips),
+            Spot::Games => return self.play(!self.play),
             Spot::Power | Spot::User if self.popup.open => self.popup.close(),
             Spot::Power | Spot::User => self.open(s, None),
             Spot::Letter(i) => {
@@ -857,7 +992,7 @@ impl Menu {
         self.search();
         if self.view() != before {
             // From all apps, clearing the search leads home.
-            self.all = false;
+            (self.all, self.play) = (false, false);
             self.turn();
         }
         Act::Redraw
@@ -886,6 +1021,8 @@ impl Menu {
         let count = self.shown().len();
         let columns = self.lines().0;
         let page = ((H - FOOT - LIST) / ROW) as usize;
+        let play = view == View::Home && !self.games.is_empty();
+        let above = if view == View::Games { Spot::Games } else { Spot::All };
         let app = |i: usize| if count == 0 { None } else { Some(Spot::App(i.min(count - 1))) };
         let on = match self.spot {
             Some(Spot::App(i)) => Some(i),
@@ -912,9 +1049,9 @@ impl Menu {
                         self.search();
                     }
                     View::Web => return self.page(false),
-                    View::All => {}
+                    View::All | View::Games => {}
                 }
-                self.all = false;
+                (self.all, self.play) = (false, false);
                 self.turn();
                 None
             }
@@ -939,9 +1076,10 @@ impl Menu {
             }
             (VK_TAB, spot) => match spot {
                 None => app(0),
-                Some(Spot::App(_)) if !self.typing() => Some(Spot::All),
+                Some(Spot::App(_)) if !self.typing() => Some(above),
                 Some(Spot::All) if clips::on() && view == View::Home => Some(Spot::Clips),
-                Some(Spot::App(_) | Spot::All | Spot::Clips) => Some(Spot::User),
+                Some(Spot::All | Spot::Clips) if play => Some(Spot::Games),
+                Some(Spot::App(_) | Spot::All | Spot::Clips | Spot::Games) => Some(Spot::User),
                 Some(Spot::User) => Some(Spot::Power),
                 _ => app(0),
             },
@@ -949,6 +1087,8 @@ impl Menu {
             (VK_END, _) => app(count),
             (VK_NEXT, _) if columns == 1 => app(on.map_or(0, |i| i + page)),
             (VK_PRIOR, _) if columns == 1 => app(on.map_or(0, |i| i.saturating_sub(page))),
+            (VK_NEXT, _) if view == View::Games => app(on.map_or(0, |i| i + columns)),
+            (VK_PRIOR, _) if view == View::Games => app(on.map_or(0, |i| i.saturating_sub(columns))),
             (VK_DOWN | VK_RIGHT | VK_UP | VK_LEFT, None) => app(0),
             (VK_DOWN, Some(Spot::App(i))) => match i / columns < count.saturating_sub(1) / columns {
                 true => app(i + columns),
@@ -956,12 +1096,15 @@ impl Menu {
                 false => Some(Spot::Power),
             },
             (VK_UP, Some(Spot::App(i))) => match i.checked_sub(columns) {
-                None if !self.typing() => Some(Spot::All),
+                None if !self.typing() => Some(above),
                 up => app(up.unwrap_or(i)),
             },
             (VK_RIGHT, Some(Spot::App(i))) if columns > 1 => app(i + 1),
             (VK_LEFT, Some(Spot::App(i))) if columns > 1 => app(i.saturating_sub(1)),
-            (VK_DOWN, Some(Spot::All | Spot::Clips)) => app(0),
+            (VK_DOWN, Some(Spot::All | Spot::Clips | Spot::Games)) => app(0),
+            (VK_LEFT, Some(Spot::Clips)) if play => Some(Spot::Games),
+            (VK_LEFT, Some(Spot::All)) if play && !clips::on() => Some(Spot::Games),
+            (VK_RIGHT, Some(Spot::Games)) if play => Some(if clips::on() { Spot::Clips } else { Spot::All }),
             (VK_LEFT, Some(Spot::All)) if clips::on() && view == View::Home => Some(Spot::Clips),
             (VK_RIGHT, Some(Spot::Clips)) => Some(Spot::All),
             (VK_UP, Some(Spot::User | Spot::Power)) => app(count),
@@ -1009,7 +1152,11 @@ impl Menu {
                 self.spot = None;
             }
             Input::Wheel(n) => {
-                let far = if self.view() == View::Home { CELL.1 } else { ROW * 3.0 };
+                let far = match self.view() {
+                    View::Home => CELL.1,
+                    View::Games => TILE.1,
+                    _ => ROW * 3.0,
+                };
                 self.roll(self.scroll.to - n * far);
             }
             Input::Down(x, y) => {
@@ -1045,10 +1192,14 @@ impl Menu {
             Input::Middle(x, y) => {
                 return match self.at(x, y) {
                     Some(Spot::App(i)) => {
-                        self.shown().get(i).filter(|a| kind(&a.1) == Kind::App).map_or(Act::Nothing, |a| Act::Do(Do::Pin(a.1.clone())))
+                        self.shown().get(i).filter(|a| matches!(kind(&a.1), Kind::App | Kind::Game)).map_or(Act::Nothing, |a| Act::Do(Do::Pin(a.1.clone())))
                     }
                     _ => Act::Nothing,
                 };
+            }
+            // A launcher starts it, with the rights it has itself.
+            Input::Admin if matches!(self.spot, Some(Spot::App(i)) if self.shown().get(i).is_some_and(|a| matches!(kind(&a.1), Kind::Game | Kind::Timer))) => {
+                return Act::Nothing;
             }
             Input::Admin => {
                 let app = match self.spot {
@@ -1063,7 +1214,12 @@ impl Menu {
                     return Act::Nothing;
                 }
             }
-            Input::Page(web) => return self.page(web),
+            // Games are one step to the left, Google is one to the right.
+            Input::Page(right) => return match (self.view(), right) {
+                (View::Home | View::All, false) => self.play(true),
+                (View::Games, _) => if right { self.play(false) } else { Act::Nothing },
+                _ => self.page(right),
+            },
             Input::Away => return Act::Close,
         }
         Act::Redraw
@@ -1074,17 +1230,35 @@ impl Menu {
         let near = self.scroll.at - self.scroll.to;
         let seen = |r: D2D_RECT_F| (r.bottom > 0.0 && r.top < H) || (r.bottom + near > 0.0 && r.top + near < H);
         let shown = self.shown().into_iter().enumerate();
-        let drawn = |id: &str| !matches!(kind(id), Kind::Sum | Kind::Web | Kind::Clip);
-        shown.filter(|(i, a)| seen(self.place(*i)) && drawn(&a.1) && !self.icons.contains_key(&a.1)).map(|(_, a)| a.1.clone()).collect()
+        let drawn = |id: &str| !matches!(kind(id), Kind::Sum | Kind::Web | Kind::Clip | Kind::Timer);
+        let what = |id: &String| if self.view() == View::Games { ART.to_string() + id } else { id.clone() };
+        // A menu shows the icon of what it is about.
+        let head = self.popup.head.iter().map(|h| h.1.clone());
+        let ids = shown.filter(|(i, a)| seen(self.place(*i)) && drawn(&a.1)).map(|(_, a)| what(&a.1)).chain(head);
+        ids.filter(|id| !self.icons.contains_key(id)).collect()
     }
 
     /// One quiet line of help at the bottom.
-    fn hint(&self) -> &'static str {
+    fn hint(&self) -> String {
+        match self.view() {
+            View::Games if let Some(t) = self.hours() => t,
+            _ => self.help().into(),
+        }
+    }
+
+    /// How long the chosen game was played.
+    fn hours(&self) -> Option<String> {
+        let Some(Spot::App(i)) = self.spot else { return None };
+        self.totals.get(&self.games.get(i)?.1).filter(|t| **t >= 60).map(|t| format!("{} played", hours::long(*t)))
+    }
+
+    fn help(&self) -> &'static str {
         match self.view() {
             View::Found => "Ctrl \u{2192} for Google",
             View::Web => "Ctrl \u{2190} for apps and files",
             View::Clips if self.found.is_empty() => "",
             View::Clips => "Enter pastes, Delete removes",
+            View::Games if self.spot.is_none() => "Last played first",
             _ if matches!(self.spot, Some(Spot::App(_))) => "Right-click for more",
             _ => "Type to search",
         }
@@ -1093,10 +1267,11 @@ impl Menu {
     fn draw(&self, layer: &Layer, brushes: &mut HashMap<String, ID2D1BitmapBrush>) -> Result<()> {
         let c = &layer.canvas;
         c.frame(|| {
-            c.pill(rect(0.0, 0.0, W, H), 20.0, SHEET)?;
-            c.outline(rect(0.0, 0.0, W, H), 20.0, 1.0, faded(WHITE, 0.09))?;
+            c.pill(rect(0.0, 0.0, W, H), 20.0, self.skin.base)?;
+            c.outline(rect(0.0, 0.0, W, H), 20.0, 1.0, self.skin.mark(0.09))?;
             c.veil(self.turn.at, (1.0 - self.turn.at) * 8.0, || match self.view() {
                 View::Home => self.draw_home(c, brushes),
+                View::Games => self.draw_games(c, brushes),
                 v => self.draw_list(c, v, brushes),
             })?;
             self.draw_foot(c)?;
@@ -1104,7 +1279,7 @@ impl Menu {
                 Some(Spot::Choice(i)) => Some(i),
                 _ => None,
             };
-            self.popup.draw(c, chosen, self.pressed.is_some(), |id, r| self.draw_icon(c, brushes, id, (r.left, r.top), r.right - r.left))
+            self.popup.draw(c, &self.skin, chosen, self.pressed.is_some(), |id, r| self.draw_icon(c, brushes, id, (r.left, r.top), r.right - r.left))
         })
     }
 
@@ -1122,7 +1297,7 @@ impl Menu {
         let about = matches!(self.of, Some(Spot::App(_))) && self.popup.open;
         let on = if about && matches!(s, Spot::App(_)) { self.of == Some(s) } else { self.spot == Some(s) };
         if on {
-            c.pill(r, radius, faded(WHITE, if self.pressed == Some(s) { 0.12 } else { 0.07 }))?;
+            c.pill(r, radius, self.skin.mark(if self.pressed == Some(s) { 0.12 } else { 0.07 }))?;
         }
         Ok(on)
     }
@@ -1131,13 +1306,15 @@ impl Menu {
         let sign = match kind(id) {
             Kind::Sum => Some('\u{E8EF}'),
             Kind::Web => Some('\u{E721}'),
+            Kind::Timer if id.starts_with(todo::TODO) => Some('\u{E73E}'),
+            Kind::Timer => Some('\u{E916}'),
             _ => None,
         };
         if let Some(g) = sign {
-            return c.glyph(g, size * 0.6, rect(x, y, size, size), faded(WHITE, 0.7));
+            return c.glyph(g, size * 0.6, rect(x, y, size, size), self.skin.ink(0.7));
         }
         let Some(p) = self.icons.get(id) else {
-            return c.pill(rect(x, y, size, size), size * 0.24, faded(WHITE, 0.06));
+            return c.pill(rect(x, y, size, size), size * 0.24, self.skin.mark(0.06));
         };
         if !brushes.contains_key(id) {
             brushes.insert(id.into(), c.picture(&p.px, p.w, p.h)?);
@@ -1152,15 +1329,20 @@ impl Menu {
 
     fn draw_home(&self, c: &Canvas, brushes: &mut HashMap<String, ID2D1BitmapBrush>) -> Result<()> {
         // Large digits keep some room at their left.
-        c.line(&self.clock.0, 76.0, LIGHT, Align::Left, rect(LINE - 5.0, 28.0, 420.0, 100.0), WHITE)?;
-        c.line(&self.clock.1, 15.0, NORMAL, Align::Left, rect(LINE, ALL.top, 320.0, 32.0), faded(WHITE, 0.6))?;
+        c.line(&self.clock.0, 76.0, LIGHT, Align::Left, rect(LINE - 5.0, 28.0, 420.0, 100.0), self.skin.text)?;
+        c.line(&self.clock.1, 15.0, NORMAL, Align::Left, rect(LINE, ALL.top, 320.0, 32.0), self.skin.ink(0.6))?;
         let over = self.under(c, Spot::All, ALL, 8.0)?;
-        let ink = faded(WHITE, if over { 0.95 } else { 0.6 });
+        let ink = self.skin.ink(if over { 0.95 } else { 0.6 });
         c.line("All apps", 13.0, NORMAL, Align::Right, rect(ALL.left, ALL.top, 66.0, 32.0), ink)?;
         c.glyph('\u{E76C}', 9.0, rect(ALL.right - 26.0, ALL.top + 1.0, 14.0, 32.0), ink)?;
         if clips::on() {
-            let ink = faded(WHITE, if self.under(c, Spot::Clips, CLIPS, 8.0)? { 0.95 } else { 0.6 });
+            let ink = self.skin.ink(if self.under(c, Spot::Clips, CLIPS, 8.0)? { 0.95 } else { 0.6 });
             c.line("Clipboard", 13.0, NORMAL, Align::Center, CLIPS, ink)?;
+        }
+        if !self.games.is_empty() {
+            let r = games_link();
+            let ink = self.skin.ink(if self.under(c, Spot::Games, r, 8.0)? { 0.95 } else { 0.6 });
+            c.line("Games", 13.0, NORMAL, Align::Center, r, ink)?;
         }
         self.clipped(c, GRID.1, || {
             for (i, (name, id)) in self.shown().into_iter().enumerate() {
@@ -1171,7 +1353,51 @@ impl Menu {
                 self.under(c, Spot::App(i), rect(r.left + 4.0, r.top, CELL.0 - 8.0, CELL.1 - 8.0), 14.0)?;
                 c.veil(self.clear(i), 0.0, || {
                     self.draw_icon(c, brushes, id, (r.left + (CELL.0 - ICON) / 2.0, r.top + 12.0), ICON)?;
-                    c.line(short(name), 12.0, NORMAL, Align::Center, rect(r.left + 2.0, r.top + 64.0, CELL.0 - 4.0, 20.0), faded(WHITE, 0.82))
+                    c.line(short(name), 12.0, NORMAL, Align::Center, rect(r.left + 2.0, r.top + 64.0, CELL.0 - 4.0, 20.0), self.skin.ink(0.82))
+                })?;
+            }
+            Ok(())
+        })
+    }
+
+    fn draw_games(&self, c: &Canvas, brushes: &mut HashMap<String, ID2D1BitmapBrush>) -> Result<()> {
+        let over = self.under(c, Spot::Games, BACK, 10.0)?;
+        c.glyph('\u{E76B}', 15.0, BACK, self.skin.ink(if over { 0.95 } else { 0.6 }))?;
+        c.line("Games", 34.0, LIGHT, Align::Left, rect(LINE + 36.0, 44.0, 400.0, 56.0), self.skin.text)?;
+        self.clipped(c, LIST, || {
+            for (i, (name, id)) in self.games.iter().enumerate() {
+                let r = self.place(i);
+                if r.bottom < LIST || r.top > H - FOOT {
+                    continue;
+                }
+                let on = self.under(c, Spot::App(i), rect(r.left, r.top, TILE.0, TILE.1 - 4.0), 14.0)?;
+                c.veil(self.clear(i), 0.0, || {
+                    let at = rect(r.left + 8.0, r.top + 8.0, COVER.0, COVER.1);
+                    c.pill(at, 8.0, self.skin.mark(0.06))?;
+                    let key = ART.to_string() + id;
+                    if let Some(p) = self.icons.get(&key) {
+                        if !brushes.contains_key(&key) {
+                            brushes.insert(key.clone(), c.picture(&p.px, p.w, p.h)?);
+                        }
+                        let b = &brushes[&key];
+                        unsafe {
+                            b.SetTransform(&Matrix3x2 { M11: COVER.0 / p.w as f32, M12: 0.0, M21: 0.0, M22: COVER.1 / p.h as f32, M31: at.left, M32: at.top });
+                            c.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: at, radiusX: 8.0, radiusY: 8.0 }, b);
+                        }
+                    }
+                    c.outline(at, 8.0, 1.0, self.skin.mark(0.08))?;
+                    if !self.names.borrow().contains_key(name) {
+                        let lines = broken(name, COVER.0 + 4.0, |t, size| c.line_width(t, size, NORMAL))?;
+                        self.names.borrow_mut().insert(name.clone(), lines);
+                    }
+                    let names = self.names.borrow();
+                    let (lines, size) = &names[name];
+                    let tall = (size * 1.3).round();
+                    for (n, text) in lines.iter().enumerate() {
+                        let place = rect(at.left, at.bottom + 7.0 + (16.0 - tall) / 2.0 + n as f32 * tall, COVER.0 + 8.0, tall);
+                        c.line(text, *size, NORMAL, Align::Left, place, self.skin.ink(if on { 1.0 } else { 0.82 }))?;
+                    }
+                    Ok(())
                 })?;
             }
             Ok(())
@@ -1195,21 +1421,21 @@ impl Menu {
             let left = if self.direct { LINE - 2.0 } else { LINE + 36.0 };
             if !self.direct {
                 let over = self.under(c, Spot::Clips, BACK, 10.0)?;
-                c.glyph('\u{E76B}', 15.0, BACK, faded(WHITE, if over { 0.95 } else { 0.6 }))?;
+                c.glyph('\u{E76B}', 15.0, BACK, self.skin.ink(if over { 0.95 } else { 0.6 }))?;
             }
-            c.line("Clipboard", 34.0, LIGHT, Align::Left, rect(left, head.top, 400.0, 56.0), WHITE)?;
+            c.line("Clipboard", 34.0, LIGHT, Align::Left, rect(left, head.top, 400.0, 56.0), self.skin.text)?;
             if shown.is_empty() {
                 for (i, text) in ["What you copy shows up here.", "It stays on this PC, and is forgotten when RustPaper closes."].iter().enumerate() {
-                    c.line(text, 13.0, NORMAL, Align::Left, rect(LINE, LIST + 4.0 + i as f32 * 22.0, W - 2.0 * LINE, 22.0), faded(WHITE, 0.5))?;
+                    c.line(text, 13.0, NORMAL, Align::Left, rect(LINE, LIST + 4.0 + i as f32 * 22.0, W - 2.0 * LINE, 22.0), self.skin.ink(0.5))?;
                 }
             }
         } else if view != View::All {
             if view == View::Web {
-                c.line("Google", 13.0, NORMAL, Align::Left, rect(LINE, 26.0, 200.0, 20.0), faded(WHITE, 0.6))?;
+                c.line("Google", 13.0, NORMAL, Align::Left, rect(LINE, 26.0, 200.0, 20.0), self.skin.ink(0.6))?;
                 if self.typed.is_empty() {
-                    c.line("Ask anything", 34.0, LIGHT, Align::Left, rect(head.left + 8.0, head.top, 400.0, 56.0), faded(WHITE, 0.3))?;
+                    c.line("Ask anything", 34.0, LIGHT, Align::Left, rect(head.left + 8.0, head.top, 400.0, 56.0), self.skin.hint(0.3))?;
                     for (i, text) in ["Enter opens the results in your browser.", "What you type on this page goes to Google for suggestions."].iter().enumerate() {
-                        c.line(text, 13.0, NORMAL, Align::Left, rect(LINE, LIST + 4.0 + i as f32 * 22.0, W - 2.0 * LINE, 22.0), faded(WHITE, 0.5))?;
+                        c.line(text, 13.0, NORMAL, Align::Left, rect(LINE, LIST + 4.0 + i as f32 * 22.0, W - 2.0 * LINE, 22.0), self.skin.ink(0.5))?;
                     }
                 }
             }
@@ -1218,16 +1444,16 @@ impl Menu {
             // The end of a long text matters most.
             let from = head.left - (wide - room).max(0.0);
             unsafe { c.dc.PushAxisAlignedClip(&head, D2D1_ANTIALIAS_MODE_ALIASED) };
-            let drawn = c.line(&self.typed, 34.0, LIGHT, Align::Left, rect(from, head.top, wide + 40.0, 56.0), WHITE);
+            let drawn = c.line(&self.typed, 34.0, LIGHT, Align::Left, rect(from, head.top, wide + 40.0, 56.0), self.skin.text);
             unsafe { c.dc.PopAxisAlignedClip() };
             drawn?;
             // On whole pixels, or it looks smeared.
             let x = ((from + wide + 3.0) * c.scale).round() / c.scale;
-            c.pill(rect(x, head.top + 11.0, 2.0, 36.0), 0.0, self.accent)?;
+            c.pill(rect(x, head.top + 11.0, 2.0, 36.0), 0.0, self.skin.accent)?;
         } else {
             let over = self.under(c, Spot::All, BACK, 10.0)?;
-            c.glyph('\u{E76B}', 15.0, BACK, faded(WHITE, if over { 0.95 } else { 0.6 }))?;
-            c.line("All apps", 34.0, LIGHT, Align::Left, rect(LINE + 36.0, head.top, 400.0, 56.0), WHITE)?;
+            c.glyph('\u{E76B}', 15.0, BACK, self.skin.ink(if over { 0.95 } else { 0.6 }))?;
+            c.line("All apps", 34.0, LIGHT, Align::Left, rect(LINE + 36.0, head.top, 400.0, 56.0), self.skin.text)?;
         }
 
         self.clipped(c, LIST, || {
@@ -1237,7 +1463,7 @@ impl Menu {
                     continue;
                 }
                 let on = self.under(c, Spot::App(i), r, 10.0)?;
-                let ink = faded(WHITE, if on { 1.0 } else { 0.82 });
+                let ink = self.skin.ink(if on { 1.0 } else { 0.82 });
                 if view == View::Clips {
                     c.veil(self.clear(i), 0.0, || self.draw_clip(c, brushes, name, id, r, ink))?;
                     continue;
@@ -1254,22 +1480,23 @@ impl Menu {
                             &folder
                         }
                         Kind::Tool => "Windows",
+                        Kind::Game => games::store(id).unwrap_or(""),
                         _ => "",
                     };
                     let mut wide = room;
                     if !note.is_empty() {
                         let far = c.line_width(note, 12.0, NORMAL)?.min(room * 0.35) + 2.0;
-                        c.line(note, 12.0, NORMAL, Align::Right, rect(LINE + 44.0 + room - far, r.top, far, ROW), faded(WHITE, 0.45))?;
+                        c.line(note, 12.0, NORMAL, Align::Right, rect(LINE + 44.0 + room - far, r.top, far, ROW), self.skin.ink(0.45))?;
                         wide -= far + 14.0;
                     }
                     c.line(name, 14.0, NORMAL, Align::Left, rect(LINE + 44.0, r.top, wide, ROW), ink)
                 })?;
                 if on && self.typing() && !self.popup.open {
-                    c.glyph('\u{E751}', 12.0, rect(r.right - 36.0, r.top, 24.0, ROW), faded(WHITE, 0.5))?;
+                    c.glyph('\u{E751}', 12.0, rect(r.right - 36.0, r.top, 24.0, ROW), self.skin.ink(0.5))?;
                 }
                 let l = letter(name);
                 if view == View::All && (i == 0 || letter(&shown[i - 1].0) != l) {
-                    c.line(&l.to_string(), 12.0, NORMAL, Align::Center, rect(LINE - 36.0, r.top, 20.0, ROW), faded(WHITE, 0.45))?;
+                    c.line(&l.to_string(), 12.0, NORMAL, Align::Center, rect(LINE - 36.0, r.top, 20.0, ROW), self.skin.ink(0.45))?;
                 }
             }
             Ok(())
@@ -1278,7 +1505,7 @@ impl Menu {
             let all = self.letters();
             for (i, (l, _)) in all.iter().enumerate() {
                 let r = Self::letter_place(i, all.len());
-                let ink = faded(WHITE, if self.spot == Some(Spot::Letter(i)) { 1.0 } else { 0.45 });
+                let ink = self.skin.ink(if self.spot == Some(Spot::Letter(i)) { 1.0 } else { 0.45 });
                 // Taller than its place, which is less than a line of text.
                 let r = rect(r.left, r.top - 6.0, 20.0, r.bottom - r.top + 12.0);
                 c.line(&l.to_string(), 10.5, NORMAL, Align::Center, r, ink)?;
@@ -1307,10 +1534,10 @@ impl Menu {
                 c.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: at, radiusX: 5.0, radiusY: 5.0 }, b);
                 left = LINE + 94.0;
             },
-            None => c.glyph(sign, 16.0, rect(LINE, r.top, 28.0, CLIP), faded(WHITE, 0.7))?,
+            None => c.glyph(sign, 16.0, rect(LINE, r.top, 28.0, CLIP), self.skin.ink(0.7))?,
         }
         let end = W - LINE;
-        c.line(&ago, 12.0, NORMAL, Align::Right, rect(end - 60.0, r.top, 60.0, CLIP), faded(WHITE, 0.45))?;
+        c.line(&ago, 12.0, NORMAL, Align::Right, rect(end - 60.0, r.top, 60.0, CLIP), self.skin.ink(0.45))?;
         c.line(name, 14.0, NORMAL, Align::Left, rect(left, r.top, end - 72.0 - left, CLIP), ink)
     }
 
@@ -1318,17 +1545,43 @@ impl Menu {
         let mid = (USER.top + USER.bottom) / 2.0;
         let name = c.line_width(&self.user, 13.0, NORMAL)?.min(110.0);
         self.under(c, Spot::User, D2D_RECT_F { right: LINE + 40.0 + name + 10.0, ..USER }, 12.0)?;
-        c.pill(rect(LINE, mid - 14.0, 28.0, 28.0), 14.0, faded(WHITE, 0.12))?;
+        c.pill(rect(LINE, mid - 14.0, 28.0, 28.0), 14.0, self.skin.mark(0.12))?;
         let initial: String = self.user.chars().take(1).flat_map(char::to_uppercase).collect();
-        c.line(&initial, 13.0, 500, Align::Center, rect(LINE, mid - 14.0, 28.0, 27.0), faded(WHITE, 0.9))?;
-        c.line(&self.user, 13.0, NORMAL, Align::Left, rect(LINE + 40.0, mid - 16.0, 112.0, 32.0), faded(WHITE, 0.82))?;
-        c.line(self.hint(), 12.0, NORMAL, Align::Center, rect(W / 2.0 - 100.0, mid - 16.0, 200.0, 32.0), faded(WHITE, 0.45))?;
+        c.line(&initial, 13.0, 500, Align::Center, rect(LINE, mid - 14.0, 28.0, 27.0), self.skin.ink(0.9))?;
+        c.line(&self.user, 13.0, NORMAL, Align::Left, rect(LINE + 40.0, mid - 16.0, 112.0, 32.0), self.skin.ink(0.82))?;
+        c.line(&self.hint(), 12.0, NORMAL, Align::Center, rect(W / 2.0 - 100.0, mid - 16.0, 200.0, 32.0), self.skin.ink(0.45))?;
         let on = self.under(c, Spot::Power, POWER, 10.0)? || self.popup.open && self.of == Some(Spot::Power);
-        c.glyph('\u{E7E8}', 16.0, POWER, faded(WHITE, if on { 1.0 } else { 0.7 }))
+        c.glyph('\u{E7E8}', 16.0, POWER, self.skin.ink(if on { 1.0 } else { 0.7 }))
     }
 }
 
-const SHEET: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.082, g: 0.082, b: 0.09, a: 1.0 };
+/// A name in up to three lines, with smaller letters if it needs them. Only
+/// the last line may still be too long.
+fn broken(name: &str, room: f32, wide: impl Fn(&str, f32) -> Result<f32>) -> Result<(Vec<String>, f32)> {
+    let mut last = (Vec::new(), 12.0);
+    for (size, most) in [(12.0, 2), (12.0, 3), (11.0, 3), (10.0, 3)] {
+        let (mut lines, mut fits) = (vec![String::new()], true);
+        for word in name.split_whitespace() {
+            let line = lines.last().unwrap();
+            let longer = if line.is_empty() { word.to_string() } else { format!("{line} {word}") };
+            let inside = wide(&longer, size)? <= room;
+            fits &= inside || !line.is_empty() && wide(word, size)? <= room;
+            if inside || line.is_empty() || lines.len() == most {
+                fits &= inside;
+                *lines.last_mut().unwrap() = longer;
+            } else {
+                lines.push(word.into());
+            }
+        }
+        last = (lines, size);
+        if fits {
+            break;
+        }
+    }
+    Ok(last)
+}
+
+pub const SHEET: D2D1_COLOR_F = D2D1_COLOR_F { r: 0.082, g: 0.082, b: 0.09, a: 1.0 };
 
 /// The taskbar that is told to stay in sight, or 0.
 static HELD: AtomicIsize = AtomicIsize::new(0);
@@ -1420,7 +1673,7 @@ fn place() -> Place {
         let dock = dock::height();
         let bar = bar_on(monitor, m).filter(|_| dock.is_none());
         let k = (dpi as f32 / 96.0).min((m.bottom - m.top) as f32 * 0.86 / H);
-        let (x, y, w, h) = spot(m, dock.unwrap_or(bar.map_or(0, |b| b.1)), k, dock.is_none() && platform::icons_left());
+        let (x, y, w, h) = spot(m, dock.unwrap_or(bar.map_or(0, |b| b.1)), k, if dock.is_none() { platform::icons_left() } else { dock::left() });
         Place { x, y, w, h, k, bar: bar.map(|b| b.0) }
     }
 }
@@ -1449,6 +1702,8 @@ fn minute() -> u32 {
 fn run() -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        // Seldom at work, and then before a game that takes all of the CPU.
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         let me = GetModuleHandleW(None)?.into();
         let class = w!("RustPaperStart");
         RegisterClassW(&WNDCLASSW {
@@ -1473,6 +1728,8 @@ fn run() -> Result<()> {
         let mut size = pixels(place().k);
         let mut known: HashSet<String> = HashSet::new();
         let _ = ask.send(None);
+        games::look();
+        let mut played = 0;
         let mut read = Instant::now();
 
         let mut menu = Menu::new();
@@ -1485,12 +1742,15 @@ fn run() -> Result<()> {
         // Stays when it closes, so the next time only takes a drawing.
         let mut made: Option<(Layer, HashMap<String, ID2D1BitmapBrush>, (i32, i32, i32, i32))> = None;
         let mut open = false;
+        tap::alive(tap::Part::Start, true);
         // Drawn already, as the key is down.
         let mut fresh = None::<Instant>;
         // 0 is gone, 1 is there. The compositor moves it, this only knows how far.
         let mut seen = Spring::new(0.0);
         let (mut since, mut gone) = (Instant::now(), None::<Instant>);
         let (mut before, mut bar) = (HWND::default(), None);
+        // It has not had the keyboard yet since then.
+        let mut firm = None::<Instant>;
         let mut last = Instant::now();
         loop {
             let mut msg = MSG::default();
@@ -1504,7 +1764,7 @@ fn run() -> Result<()> {
                 match n {
                     News::Apps(a, few) => {
                         (menu.apps, menu.few) = (a, few);
-                        menu.search();
+                        menu.mix();
                     }
                     News::Files(typed, f) if !menu.web && typed == menu.typed.trim() => {
                         menu.files = (typed, f);
@@ -1525,6 +1785,10 @@ fn run() -> Result<()> {
                     }
                 }
                 redraw = true;
+            }
+            if let Some(all) = games::news(&mut played) {
+                menu.take(&all);
+                (fresh, redraw) = (None, true);
             }
             let mut close = false;
             let mut after = None;
@@ -1594,6 +1858,8 @@ fn run() -> Result<()> {
                     if front != hwnd {
                         before = front;
                     }
+                    let drawn = began.elapsed();
+                    firm = Some(last);
                     match shown {
                         Ok(()) => {
                             open = true;
@@ -1605,6 +1871,10 @@ fn run() -> Result<()> {
                             if !platform::tested() && !SetForegroundWindow(hwnd).as_bool() {
                                 tap::activate(hwnd);
                             }
+                            if crate::switcher::mouse_is_held() {
+                                // A game may keep it in one place.
+                                let _ = ClipCursor(None);
+                            }
                         }
                         Err(e) => {
                             log::warn!("start menu: {e:#}");
@@ -1613,7 +1883,8 @@ fn run() -> Result<()> {
                             release();
                         }
                     }
-                    log::debug!("start menu: there after {:?}", began.elapsed());
+                    log::debug!("start menu: there after {:?}, drawn after {drawn:?}", began.elapsed());
+                    games::look();
                     if read.elapsed() > FRESH {
                         read = Instant::now();
                         let _ = ask.send(None);
@@ -1627,6 +1898,11 @@ fn run() -> Result<()> {
             for i in INPUT.take() {
                 if !open || seen.to == 0.0 || close {
                     break;
+                }
+                // Not the user: a game takes the keyboard back at once.
+                if i == Input::Away && since.elapsed() < Duration::from_millis(300) && GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0 {
+                    firm = Some(since);
+                    continue;
                 }
                 match menu.input(i) {
                     Act::Nothing => {}
@@ -1649,6 +1925,10 @@ fn run() -> Result<()> {
                             c.pins = all.clone();
                         }
                         cmd::send(Cmd::Change("start".into(), "pins".into(), all.into()));
+                        redraw = true;
+                    }
+                    Act::Do(Do::Dock(id)) => {
+                        dock::toggle(&id);
                         redraw = true;
                     }
                     Act::Do(what @ (Do::Forget(_) | Do::ForgetAll)) => {
@@ -1686,6 +1966,13 @@ fn run() -> Result<()> {
                 looked = now;
             }
             redraw |= open && menu.tick();
+            for id in menu.far() {
+                menu.icons.remove(&id);
+                known.remove(&id);
+                if let Some((_, brushes, _)) = &mut made {
+                    brushes.remove(&id);
+                }
+            }
             // Also while closed: the first page should be ready.
             for id in menu.wanted().into_iter().rev() {
                 if known.insert(id.clone()) {
@@ -1706,6 +1993,7 @@ fn run() -> Result<()> {
                 }
                 let mut done = if redraw { menu.draw(layer, brushes) } else { Ok(()) };
                 if close && seen.to > 0.0 && done.is_ok() {
+                    *CLOSED.lock().unwrap() = Some(now);
                     release();
                     seen.step(since.elapsed().as_secs_f32().min(2.0));
                     (seen.to, since) = (0.0, now);
@@ -1726,11 +2014,19 @@ fn run() -> Result<()> {
                 Some(Do::Uninstall(name, id)) => apps::remove(&name, &id),
                 Some(Do::Power(p)) => power(p),
                 Some(Do::Again(id)) => clips::take(&id, None),
-                Some(Do::Pin(_) | Do::Paste(_) | Do::Forget(_) | Do::ForgetAll) | None => {}
+                Some(Do::Timer(id)) => if !todo::choose(&id) { timer::choose(&id) },
+                Some(Do::Pin(_) | Do::Dock(_) | Do::Paste(_) | Do::Forget(_) | Do::ForgetAll) | None => {}
             }
             if failed || gone.is_some_and(|g| Instant::now() >= g) {
                 let _ = ShowWindow(hwnd, SW_HIDE);
                 (open, seen, gone, moving) = (false, Spring::new(0.0), None, false);
+                // Covers are large, and their page is seldom the next one.
+                menu.play = false;
+                menu.icons.retain(|id, _| !id.starts_with(ART));
+                known.retain(|id| !id.starts_with(ART));
+                if let Some((_, brushes, _)) = &mut made {
+                    brushes.retain(|id, _| !id.starts_with(ART));
+                }
                 if failed {
                     made = None;
                 }
@@ -1739,12 +2035,33 @@ fn run() -> Result<()> {
             if TOGGLE.load(SeqCst) > 0 {
                 continue;
             }
+            if open && gone.is_none() && !platform::tested() {
+                // Whoever was in front may take it back, or come above it.
+                if GetForegroundWindow() == hwnd {
+                    firm = None;
+                } else if let Some(f) = firm {
+                    if f.elapsed() < Duration::from_secs(2) {
+                        tap::activate(hwnd);
+                    } else {
+                        log::debug!("start menu: {} keeps the keyboard", platform::class_name(GetForegroundWindow()));
+                        firm = None;
+                    }
+                }
+                if let Some((_, _, (x, y, w, h))) = &made {
+                    let there = WindowFromPoint(POINT { x: x + w / 2, y: y + h / 2 });
+                    if there != hwnd && GetWindowLongPtrW(there, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 {
+                        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+                        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+                        let _ = SetWindowPos(hwnd, Some(HWND_TOP), 0, 0, 0, 0, flags);
+                    }
+                }
+            }
             if moving {
                 let _ = DwmFlush();
             } else {
                 let wait = match (gone, open) {
                     (Some(g), _) => g.saturating_duration_since(Instant::now()).as_millis() as u32 + 1,
-                    (_, true) => minute(),
+                    (_, true) => minute().min(if firm.is_some() { 30 } else { 250 }),
                     _ => INFINITE,
                 };
                 MsgWaitForMultipleObjectsEx(Some(&[HANDLE(*WAKE as _)]), wait, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
@@ -1982,12 +2299,86 @@ mod tests {
         assert!(m.popup.place.left > (r.left + r.right + ICON) / 2.0 && m.clear(1) == 1.0);
     }
 
+    #[test]
+    fn games_have_a_page() {
+        let mut m = menu();
+        let press = |m: &mut Menu, k: VIRTUAL_KEY| m.input(Input::Key(k.0));
+        // Without any there is no way there.
+        assert!(matches!(m.input(Input::Page(false)), Act::Nothing));
+        let game = |n: usize| games::Game { id: format!("steam://rungameid/{n}"), name: format!("Game {n}"), ..Default::default() };
+        let mut all: Vec<_> = (1..13).map(game).collect();
+        all[0].name = "COUNTER-STRIKE 2".into();
+        m.take(&all);
+        assert!(matches!(click(&mut m, games_link()), Act::Redraw) && m.view() == View::Games);
+        let r = m.place(1);
+        assert!(matches!(click(&mut m, r), Act::Do(Do::Open(id)) if id == "steam://rungameid/2"));
+        // Rows of five, by keys as well.
+        m.spot = None;
+        for k in [VK_DOWN, VK_DOWN, VK_RIGHT] {
+            press(&mut m, k);
+        }
+        assert!(matches!(press(&mut m, VK_RETURN), Act::Do(Do::Open(id)) if id == "steam://rungameid/7"));
+        assert!(m.scroll.to > 0.0 && m.wanted()[0].starts_with(ART));
+        // The one chosen stays chosen when the list changes.
+        all.remove(0);
+        m.take(&all);
+        assert_eq!(m.spot, Some(Spot::App(5)));
+        press(&mut m, VK_UP);
+        press(&mut m, VK_UP);
+        assert_eq!(m.spot, Some(Spot::Games));
+        press(&mut m, VK_RETURN);
+        assert_eq!(m.view(), View::Home);
+        assert!(matches!(m.input(Input::Page(false)), Act::Redraw) && m.view() == View::Games);
+        assert!(matches!(press(&mut m, VK_ESCAPE), Act::Redraw) && m.view() == View::Home);
+        for _ in 0..3 {
+            press(&mut m, VK_TAB);
+        }
+        assert_eq!(m.spot, Some(Spot::Games));
+        // Gone while one looks at them.
+        m.play(true);
+        m.take(&[]);
+        assert_eq!(m.view(), View::Home);
+    }
+
+    #[test]
+    fn typing_finds_games_once() {
+        let mut m = menu();
+        let game = |n: &str, i: usize| games::Game { id: format!("steam://rungameid/{i}"), name: n.into(), ..Default::default() };
+        m.take(&[game("Counter-Strike 2", 730), game("Stone Garden", 5)]);
+        "counter".chars().for_each(|c| drop(m.input(Input::Letter(c))));
+        let hits: Vec<_> = m.shown().iter().filter(|a| a.0 == "Counter-Strike 2").map(|a| a.1.clone()).collect();
+        assert_eq!(hits, ["steam://rungameid/730"]);
+        assert!(matches!(m.input(Input::Admin), Act::Nothing));
+        m.typed = "ston".into();
+        m.search();
+        assert_eq!(m.shown()[0].0, "Stone Garden");
+        m.typed = "timer 90 s".into();
+        m.search();
+        assert_eq!(m.shown()[0].0, "Start a timer for 1 minute 30 seconds");
+        m.spot = Some(Spot::App(0));
+        assert!(matches!(m.input(Input::Key(VK_RETURN.0)), Act::Do(Do::Timer(id)) if id == "timer:90"));
+    }
+
+    #[test]
+    fn names_break_where_words_end() {
+        // Each letter half as wide as it is tall.
+        let lines = |n: &str| broken(n, 90.0, |t, size| Ok(t.chars().count() as f32 * size / 2.0)).unwrap();
+        assert_eq!(lines("Fern"), (vec!["Fern".to_string()], 12.0));
+        assert_eq!(lines("Tin Robots of the Sea"), (vec!["Tin Robots of".into(), "the Sea".into()], 12.0));
+        assert_eq!(lines("PLAYERUNKNOWNS ISLE").1, 12.0);
+        assert_eq!(lines("PLAYERUNKNOWNERS ISLE").1, 11.0);
+        let name = "One very long name of a game that never seems to come to its end at all";
+        let (long, size) = lines(name);
+        assert_eq!((long.len(), size, long.join(" ").as_str()), (3, 10.0, name));
+    }
+
     /// Saves how each part looks into `RP_SHOTS`, at 1x and 2x.
     #[test]
     #[ignore]
     fn picture_of_the_menu() {
         unsafe {
             CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            theme::wear();
             let dir = std::path::PathBuf::from(std::env::var("RP_SHOTS").unwrap());
             let apps = icons::programs().unwrap();
             let few = suggest(&apps, &used(), &on_taskbar());
@@ -2000,7 +2391,11 @@ mod tests {
                 let mut brushes = HashMap::new();
                 let mut save = |m: &mut Menu, name: &str| {
                     for id in m.wanted() {
-                        if let Ok(i) = icons::load(&id, (ICON * k) as i32) {
+                        let i = match id.strip_prefix(ART) {
+                            Some(game) => games::cover(game, (ICON * k) as i32 * 3),
+                            None => icons::load(&id, (ICON * k) as i32),
+                        };
+                        if let Ok(i) = i {
                             m.icons.insert(id, i);
                         }
                     }
@@ -2009,7 +2404,7 @@ mod tests {
                 };
                 save(&mut m, "home");
                 let pins = apps.iter().filter(|a| ["Steam", "Discord", "Notepad", "Settings", "OBS Studio"].contains(&a.0.as_str())).map(|a| a.1.clone()).collect();
-                *CONFIG.lock().unwrap() = Some(config::Start { on: true, pins });
+                *CONFIG.lock().unwrap() = Some(config::Start { on: true, pins, ..Default::default() });
                 m.spot = Some(Spot::App(1));
                 save(&mut m, "pins");
                 *CONFIG.lock().unwrap() = None;
@@ -2064,6 +2459,29 @@ mod tests {
                 save(&mut m, "all");
                 m.scroll = Spring::new(700.0);
                 save(&mut m, "all2");
+                m.reset();
+                m.take(&games::examples());
+                save(&mut m, "home_games");
+                clips::examples();
+                m.spot = Some(Spot::Games);
+                save(&mut m, "home_games_clips");
+                clips::clear();
+                m.play(true);
+                m.turn = Spring::new(1.0);
+                save(&mut m, "games");
+                m.spot = Some(Spot::App(2));
+                m.scroll = Spring::new(150.0);
+                save(&mut m, "games2");
+                m.open(Spot::App(6), None);
+                m.popup.seen = Spring::new(1.0);
+                save(&mut m, "games_menu");
+                m.popup = Popup::none();
+                "fern".chars().for_each(|c| drop(m.input(Input::Letter(c))));
+                m.turn = Spring::new(1.0);
+                save(&mut m, "games_found");
+                m.typed = "timer 1:30".into();
+                m.search();
+                save(&mut m, "timer");
             }
         }
     }

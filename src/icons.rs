@@ -16,6 +16,8 @@ use windows::Win32::{
 };
 use windows_core::{HSTRING, PWSTR};
 
+use crate::games;
+
 /// Pixels as BGRA, already multiplied with their alpha.
 pub struct Icon {
     pub px: Vec<u8>,
@@ -25,6 +27,9 @@ pub struct Icon {
 
 /// The icon of a file, or of `shell:AppsFolder\<id>`. Takes a while.
 pub fn load(of: &str, size: i32) -> Result<Icon> {
+    if games::is(of) {
+        return games::icon(of, size);
+    }
     let icon = read(of, size)?;
     // Better a little soft than tiny in a box.
     if size > 48 && framed(&icon) { read(of, 48) } else { Ok(icon) }
@@ -247,7 +252,8 @@ pub fn start(what: &str, with: &str, how: windows_core::PCWSTR) {
     use windows::Win32::UI::WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL};
     // While we are in front, so the new program may be too.
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
-    let (what, with, how) = (what.to_string(), with.to_string(), how.0 as usize);
+    let (id, how) = (what.to_string(), how.0 as usize);
+    let (what, with) = games::command(what).unwrap_or_else(|| (what.to_string(), with.to_string()));
     std::thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let (file, args) = (HSTRING::from(&what), HSTRING::from(&with));
@@ -266,8 +272,23 @@ pub fn start(what: &str, with: &str, how: windows_core::PCWSTR) {
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
+        let _rush = crate::platform::Rush::new();
+        if crate::admin::on() {
+            // Not with our rights, unless Windows asks the user first.
+            match crate::admin::start_normal(&what, &with, &folder.to_string(), &info.lpVerb.to_string().unwrap_or_default()) {
+                Ok(()) => {
+                    log::debug!("started {what}");
+                    games::started(&id);
+                }
+                Err(e) => log::warn!("could not start {what}: {e:#}"),
+            }
+            return;
+        }
         match ShellExecuteExW(&mut info) {
-            Ok(()) => log::debug!("started {what}"),
+            Ok(()) => {
+                log::debug!("started {what}");
+                games::started(&id);
+            }
             // The user said no.
             Err(e) if e.code() == ERROR_CANCELLED.to_hresult() => {}
             Err(e) => log::warn!("could not start {what}: {e}"),

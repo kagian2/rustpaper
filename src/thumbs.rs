@@ -108,7 +108,7 @@ fn make(item: &Item, gpu: &mut Option<Gpu>, (w, h): (u32, u32)) -> Result<Dynami
             }
             Ok(snapshot(gpu.as_ref().unwrap(), code, w, h)?.into())
         }
-        Media::Image(p) | Media::Gif(p) => open(p),
+        Media::Image(p) | Media::Gif(p) | Media::Scene { picture: p, .. } => open(p),
         Media::Video(p) => shell_thumbnail(p, (w, h)).or_else(|_| mpv::still(p)),
         Media::Page { .. } | Media::Url(_) => bail!("web pages have none"),
     }
@@ -125,7 +125,7 @@ pub fn snapshot(gpu: &Gpu, code: &str, w: u32, h: u32) -> Result<RgbaImage> {
         let x = i as f32 / 63.0;
         (0.85 - 0.6 * x) * (0.65 + 0.35 * (x * 31.0).sin() * (x * 12.0).cos())
     });
-    let frame = Frame { time: 12.0, fps: 30, cursor: None, audio: &audio };
+    let frame = Frame { time: 12.0, fps: 30, cursor: None, drift: [0.0; 2], taps: &[], audio: &audio };
     let centre = [w as f32 / 2.0, h as f32 / 2.0];
     gpu.offscreen(w, h, |t| program.draw(gpu, t, (w, h), (0.033, 360), centre, &frame))
 }

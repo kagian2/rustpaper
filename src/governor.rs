@@ -65,16 +65,19 @@ pub enum PauseReason {
     SessionIdle,
     Battery,
     UserRequested,
+    /// A rule says so while its program runs.
+    Rule,
 }
 
 impl PauseReason {
     pub fn as_str(self) -> &'static str {
         match self {
-            PauseReason::FullscreenApp => "fullscreen app active",
+            PauseReason::FullscreenApp => "a game or video is fullscreen",
             PauseReason::Occluded => "covered by windows",
-            PauseReason::SessionIdle => "session locked / display off",
+            PauseReason::SessionIdle => "the screen is locked or off",
             PauseReason::Battery => "on battery",
-            PauseReason::UserRequested => "paused by user",
+            PauseReason::UserRequested => "by you",
+            PauseReason::Rule => "while a program runs, as its rule says",
         }
     }
 }

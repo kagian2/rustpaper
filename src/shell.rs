@@ -6,7 +6,7 @@
 //! setting is turned off.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Mutex,
@@ -32,11 +32,12 @@ use windows_core::{BOOL, HSTRING, PCSTR, PCWSTR, s, w};
 use crate::{
     colors::{self, Rgb},
     config::{self, Bar, Corners, Titles, local_dir},
-    crisp,
+    dim::{self, Dim},
     dock,
     genie::{self, Move, Place},
     glass,
     platform::{self, class_name},
+    rules, tile, top,
 };
 
 /// What the desktop should look like.
@@ -45,6 +46,8 @@ pub struct Wish {
     pub taskbar: config::Taskbar,
     pub windows: config::Windows,
     pub glass: config::Glass,
+    /// Read through `rules.rs`; here to notice that they changed.
+    pub rules: config::Rules,
     /// Taken from the wallpaper on the main monitor.
     pub color: Option<Rgb>,
     /// A still of it.
@@ -61,6 +64,8 @@ const WM_WINDOW: u32 = WM_APP + 22;
 const WM_MINIMIZE: u32 = WM_APP + 23;
 /// The Windows key went down: a shortcut may move the window in use.
 const WM_KEY: u32 = WM_APP + 24;
+/// Keep the window in use above others, or no longer.
+const WM_TOP: u32 = WM_APP + 25;
 /// How long after that everything stays ready.
 const KEY: Duration = Duration::from_millis(1500);
 /// Events tell about everything; this often it is looked at to be sure.
@@ -89,6 +94,17 @@ pub fn minimize(window: HWND) {
     if unsafe { PostThreadMessageW(THREAD.load(SeqCst), WM_MINIMIZE, WPARAM(window.0 as usize), LPARAM(0)) }.is_err() {
         let _ = unsafe { ShowWindowAsync(window, SW_MINIMIZE) };
     }
+}
+
+/// The window in use stays above others from now on, or no longer.
+pub fn keep_on_top() {
+    let _ = unsafe { PostThreadMessageW(THREAD.load(SeqCst), WM_TOP, WPARAM(0), LPARAM(0)) };
+}
+
+/// The color of windows, for what else has to do with them.
+pub fn tone() -> Rgb {
+    let wish = WISH.lock().unwrap();
+    wish.as_ref().and_then(|w| colors::parse(&w.windows.color).or(w.color)).unwrap_or([200, 200, 205])
 }
 
 pub fn key_down() {
@@ -156,6 +172,8 @@ struct Touched {
     native: bool,
     /// It has a frame to dress. Some apps have none, but still minimize.
     framed: bool,
+    /// Left alone but for the sign that it is on top.
+    plain: bool,
     /// Where it is, and where on the taskbar the user clicked for it.
     place: Option<Place>,
     button: Option<i32>,
@@ -180,6 +198,9 @@ struct Shell {
     failed: (u32, u32, Instant),
     accent: Option<Rgb>,
     lock: Option<PathBuf>,
+    dim: Dim,
+    /// Windows that have opened already, so they may be anywhere.
+    opened: HashSet<isize>,
 }
 
 fn run() {
@@ -218,8 +239,11 @@ fn run() {
             failed: (0, 0, Instant::now()),
             accent: None,
             lock: None,
+            dim: Dim::default(),
+            opened: HashSet::new(),
         };
         genie::repair();
+        top::repair();
         s.all();
         let tested = std::env::var_os("RUSTPAPER_FRONT").is_some();
         let mut look = Instant::now() + SURE;
@@ -230,7 +254,7 @@ fn run() {
             if dragged {
                 s.unhover();
             }
-            let process = if s.wish.windows.animate && !dragged { process(s.front) } else { 0 };
+            let process = if (s.wish.windows.animate || s.wish.windows.dim > 0) && !dragged { process(s.front) } else { 0 };
             if follow.map_or(0, |f| f.0) != process {
                 if let Some((_, h)) = follow.take() {
                     let _ = UnhookWinEvent(h);
@@ -240,8 +264,8 @@ fn run() {
                     follow = Some((process, SetWinEventHook(e, e, None, Some(event), process, 0, WINEVENT_OUTOFCONTEXT)));
                 }
             }
-            let moving = s.fade();
-            let watch = s.wish.taskbar.style != Bar::Off || s.wish.windows.animate;
+            let moving = s.fade() | s.dim.step();
+            let watch = s.wish.taskbar.style != Bar::Off || s.wish.windows.animate || s.wish.windows.dim > 0;
             let left = look.saturating_duration_since(Instant::now()).as_millis() as u32 + 1;
             // Should the word of its end get lost.
             let left = if dragged { left.min(200) } else { s.hover().map_or(left, |ms| left.min(ms)) };
@@ -261,10 +285,18 @@ fn run() {
                     WM_LEAVE => {
                         genie::stop();
                         s.undo_windows();
+                        top::repair();
                         let _ = tell_taskbar("off");
                         THREAD.store(0, SeqCst);
                         return;
                     }
+                    WM_TOP => {
+                        if let Some(h) = top::toggle() {
+                            s.dress(h.0 as isize);
+                            tile::tell(tile::Word::Look);
+                        }
+                    }
+                    dim::WM_STIR => look = Instant::now(),
                     WM_KEY => s.key = Some(Instant::now()),
                     WM_MINIMIZE => {
                         let h = msg.wParam.0 as isize;
@@ -294,6 +326,7 @@ fn run() {
                     s.front = platform::front().0 as isize;
                 }
                 s.taskbar();
+                s.dim.look(s.wish.windows.dim);
                 s.moved(s.front);
                 if s.settle() {
                     look = look.min(Instant::now() + Duration::from_millis(200));
@@ -428,6 +461,18 @@ fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
     std::array::from_fn(|i| (a[i] as f32 + (b[i] as f32 - a[i] as f32) * t) as u8)
 }
 
+/// Whether any setting does something to windows.
+fn changes(w: &config::Windows) -> bool {
+    w.borders || w.titles != Titles::Off || w.corners != Corners::Default || w.fade < 100 || w.explorer < 100 || w.animate
+}
+
+/// The border of a window that stays on top: amber or blue, whichever is less
+/// like the color of the other borders.
+fn sign_color(color: Rgb) -> Rgb {
+    let far = |c: &Rgb| (0..3).map(|i| (c[i] as i32 - color[i] as i32).pow(2)).sum::<i32>();
+    [[255, 184, 56], [84, 190, 255]].into_iter().max_by_key(far).unwrap_or(color)
+}
+
 impl Shell {
     fn all(&mut self) {
         if self.wish.windows.animate {
@@ -441,6 +486,7 @@ impl Shell {
         if let Err(e) = self.lock_screen() {
             log::warn!("lock screen: {e:#}");
         }
+        self.dim.look(self.wish.windows.dim);
     }
 
     fn color(&self, setting: &str) -> Rgb {
@@ -452,22 +498,42 @@ impl Shell {
             unsafe { (*(out.0 as *mut Vec<isize>)).push(hwnd.0 as isize) };
             true.into()
         }
-        let w = &self.wish.windows;
-        if !w.borders && w.titles == Titles::Off && w.corners == Corners::Default && w.fade >= 100 && w.explorer >= 100 && !w.animate {
-            return self.undo_windows();
+        if !changes(&self.wish.windows) {
+            let gone: Vec<isize> = self.windows.keys().copied().filter(|h| !top::on(HWND(*h as _))).collect();
+            for h in gone {
+                self.undo(h);
+            }
         }
         let mut found = Vec::<isize>::new();
         unsafe {
             let _ = EnumWindows(Some(each), LPARAM(&mut found as *mut _ as isize));
+        }
+        if self.opened.is_empty() {
+            self.opened.extend(&found);
         }
         for h in found {
             self.dress(h);
         }
     }
 
+    /// A window can be seen, perhaps for the first time.
+    fn open(&mut self, h: isize) {
+        let hwnd = HWND(h as _);
+        if self.opened.contains(&h) || !minimizes(hwnd) || unsafe { GetWindow(hwnd, GW_OWNER) }.is_ok_and(|o| !o.is_invalid()) {
+            return;
+        }
+        if let Some(r) = rules::of(hwnd).filter(|r| !r.monitor.is_empty()) {
+            self.opened.insert(h);
+            rules::send(hwnd, &r.monitor);
+        }
+    }
+
     fn window(&mut self, h: isize, event: u32) {
         match event {
-            EVENT_OBJECT_DESTROY => drop(self.windows.remove(&h)),
+            EVENT_OBJECT_DESTROY => {
+                self.windows.remove(&h);
+                self.opened.remove(&h);
+            }
             EVENT_SYSTEM_MINIMIZESTART => {
                 self.minimize(h);
                 self.changed(h, true);
@@ -477,7 +543,10 @@ impl Shell {
                 self.changed(h, false);
                 self.dress(h);
             }
-            EVENT_OBJECT_LOCATIONCHANGE => self.moved(h),
+            EVENT_OBJECT_LOCATIONCHANGE => {
+                self.moved(h);
+                self.dim.moved(self.wish.windows.dim);
+            }
             EVENT_SYSTEM_MOVESIZESTART => {}
             // Where it is now, without an animation from where it was.
             EVENT_SYSTEM_MOVESIZEEND => self.place(h),
@@ -486,30 +555,41 @@ impl Shell {
                 self.dress(old);
                 self.dress(h);
                 self.moved(h);
+                self.dim.look(self.wish.windows.dim);
                 if let (Some(x), Some(t)) = (on_taskbar(), self.windows.get_mut(&h)) {
                     t.button = Some(x);
                 }
             }
-            _ => self.dress(h),
+            _ => {
+                self.open(h);
+                self.dress(h);
+            }
         }
     }
 
     /// Give one window its border, corners and title bar.
     fn dress(&mut self, h: isize) {
         let hwnd = HWND(h as _);
-        let w = self.wish.windows.clone();
-        let wanted = w.borders || w.titles != Titles::Off || w.corners != Corners::Default || w.fade < 100 || w.explorer < 100 || w.animate;
-        if !wanted || !minimizes(hwnd) {
+        if !minimizes(hwnd) {
             return;
+        }
+        top::follow(hwnd);
+        let color = self.color(&self.wish.windows.color);
+        let plain = rules::plain(hwnd);
+        // Even a game may show that the user keeps it on top.
+        let sign = top::on(hwnd) && !rules::of(hwnd).is_some_and(|r| r.plain);
+        let w = if plain { config::Windows::default() } else { self.wish.windows.clone() };
+        if !sign && !changes(&w) {
+            return self.undo(h);
         }
         let framed = has_frame(hwnd);
         // Without a frame there is only something to do when it minimizes.
         if !framed && !w.animate && !self.windows.contains_key(&h) {
             return;
         }
-        let color = self.color(&w.color);
         let front = h == self.front;
         let border = match (w.borders, front) {
+            _ if sign => colors::bgr(sign_color(color)),
             (false, _) => DWMWA_COLOR_DEFAULT,
             (true, true) => colors::bgr(color),
             (true, false) => colors::bgr(mix(color, [52, 52, 56], 0.8)),
@@ -534,6 +614,7 @@ impl Shell {
             set: (DWMWA_COLOR_DEFAULT, 0, DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT),
             ..Default::default()
         });
+        t.plain = plain;
         if t.still != w.animate {
             t.still = w.animate;
             t.gone = unsafe { IsIconic(hwnd) }.as_bool();
@@ -685,7 +766,7 @@ impl Shell {
     /// are invisible until it leaves. Returns when to look again.
     fn veils(&mut self) -> Option<u32> {
         // The dock tells us itself.
-        let may = self.wish.windows.animate && self.wish.taskbar.style != Bar::Dock;
+        let may = self.wish.windows.animate && self.wish.taskbar.style == Bar::Off;
         let waiting = |t: &&Touched| t.gone && t.quiet;
         if !may || !self.windows.values().any(|t| waiting(&t)) {
             self.veiled = false;
@@ -814,7 +895,7 @@ impl Shell {
         let folder = self.wish.windows.explorer.clamp(50, 100) as f32;
         let mut moving = false;
         for (h, t) in &mut self.windows {
-            let to = if *h == self.front { 100.0 } else { idle }.min(if t.explorer { folder } else { 100.0 });
+            let to = if *h == self.front || t.plain { 100.0 } else { idle }.min(if t.explorer { folder } else { 100.0 });
             if t.clear == to || !t.framed {
                 continue;
             }
@@ -830,7 +911,14 @@ impl Shell {
     }
 
     fn undo_windows(&mut self) {
-        for (h, mut t) in self.windows.drain() {
+        for h in self.windows.keys().copied().collect::<Vec<_>>() {
+            self.undo(h);
+        }
+    }
+
+    /// Leave a window as it was before us.
+    fn undo(&mut self, h: isize) {
+        if let Some(mut t) = self.windows.remove(&h) {
             let hwnd = HWND(h as _);
             if t.set.0 != DWMWA_COLOR_DEFAULT {
                 put(hwnd, DWMWA_BORDER_COLOR, DWMWA_COLOR_DEFAULT);
@@ -857,14 +945,14 @@ impl Shell {
     fn taskbar(&mut self) {
         let t = &self.wish.taskbar;
         let solid = t.solid && t.style != Bar::Dock && platform::maximized_on_main();
-        let off = t.style == Bar::Off || solid;
+        let off = t.style == Bar::Off;
         let style = if off { "off".to_string() } else { self.style() };
-        let there = self.tell(&style);
+        self.tell(&style);
         let t = &self.wish.taskbar;
         // Behind a bar that is not clear nobody would see it.
         let blur = t.style == Bar::Blur;
         let glass = glass::Wish {
-            bar: (there && !off && (blur || t.style == Bar::Glass)).then_some((t.margin, t.radius)),
+            bar: !off && !solid && (blur || t.style == Bar::Glass),
             color: match t.color.as_str() {
                 c if blur && c != "auto" => self.color(c),
                 c => mix(self.color(if blur || t.style == Bar::Glass { c } else { "auto" }), [16, 16, 19], 0.6),
@@ -875,6 +963,11 @@ impl Shell {
                 false => self.wish.glass.clone(),
             },
         };
+        dock::dye(match (t.style, t.color.as_str()) {
+            (Bar::Clear, _) => [16, 16, 19],
+            (Bar::Tint, c) if c != "auto" => self.color(c),
+            _ => glass.color,
+        }, solid);
         glass::wish(glass);
     }
 
@@ -915,29 +1008,9 @@ impl Shell {
     }
 
     fn style(&self) -> String {
-        let t = &self.wish.taskbar;
         // Ours takes its place; Explorer only has to bring its own back
         // should we disappear.
-        if t.style == Bar::Dock {
-            return "gone;#00000000;0;0;48;24;0;".into();
-        }
-        let [r, g, b] = match t.color.as_str() {
-            "auto" => mix(self.color("auto"), [16, 16, 19], 0.6),
-            c => self.color(c),
-        };
-        let alpha = t.opacity.min(100) * 255 / 100;
-        let mode = match t.style {
-            Bar::Clear | Bar::Glass | Bar::Blur => "clear",
-            _ => "tint",
-        };
-        // Without space around it, round corners would only be holes at the
-        // edge of the screen.
-        let (margin, radius) = if t.margin == 0 { (0, 0) } else { (t.margin, t.radius) };
-        // Large icons need a bar they fit into.
-        let height = if t.icons > 24 { t.height.max(t.icons + 16) } else { t.height };
-        let dir = crisp::dir();
-        let _ = std::fs::create_dir_all(&dir);
-        format!("{mode};#{alpha:02X}{r:02X}{g:02X}{b:02X};{margin};{radius};{height};{};{};{}", t.icons, t.quick as u8, dir.display())
+        "gone;#00000000;0;0;48;24;0;".into()
     }
 
     fn accent(&mut self) -> Result<()> {
@@ -1126,7 +1199,7 @@ fn enter_explorer() -> Result<()> {
         let bytes = std::fs::read(&from).with_context(|| format!("{} is missing", from.display()))?;
         // Explorer keeps the file open, so it uses a copy: updates stay possible.
         let mark = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3));
-        let copy = local_dir().join(format!("taskbar-{mark:016x}.dll"));
+        let copy = crate::admin::code_dir()?.join(format!("taskbar-{mark:016x}.dll"));
         if std::fs::metadata(&copy).map_or(true, |m| m.len() != bytes.len() as u64) {
             std::fs::write(&copy, bytes)?;
         }
@@ -1202,6 +1275,12 @@ mod tests {
         let ask = |m| unsafe { SendMessageW(taskbar_window().unwrap_or_default(), m, None, None).0 };
         println!("refused {:#x}", ask(WM_APP + 2));
         println!("{r:?} in {:?}", start.elapsed());
+    }
+
+    #[test]
+    fn the_sign_differs_from_other_borders() {
+        assert_eq!(sign_color([221, 122, 80]), [84, 190, 255]);
+        assert_eq!(sign_color([60, 120, 240]), [255, 184, 56]);
     }
 
     #[test]

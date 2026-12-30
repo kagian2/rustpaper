@@ -2,41 +2,67 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod admin;
 mod apps;
 mod audio;
+mod board;
 mod calendar;
-mod cmd;
+mod click;
 mod clips;
+mod cmd;
 mod colors;
 mod config;
 mod crisp;
+mod dim;
 mod dock;
 mod engine;
 mod extras;
 mod find;
+mod games;
 mod genie;
-mod glass;
 mod geom;
+mod glass;
 mod governor;
 mod gpu;
 mod grab;
+mod guard;
+mod hint;
+mod hours;
 mod icons;
 mod island;
 mod keys;
 mod library;
 mod lights;
 mod logger;
+mod lyrics;
 mod media;
 mod mixer;
 mod overview;
 mod paint;
+mod parallax;
 mod peek;
 mod picker;
 mod platform;
+mod plugins;
 mod popup;
+mod quick;
+mod float;
+mod cursors;
+mod deeds;
+mod wheel;
+mod todo;
+mod profiles;
 mod render;
+mod replay;
+mod rules;
+mod saver;
+mod scratch;
+mod sensors;
+mod setup;
 mod shell;
 mod shop;
+mod snip;
+mod sound;
 mod source;
 mod start;
 mod status;
@@ -45,11 +71,19 @@ mod sums;
 mod switcher;
 mod system;
 mod tap;
+mod theme;
 mod thumbs;
 mod tile;
+mod timer;
+mod times;
+mod toast;
+mod top;
 mod tray;
 mod ui;
 mod update;
+mod volume;
+mod wallrules;
+mod widgets;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::{
@@ -61,11 +95,29 @@ use windows_core::{HSTRING, w};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    admin::begin();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         if !args.is_empty() {
             let _ = AttachConsole(ATTACH_PARENT_PROCESS);
         }
+    }
+    // With an administrator's rights: it may not touch files of the user.
+    if args.first().is_some_and(|a| a == "guard") {
+        let done = match args.get(1).map(String::as_str) {
+            None => guard::help(),
+            Some("on") => args.get(2).context("for whom?").and_then(|user| guard::install(user)),
+            Some("off") => guard::remove(),
+            _ => Err(anyhow::anyhow!("unknown command")),
+        };
+        std::process::exit(done.inspect_err(|e| eprintln!("rustpaper: {e:#}")).is_err() as i32);
+    }
+    if args.first().is_some_and(|a| a == "admin") {
+        let done = match (args.get(1).map(String::as_str), args.get(2)) {
+            (Some("on"), Some(user)) => admin::install(user, args.get(3).is_some_and(|b| b == "boot")),
+            _ => Err(anyhow::anyhow!("unknown command")),
+        };
+        std::process::exit(done.inspect_err(|e| eprintln!("rustpaper: {e:#}")).is_err() as i32);
     }
     logger::start();
     if let Err(e) = start(&args) {
@@ -109,19 +161,41 @@ fn start(args: &[String]) -> Result<()> {
     let settings = borrowed == ["settings"];
     let pick = matches!(borrowed[..], ["pick"] | ["pick", "next" | "previous" | "take" | "close"]);
     // For other keyboards, scripts and to try things.
-    let menu = matches!(borrowed[..], ["start" | "overview" | "clipboard"]) || borrowed.first() == Some(&"tile") && tile::parse(&borrowed[1..]).is_some();
+    let menu = matches!(borrowed[..], ["start" | "overview" | "clipboard" | "top" | "scratch" | "quick" | "wheel" | "snip" | "board" | "replay"]) || borrowed.first() == Some(&"tile") && tile::parse(&borrowed[1..]).is_some();
     if !words.is_empty() && command.is_none() && !settings && !pick && !menu {
         bail!("unknown command\n\n{}", cmd::HELP);
     }
 
+    // The one with an administrator's rights cannot be found by its mutex.
+    let small = pick || menu || command == Some(cmd::Cmd::Quit);
+    let there = unsafe { FindWindowW(ui::CONTROL_CLASS, None) }.is_ok();
+    if (!small || there) && admin::hand_over() {
+        return match words.is_empty() {
+            true if there => forward(&["settings".into()]),
+            true => Ok(()),
+            false => forward(&words),
+        };
+    }
     unsafe {
-        let mutex = CreateMutexW(None, false, w!("RustPaper.SingleInstance"))?;
-        if GetLastError() == ERROR_ALREADY_EXISTS {
+        let mut mutex = CreateMutexW(None, false, w!("RustPaper.SingleInstance"))?;
+        let mut taken = GetLastError() == ERROR_ALREADY_EXISTS;
+        // One that crashed takes a moment to be gone.
+        for _ in 0..100 {
+            if !taken || std::env::var_os(logger::AGAIN).is_none() {
+                break;
+            }
+            let _ = CloseHandle(mutex);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            mutex = CreateMutexW(None, false, w!("RustPaper.SingleInstance"))?;
+            taken = GetLastError() == ERROR_ALREADY_EXISTS;
+        }
+        if taken {
             return forward(&if words.is_empty() { vec!["settings".into()] } else { words });
         }
         if pick || menu || command == Some(cmd::Cmd::Quit) {
             return Ok(());
         }
+        logger::STAYS.store(true, std::sync::atomic::Ordering::SeqCst);
         log::info!("RustPaper {}", env!("CARGO_PKG_VERSION"));
         update::tidy();
         let config = config::Config::load_or_reset();
@@ -134,6 +208,10 @@ fn start(args: &[String]) -> Result<()> {
         ui::remove_tray();
         if update::AGAIN.load(std::sync::atomic::Ordering::SeqCst) {
             let _ = CloseHandle(mutex);
+            if admin::SWITCH.load(std::sync::atomic::Ordering::SeqCst) {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                return result.and(admin::switch());
+            }
             std::process::Command::new(std::env::current_exe()?).arg("settings").spawn()?;
         }
         result

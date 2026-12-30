@@ -55,6 +55,8 @@ const SELDOM: Duration = Duration::from_secs(5);
 pub const ISLAND: u8 = 1;
 pub const WALLPAPER: u8 = 2;
 pub const STRIP: u8 = 4;
+pub const WIDGETS: u8 = 8;
+pub const PLUGINS: u8 = 16;
 static WANTED: AtomicU8 = AtomicU8::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 
@@ -67,6 +69,7 @@ pub fn press(b: Button) {
         // Shown at once; the player confirms a moment later.
         (t.position, t.seen) = (t.at(), Instant::now());
         t.playing = !t.playing;
+        crate::widgets::poke();
     }
     if let Some(s) = &*BUTTONS.lock().unwrap() {
         let _ = s.send(Some(b));
@@ -165,7 +168,12 @@ fn listen(
         let old = now();
         let new = session.as_ref().and_then(|s| read(s, old.as_ref(), &mut tries).ok()).filter(|t| !t.title.is_empty());
         let waiting = new.as_ref().is_some_and(|t| t.cover.is_none()) && tries < 5;
+        let told = |t: &Option<Track>| t.as_ref().map(|t| (t.playing, t.cover_id, t.title.clone(), t.artist.clone()));
+        let other = told(&old) != told(&new);
         *NOW.lock().unwrap() = new;
+        if other {
+            crate::widgets::poke();
+        }
         match buttons.recv_timeout(if waiting { Duration::from_millis(700) } else { SELDOM }) {
             Ok(Some(b)) => {
                 if let Some(s) = &session {

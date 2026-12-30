@@ -1,8 +1,8 @@
 //! Windows side by side with gaps between them, arranged by themselves.
 //!
 //! Each monitor has a tree: a leaf is a window, and every branch cuts its
-//! room in two. A new window takes half of the one that was in use. What is
-//! small, belongs to another window or cannot be resized is left alone.
+//! room in two. A new window takes half of the one that was in use, or has
+//! its place in a row or beside a large one, see `shape`. What is small, belongs to another window or cannot be resized is left alone.
 
 use std::{
     collections::{HashMap, HashSet},
@@ -22,11 +22,12 @@ use windows::Win32::{
 
 use crate::{
     cmd::{self, Cmd},
-    config,
+    config::{self, Layout},
     genie::{self, Shift},
     geom::Rect,
+    hint::Hint,
     platform::{self, class_name},
-    switcher, tap,
+    rules, scratch, shell, switcher, tap,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -49,6 +50,8 @@ pub enum Word {
     Float,
     /// Arrange the windows of this monitor, or stop doing so.
     Monitor,
+    /// Let this window fill the monitor for a moment, or no longer.
+    Fill,
     /// Somebody took hold of a window with the mouse, or let go of it.
     Held(isize),
     LetGo(isize),
@@ -61,6 +64,7 @@ pub fn parse(words: &[&str]) -> Option<Word> {
     let way = match *words.first()? {
         "float" if words.len() == 1 => return Some(Word::Float),
         "monitor" if words.len() == 1 => return Some(Word::Monitor),
+        "fill" if words.len() == 1 => return Some(Word::Fill),
         "left" => Way::Left,
         "right" => Way::Right,
         "up" => Way::Up,
@@ -94,6 +98,19 @@ pub fn configure(c: &config::Tiling, speed: u32) {
 /// Whether the shortcuts for it work now.
 pub fn on() -> bool {
     ON.load(SeqCst)
+}
+
+/// Those that are arranged now, and whether one fills its whole monitor.
+static HERE: Mutex<Vec<(isize, bool)>> = Mutex::new(Vec::new());
+
+/// Whether a window has its place among others.
+pub fn holds(window: HWND) -> bool {
+    HERE.lock().unwrap().iter().any(|h| h.0 == window.0 as isize)
+}
+
+/// Whether a window is as large as its monitor only because we made it so.
+pub fn fills(window: HWND) -> bool {
+    HERE.lock().unwrap().iter().any(|h| *h == (window.0 as isize, true))
 }
 
 pub fn tell(w: Word) {
@@ -239,6 +256,56 @@ impl Node {
     }
 }
 
+/// How much of the room the large window has at first.
+const MAIN: f32 = 0.55;
+
+/// Windows in this order. `main` is the share of the large one.
+fn shape(layout: Layout, order: &[isize], room: Rect, gap: i32, main: f32) -> Option<Node> {
+    let beside = room.w() >= room.h();
+    Some(match (layout, order) {
+        (_, []) => return None,
+        (_, [w]) => Node::Leaf(*w),
+        (Layout::Main, [first, others @ ..]) => {
+            let rest = halves(room, beside, main, gap).1;
+            Node::Cut { beside, share: main, a: Box::new(Node::Leaf(*first)), b: Box::new(row(others, !beside, rest, gap)) }
+        }
+        (Layout::Columns, all) => row(all, beside, room, gap),
+        (Layout::Halves, [first, others @ ..]) => {
+            let (mut tree, mut last) = (Node::Leaf(*first), *first);
+            for w in others {
+                tree.split(last, *w, None, room, gap);
+                last = *w;
+            }
+            tree
+        }
+    })
+}
+
+/// All equally large, one after the other. There is at least one.
+fn row(order: &[isize], beside: bool, room: Rect, gap: i32) -> Node {
+    let [first, others @ ..] = order else { return Node::Leaf(0) };
+    if others.is_empty() {
+        return Node::Leaf(*first);
+    }
+    let whole = if beside { room.w() } else { room.h() };
+    let one = (whole - gap * others.len() as i32) as f32 / order.len() as f32;
+    let share = (one / (whole - gap).max(1) as f32).clamp(0.01, 0.99);
+    let rest = halves(room, beside, share, gap).1;
+    Node::Cut { beside, share, a: Box::new(Node::Leaf(*first)), b: Box::new(row(others, beside, rest, gap)) }
+}
+
+/// Where in the order a new window comes.
+fn slot(layout: Layout, order: &[isize], at: Option<isize>, side: Option<Way>) -> usize {
+    let at = at.and_then(|a| order.iter().position(|w| *w == a));
+    match (at, side) {
+        (Some(i), Some(Way::Left | Way::Up)) => i,
+        (Some(i), Some(_)) => i + 1,
+        // The large one stays, and the stack grows at its end.
+        (Some(i), None) if layout == Layout::Columns => i + 1,
+        _ => order.len(),
+    }
+}
+
 fn halves(r: Rect, beside: bool, share: f32, gap: i32) -> (Rect, Rect) {
     if beside {
         let at = r.l + ((r.w() - gap) as f32 * share).round() as i32;
@@ -302,6 +369,13 @@ struct Tiler {
     held: Option<isize>,
     /// The last one in use on each monitor, which a new one goes beside.
     used: HashMap<Place, isize>,
+    /// How each tree was shaped: if the monitor is wide, and for how many.
+    shaped: HashMap<Place, (Layout, bool, usize)>,
+    /// The window that fills a monitor for a moment.
+    full: HashMap<Place, isize>,
+    /// When somebody took hold of one, and where it would go.
+    since: Option<Instant>,
+    hint: Hint,
     desktops: Option<IVirtualDesktopManager>,
     config: config::Tiling,
     speed: u32,
@@ -331,6 +405,8 @@ fn fits(h: HWND) -> bool {
             && !ex.contains(WS_EX_TOPMOST)
             && process != std::process::id()
             && IsWindowEnabled(h).as_bool()
+            && !rules::loose(h)
+            && !scratch::holds(h)
             // Tests leave the user's windows alone.
             && (!platform::tested() || switcher::title(h).starts_with("RP "))
     }
@@ -372,6 +448,38 @@ impl Tiler {
             }
         }
         out
+    }
+
+    /// The same, but one may fill its monitor.
+    fn goals(&self, screens: &[Screen]) -> Vec<(isize, Rect)> {
+        let mut all = self.rects(screens);
+        for s in screens {
+            if let Some(w) = self.full.get(&s.place)
+                && let Some(r) = all.iter_mut().find(|r| r.0 == *w)
+            {
+                r.1 = s.room;
+            }
+        }
+        all
+    }
+
+    /// Give the trees the shape the settings ask for, if they do not have it:
+    /// another layout, a turned monitor, or a window less.
+    fn reshape(&mut self, screens: &[Screen]) {
+        let (layout, gap) = (self.config.layout, self.gap());
+        for s in screens {
+            let Some(tree) = self.trees.get(&s.place) else { continue };
+            let mut order = Vec::new();
+            tree.windows(&mut order);
+            let now = (layout, s.room.w() >= s.room.h(), order.len());
+            let was = self.shaped.insert(s.place.clone(), now);
+            // Halves only depend on how they came about.
+            let fine = was.is_none_or(|w| w == now || layout == Layout::Halves && w.0 == layout);
+            if !fine && let Some(new) = shape(layout, &order, s.room, gap, main_share(tree, s.room)) {
+                self.trees.insert(s.place.clone(), new);
+            }
+        }
+        self.shaped.retain(|p, _| self.trees.contains_key(p));
     }
 
     /// Notice what came and went, and put everything in its place.
@@ -430,7 +538,12 @@ impl Tiler {
         if let Some((w, i)) = here.iter().find(|x| x.0 == front) {
             self.used.insert(screens[*i].place.clone(), *w);
         }
+        // Over when another one beside it is used.
+        self.full.retain(|p, f| self.trees.get(p).is_some_and(|t| t.has(*f) && (*f == front || !t.has(front))));
+        self.reshape(&screens);
         self.settle(&screens);
+        let goals = self.goals(&screens);
+        *HERE.lock().unwrap() = goals.iter().map(|(w, r)| (*w, screens.iter().any(|s| r.contains(s.whole)))).collect();
         self.before.retain(|w, _| unsafe { IsWindow(Some(HWND(*w as _))) }.as_bool());
         self.told.retain(|w, _| unsafe { IsWindow(Some(HWND(*w as _))) }.as_bool());
         self.loose.retain(|w| unsafe { IsWindow(Some(HWND(*w as _))) }.as_bool());
@@ -445,7 +558,6 @@ impl Tiler {
 
     /// Beside `at`, or beside the one that was used last.
     fn put_in(&mut self, s: &Screen, w: isize, at: Option<isize>, side: Option<Way>) {
-        let gap = self.gap();
         let h = HWND(w as _);
         let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
         if unsafe { GetWindowPlacement(h, &mut p) }.is_ok() {
@@ -457,23 +569,39 @@ impl Tiler {
                 let _ = unsafe { SetWindowPlacement(h, &p) };
             }
         }
-        let Some(tree) = self.trees.get_mut(&s.place) else {
-            self.trees.insert(s.place.clone(), Node::Leaf(w));
-            return;
-        };
+        let new = self.with(s, self.trees.get(&s.place).cloned(), w, at, side);
+        let mut order = Vec::new();
+        new.windows(&mut order);
+        self.shaped.insert(s.place.clone(), (self.config.layout, s.room.w() >= s.room.h(), order.len()));
+        self.trees.insert(s.place.clone(), new);
+    }
+
+    /// A tree of this monitor with one more window in it.
+    fn with(&self, s: &Screen, tree: Option<Node>, w: isize, at: Option<isize>, side: Option<Way>) -> Node {
+        let Some(mut tree) = tree else { return Node::Leaf(w) };
+        let gap = self.gap();
+        let used = self.used.get(&s.place).copied().filter(|u| *u != w && tree.has(*u));
+        let at = at.filter(|a| tree.has(*a)).or(used);
+        let layout = self.config.layout;
+        if layout != Layout::Halves {
+            let mut order = Vec::new();
+            tree.windows(&mut order);
+            order.insert(slot(layout, &order, at, side), w);
+            return shape(layout, &order, s.room, gap, main_share(&tree, s.room)).unwrap_or(tree);
+        }
         let mut all = Vec::new();
         tree.arrange(s.room, gap, &mut all);
         let largest = || all.iter().max_by_key(|a| a.1.area()).map(|a| a.0);
-        let used = self.used.get(&s.place).copied().filter(|u| *u != w && tree.has(*u));
-        if let Some(at) = at.filter(|a| tree.has(*a)).or(used).or_else(largest) {
+        if let Some(at) = at.or_else(largest) {
             tree.split(at, w, side, s.room, gap);
         }
+        tree
     }
 
     /// Send every window to its place that is not there.
     fn settle(&mut self, screens: &[Screen]) {
         let mut go = Vec::new();
-        for (w, want) in self.rects(screens) {
+        for (w, want) in self.goals(screens) {
             let h = HWND(w as _);
             if self.held == Some(w) || genie::moving(w) || unsafe { IsZoomed(h) }.as_bool() && self.told.contains_key(&w) {
                 continue;
@@ -545,6 +673,10 @@ impl Tiler {
         self.told.clear();
         self.loose.clear();
         self.used.clear();
+        self.shaped.clear();
+        self.full.clear();
+        self.hint.clear();
+        HERE.lock().unwrap().clear();
         DONE.store(true, SeqCst);
     }
 
@@ -574,7 +706,15 @@ impl Tiler {
                     tap::activate(HWND(to as _));
                 }
             }
+            Word::Fill => {
+                if let Some(place) = self.of(w)
+                    && self.full.remove(&place) != Some(w)
+                {
+                    self.full.insert(place, w);
+                }
+            }
             Word::Carry(way) => {
+                self.full.retain(|_, f| *f != w);
                 let (Some(r), Some(from)) = (mine, self.of(w)) else { return };
                 let to = next_to(r, way, rects.iter().copied().filter(|r| r.0 != w));
                 match to.and_then(|to| Some((to, self.of(to)?))) {
@@ -606,6 +746,7 @@ impl Tiler {
                 }
             }
             Word::Push(way) => {
+                self.full.retain(|_, f| *f != w);
                 let Some(place) = self.of(w) else { return };
                 let Some(s) = screens.iter().find(|s| s.place == place) else { return };
                 let Some(t) = self.trees.get_mut(&place) else { return };
@@ -645,12 +786,68 @@ impl Tiler {
                 self.config.skip = skip.clone();
                 cmd::send(Cmd::Change("tiling".into(), "skip".into(), serde_json::json!(skip)));
             }
-            Word::Held(w) => self.held = Some(w),
+            Word::Held(w) => {
+                self.held = Some(w);
+                self.since = Some(Instant::now());
+                // What lies behind another one may be where it goes.
+                self.full.retain(|_, f| *f == w);
+            }
             Word::LetGo(w) => {
                 self.held = None;
+                self.hint.clear();
                 self.dropped(w, &screens, &rects);
             }
         }
+    }
+
+    /// The monitor a window from this place goes to when it is dropped here,
+    /// and which window it goes beside. None if it stays.
+    fn target(&self, w: isize, place: &Place, (x, y): (i32, i32), screens: &[Screen], rects: &[(isize, Rect)]) -> Option<(usize, Option<(isize, Way)>)> {
+        let m = screens.iter().position(|s| (s.whole.l..s.whole.r).contains(&x) && (s.whole.t..s.whole.b).contains(&y))?;
+        let under = rects.iter().find(|r| r.0 != w && (r.1.l..r.1.r).contains(&x) && (r.1.t..r.1.b).contains(&y));
+        match under {
+            Some((at, r)) => Some((m, Some((*at, side(*r, (x, y)))))),
+            None => (screens[m].place != *place).then_some((m, None)),
+        }
+    }
+
+    /// Where a window will be once it is dropped here.
+    fn landing(&self, w: isize, at: (i32, i32), screens: &[Screen]) -> Option<Rect> {
+        let place = self.of(w)?;
+        let (m, beside) = self.target(w, &place, at, screens, &self.rects(screens))?;
+        let s = &screens[m];
+        let tree = self.trees.get(&s.place).cloned().and_then(|t| t.without(w));
+        let mut all = Vec::new();
+        self.with(s, tree, w, beside.map(|b| b.0), beside.map(|b| b.1)).arrange(s.room, self.gap(), &mut all);
+        all.into_iter().find(|a| a.0 == w).map(|a| a.1)
+    }
+
+    /// Somebody moves a window about now.
+    fn dragging(&self) -> bool {
+        // Whether it is so is noted elsewhere, perhaps a moment later.
+        self.held.is_some() && self.config.on && self.config.preview && (platform::moving() || self.since.is_some_and(|s| s.elapsed() < Duration::from_millis(400)))
+    }
+
+    /// Show where it will go. True while that is moving.
+    fn show_hint(&mut self) -> bool {
+        let to = self.held.and_then(|w| {
+            let h = HWND(w as _);
+            let (_, all) = frame(h)?;
+            let sent = self.told.get(&w)?.0;
+            let at = platform::cursor()?;
+            let screens = self.screens(self.of(w)?.1);
+            let home = screens.iter().find(|s| Some(&s.place) == self.of(w).as_ref())?;
+            // Pulled at its edge; on another monitor it may change by itself.
+            let same = (all.right - all.left - sent.right + sent.left).abs() <= 4 && (all.bottom - all.top - sent.bottom + sent.top).abs() <= 4;
+            let inside = home.whole.contains(Rect::new(at.0, at.1, at.0, at.1));
+            let was_full = self.full.values().any(|f| *f == w);
+            (same || !inside || was_full).then(|| self.landing(w, at, &screens)).flatten().map(|r| (r, h))
+        });
+        match to {
+            Some((r, h)) => self.hint.show(r, shell::tone(), h),
+            None => self.hint.fade(),
+        }
+        self.hint.step()
     }
 
     /// The user put a window somewhere, or pulled at its edge.
@@ -658,10 +855,14 @@ impl Tiler {
         let Some(place) = self.of(w) else { return };
         let Some((seen, all)) = frame(HWND(w as _)) else { return };
         let Some((to, _)) = self.told.remove(&w) else { return };
+        let was_full = self.full.remove(&place) == Some(w);
         let (Some(slot), Some(s)) = (rects.iter().find(|r| r.0 == w).map(|r| r.1), screens.iter().find(|s| s.place == place)) else { return };
         let gap = self.gap();
         let resized = (all.right - all.left - (to.right - to.left)).abs() > 4 || (all.bottom - all.top - (to.bottom - to.top)).abs() > 4;
         let monitor = platform::cursor().and_then(|(x, y)| screens.iter().find(|s| (s.whole.l..s.whole.r).contains(&x) && (s.whole.t..s.whole.b).contains(&y)));
+        if was_full && resized && monitor.is_some_and(|m| m.place == place) {
+            return;
+        }
         // Another monitor may have made it larger or smaller on the way.
         if resized && monitor.is_some_and(|m| m.place == place) && (seen.l == slot.l || seen.r == slot.r || seen.t == slot.t || seen.b == slot.b) {
             if let Some(t) = self.trees.get_mut(&place) {
@@ -673,20 +874,19 @@ impl Tiler {
             }
             return;
         }
-        let Some((x, y)) = platform::cursor() else { return };
-        let Some(m) = monitor else { return };
-        let under = rects.iter().find(|r| r.0 != w && (r.1.l..r.1.r).contains(&x) && (r.1.t..r.1.b).contains(&y));
-        match under {
-            Some((at, r)) => {
-                self.take_out(&place, w);
-                self.put_in(m, w, Some(*at), Some(side(*r, (x, y))));
-            }
-            None if m.place != place => {
-                self.take_out(&place, w);
-                self.put_in(m, w, None, None);
-            }
-            None => {}
+        let Some(at) = platform::cursor() else { return };
+        if let Some((m, beside)) = self.target(w, &place, at, screens, rects) {
+            self.take_out(&place, w);
+            self.put_in(&screens[m], w, beside.map(|b| b.0), beside.map(|b| b.1));
         }
+    }
+}
+
+/// How much the large window has, if there is one.
+fn main_share(tree: &Node, room: Rect) -> f32 {
+    match tree {
+        Node::Cut { beside, share, a, .. } if matches!(**a, Node::Leaf(_)) && *beside == (room.w() >= room.h()) => *share,
+        _ => MAIN,
     }
 }
 
@@ -716,7 +916,15 @@ fn run() {
     let mut t = Tiler { desktops: unsafe { CoCreateInstance(&VirtualDesktopManager, None, CLSCTX_ALL) }.ok(), ..Default::default() };
     let mut hooks: Vec<HWINEVENTHOOK> = Vec::new();
     WORDS.lock().unwrap().push(Word::Look);
+    let mut looked = Instant::now();
     loop {
+        // During a drag there is nothing to do but to show where it goes.
+        if t.dragging() && WORDS.lock().unwrap().is_empty() && looked.elapsed() < Duration::from_millis(500) {
+            let more = t.show_hint();
+            platform::rest(if more { 10 } else { 30 });
+            pump();
+            continue;
+        }
         let (c, speed) = CONFIG.lock().unwrap().clone().unwrap_or_default();
         if c.on != !hooks.is_empty() {
             unsafe {
@@ -750,12 +958,16 @@ fn run() {
             std::thread::sleep(Duration::from_millis(12));
         }
         t.look();
+        looked = Instant::now();
+        if !t.dragging() {
+            t.hint.clear();
+        }
         if began.elapsed() > Duration::from_millis(60) {
             log::debug!("tiling: {words:?} took {:?}", began.elapsed());
         }
         if WORDS.lock().unwrap().is_empty() {
             // Maximized windows that come back tell nobody.
-            platform::rest(if t.config.on { 500 } else { u32::MAX });
+            platform::rest(if t.dragging() { 10 } else if t.config.on { 500 } else { u32::MAX });
         }
         pump();
     }
@@ -794,7 +1006,7 @@ mod tests {
     fn reads_the_command_line() {
         assert_eq!(parse(&["left"]), Some(Word::Go(Way::Left)));
         assert_eq!(parse(&["up", "size"]), Some(Word::Push(Way::Up)));
-        assert_eq!(parse(&["monitor"]), Some(Word::Monitor));
+        assert_eq!((parse(&["monitor"]), parse(&["fill"])), (Some(Word::Monitor), Some(Word::Fill)));
         assert!(["", "over", "float"].iter().all(|w| parse(&[w, "move"]).is_none()) && parse(&[]).is_none());
     }
 
@@ -848,6 +1060,120 @@ mod tests {
         n = n.without(2).unwrap();
         n.split(1, 2, Some(Way::Up), ROOM, 10);
         assert_eq!(all(&n)[&2], Rect::new(0, 0, 1000, 300));
+    }
+
+    fn shaped(layout: Layout, count: isize, room: Rect) -> (Node, HashMap<isize, Rect>) {
+        let n = shape(layout, &(1..=count).collect::<Vec<_>>(), room, 10, MAIN).unwrap();
+        let mut out = Vec::new();
+        n.arrange(room, 10, &mut out);
+        (n, out.into_iter().collect())
+    }
+
+    #[test]
+    fn columns_are_equally_wide() {
+        let (_, r) = shaped(Layout::Columns, 4, ROOM);
+        assert!((1..=4).all(|w| (r[&w].w() - 242).abs() <= 1 && r[&w].h() == 610), "{r:?}");
+        assert!((1..4).all(|w| r[&(w + 1)].l - r[&w].r == 10) && r[&4].r == 1000);
+        // On a monitor that stands they are one above the other.
+        let (_, r) = shaped(Layout::Columns, 3, Rect::new(0, 0, 600, 1000));
+        assert!((1..=3).all(|w| r[&w].w() == 600 && (r[&w].h() - 326).abs() <= 1), "{r:?}");
+    }
+
+    #[test]
+    fn a_large_one_and_a_stack() {
+        let (n, r) = shaped(Layout::Main, 4, ROOM);
+        assert_eq!((r[&1], r[&2].l), (Rect::new(0, 0, 545, 610), 555));
+        assert!((2..=4).all(|w| r[&w].r == 1000 && (r[&w].h() - 196).abs() <= 1), "{r:?}");
+        assert_eq!(main_share(&n, ROOM), MAIN);
+        // Without the large one there is only the stack, which says nothing.
+        assert_eq!(main_share(&n.without(1).unwrap(), ROOM), MAIN);
+        let (mut n, _) = shaped(Layout::Main, 3, ROOM);
+        assert!(n.push(1, Way::Right, 99, ROOM, 10) && main_share(&n, ROOM) > 0.6);
+        assert_eq!(shaped(Layout::Halves, 4, ROOM).0, made(4));
+        assert_eq!(shape(Layout::Main, &[], ROOM, 10, MAIN), None);
+    }
+
+    #[test]
+    fn new_windows_come_where_they_belong() {
+        let all = [1, 2, 3];
+        assert_eq!(slot(Layout::Main, &all, Some(1), None), 3, "at the end of the stack");
+        assert_eq!(slot(Layout::Columns, &all, Some(1), None), 1, "beside the one in use");
+        assert_eq!((slot(Layout::Main, &all, Some(1), Some(Way::Left)), slot(Layout::Main, &all, Some(2), Some(Way::Down))), (0, 2));
+        assert_eq!(slot(Layout::Columns, &all, Some(9), Some(Way::Left)), 3);
+    }
+
+    fn tiler(layout: Layout) -> (Tiler, Vec<Screen>) {
+        let c = config::Tiling { on: true, gap: 10, layout, ..Default::default() };
+        let screen = |n: &str, x| Screen { place: (n.into(), 1), room: Rect::new(x + 10, 10, x + 990, 590), whole: Rect::new(x, 0, x + 1000, 600) };
+        (Tiler { config: c, ..Default::default() }, vec![screen("a", 0), screen("b", 1000)])
+    }
+
+    /// The preview and the drop have to agree, whatever the layout.
+    #[test]
+    fn a_window_lands_where_it_was_shown() {
+        for layout in [Layout::Halves, Layout::Main, Layout::Columns] {
+            for at in [(20, 300), (300, 20), (700, 300), (940, 580), (1500, 300)] {
+                let (mut t, screens) = tiler(layout);
+                for w in 1..=3 {
+                    t.put_in(&screens[0], w, None, None);
+                }
+                t.put_in(&screens[1], 4, None, None);
+                for w in 1..=3 {
+                    let place = screens[0].place.clone();
+                    let Some(shown) = t.landing(w, at, &screens) else { continue };
+                    let (m, beside) = t.target(w, &place, at, &screens, &t.rects(&screens)).unwrap();
+                    let before = (t.trees.clone(), t.shaped.clone());
+                    t.take_out(&place, w);
+                    t.put_in(&screens[m], w, beside.map(|b| b.0), beside.map(|b| b.1));
+                    t.reshape(&screens);
+                    let there = t.rects(&screens).into_iter().find(|r| r.0 == w).unwrap().1;
+                    assert_eq!(there, shown, "{layout:?} {w} {at:?}");
+                    (t.trees, t.shaped) = before;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn staying_at_home_shows_nothing() {
+        let (mut t, screens) = tiler(Layout::Columns);
+        t.put_in(&screens[0], 1, None, None);
+        assert_eq!(t.landing(1, (500, 300), &screens), None);
+        assert_eq!(t.landing(1, (1500, 300), &screens), Some(screens[1].room), "an empty monitor is all its own");
+        assert_eq!(t.landing(7, (500, 300), &screens), None, "one that floats goes nowhere");
+    }
+
+    #[test]
+    fn one_fills_the_room_and_goes_back() {
+        let (mut t, screens) = tiler(Layout::Halves);
+        t.put_in(&screens[0], 1, None, None);
+        t.put_in(&screens[0], 2, None, None);
+        let before = t.rects(&screens);
+        t.full.insert(screens[0].place.clone(), 2);
+        let goals = t.goals(&screens);
+        assert_eq!((goals[0], goals[1]), (before[0], (2, screens[0].room)));
+        assert_eq!(t.rects(&screens), before, "its place is kept");
+    }
+
+    #[test]
+    fn the_layout_changes_and_gaps_close() {
+        let (mut t, screens) = tiler(Layout::Main);
+        for w in 1..=4 {
+            t.put_in(&screens[0], w, None, None);
+        }
+        let of = |t: &Tiler| t.rects(&screens).into_iter().collect::<HashMap<_, _>>();
+        t.take_out(&screens[0].place.clone(), 1);
+        t.reshape(&screens);
+        assert_eq!((of(&t)[&2].l, of(&t)[&2].h()), (10, 580), "the next one is the large one");
+        t.config.layout = Layout::Columns;
+        t.reshape(&screens);
+        let r = of(&t);
+        assert!((2..=4).all(|w| (r[&w].w() - 320).abs() <= 1), "{r:?}");
+        // What was pulled stays as long as nobody comes or goes.
+        assert!(t.trees.values_mut().all(|n| n.push(2, Way::Right, 50, screens[0].room, 10)));
+        let r = of(&t);
+        t.reshape(&screens);
+        assert_eq!(of(&t), r);
     }
 
     #[test]

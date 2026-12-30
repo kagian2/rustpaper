@@ -186,13 +186,13 @@ impl Wallpaper for Shader {
 
 /// Keeps GPU time under budget: resolution goes down first, and once that is
 /// at its floor, frames are skipped.
-struct Scaler {
-    scale: f64,
+pub struct Scaler {
+    pub scale: f64,
     /// Draw one of this many frames.
-    every: u32,
+    pub every: u32,
     max: f64,
     budget: f64,
-    load: f64,
+    pub load: f64,
     samples: Vec<f64>,
     window: usize,
 }
@@ -204,7 +204,7 @@ const WINDOW: usize = 20;
 const FIRST_WINDOW: usize = 5;
 
 impl Scaler {
-    fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             scale: 1.0,
             every: 1,
@@ -216,7 +216,7 @@ impl Scaler {
         }
     }
 
-    fn limit(&mut self, max: f64, budget: f64) {
+    pub fn limit(&mut self, max: f64, budget: f64) {
         self.max = max.clamp(MIN_SCALE, 1.0);
         self.budget = budget.max(0.0);
         self.scale = self.scale.min(self.max);
@@ -227,7 +227,7 @@ impl Scaler {
     }
 
     /// `load` is what drawing every frame at the current scale would use.
-    fn record(&mut self, load: f64) {
+    pub fn record(&mut self, load: f64) {
         self.samples.push(load / self.every as f64);
         if self.samples.len() < self.window {
             return;

@@ -212,6 +212,7 @@ fn run() -> Result<()> {
             }
             let ex = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
             let hwnd = CreateWindowExW(ex, class, None, WS_POPUP, 0, 0, 0, 0, None, None, Some(me), None)?;
+            crate::admin::open_window(hwnd);
             raise(hwnd);
             SetTimer(Some(hwnd), 1, 1000, None);
             // Everyone puts their icon there again, as after a crash of Explorer.

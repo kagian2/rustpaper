@@ -62,7 +62,7 @@ static NEWS: AtomicU32 = AtomicU32::new(0);
 static WANTS: Mutex<Option<HashMap<isize, Want>>> = Mutex::new(None);
 static CHANGED: Condvar = Condvar::new();
 
-fn dir() -> PathBuf {
+pub fn dir() -> PathBuf {
     local_dir().join("fit")
 }
 

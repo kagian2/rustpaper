@@ -7,7 +7,7 @@ use std::{
     cell::RefCell,
     sync::{
         Once,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
     },
     time::{Duration, Instant},
 };
@@ -16,12 +16,13 @@ use anyhow::Result;
 use windows::Win32::{
     Foundation::*,
     Graphics::Direct2D::Common::D2D1_COLOR_F,
-    System::{Com::*, LibraryLoader::GetModuleHandleW},
+    System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{Accessibility::*, Controls::WM_MOUSELEAVE, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 use windows_core::w;
 
 use crate::{
+    dock,
     geom::Rect,
     island::Paint,
     media::{self, Button, Track},
@@ -33,6 +34,14 @@ use crate::{
 const WIDTH: f32 = 216.0;
 
 static ON: AtomicBool = AtomicBool::new(false);
+static THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// The bar below it moved.
+pub fn wake() {
+    if let id @ 1.. = THREAD.load(SeqCst) {
+        let _ = unsafe { PostThreadMessageW(id, WM_NULL, WPARAM(0), LPARAM(0)) };
+    }
+}
 
 pub fn configure(on: bool) {
     static START: Once = Once::new();
@@ -63,9 +72,16 @@ thread_local! {
 struct Bar {
     window: HWND,
     at: Rect,
+    /// Of ours, where nothing else is.
+    free: Option<(i32, i32)>,
 }
 
 fn bar() -> Option<Bar> {
+    if let Some(b) = dock::band() {
+        // Once it has come.
+        let there = b.moves.1 > 0.0 && b.moves.0.elapsed() > Duration::from_millis(280);
+        return there.then(|| Bar { window: HWND(b.window as _), at: b.at.into(), free: Some(b.free) });
+    }
     unsafe {
         let window = platform::taskbar()?;
         let mut r = RECT::default();
@@ -73,7 +89,7 @@ fn bar() -> Option<Bar> {
         // Explorer takes it from the top while something fills the screen; ours
         // must not stay there alone.
         let on_top = GetWindowLongPtrW(window, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST.0 != 0 && !platform::game_in_front();
-        (on_top && IsWindowVisible(window).as_bool() && r.right - r.left > r.bottom - r.top).then_some(Bar { window, at: r.into() })
+        (on_top && IsWindowVisible(window).as_bool() && r.right - r.left > r.bottom - r.top).then_some(Bar { window, at: r.into(), free: None })
     }
 }
 
@@ -81,6 +97,11 @@ fn bar() -> Option<Bar> {
 fn spot(bar: &Bar, k: f32) -> Rect {
     let wide = (WIDTH * k) as i32;
     let gap = (10.0 * k) as i32;
+    if let Some((l, r)) = bar.free {
+        // At the end that lies at the edge or beside the tray.
+        let left = if dock::left() { r - wide - gap } else { l + gap };
+        return Rect::new(left, bar.at.t, left + wide, bar.at.b);
+    }
     let left = if platform::icons_left() || platform::widgets_left() {
         let mut tray = RECT::default();
         let end = unsafe {
@@ -120,7 +141,7 @@ fn draw(p: &Paint, t: &Track, tall: f32, over: bool) -> Result<()> {
         // Nearly nothing still catches the mouse; nothing would not.
         p.pill(rect(0.0, 4.0, WIDTH, tall - 8.0), 8.0, faded(WHITE, if over { 0.09 } else { 0.005 }))?;
         let size = (tall - 16.0).clamp(16.0, 34.0);
-        p.draw_cover(8.0, mid - size / 2.0, size, 7.0, if t.playing { 1.0 } else { 0.55 })?;
+        p.draw_cover(8.0, mid - size / 2.0, size, 7.0, if t.playing { 1.0 } else { 0.55 }, WHITE)?;
         if over {
             let r = rect(8.0, mid - size / 2.0, size, size);
             p.pill(r, 7.0, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.5 })?;
@@ -139,6 +160,7 @@ fn draw(p: &Paint, t: &Track, tall: f32, over: bool) -> Result<()> {
 fn run() -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+        THREAD.store(GetCurrentThreadId(), SeqCst);
         let me = GetModuleHandleW(None)?.into();
         let class = w!("RustPaperStrip");
         RegisterClassW(&WNDCLASSW {
@@ -178,7 +200,7 @@ fn run() -> Result<()> {
             }
             let track = media::now();
             match (&bar, &track) {
-                (Some(b), Some(t)) => {
+                (Some(b), Some(t)) if b.free.is_none_or(|(l, r)| (r - l) as f32 > (WIDTH + 24.0) * GetDpiForWindow(b.window).max(96) as f32 / 96.0) => {
                     let k = GetDpiForWindow(b.window).max(96) as f32 / 96.0;
                     let new = spot(b, k);
                     let resized = (new.w(), new.h()) != (at.w(), at.h()) || paint.as_ref().is_none_or(|p| p.lost());

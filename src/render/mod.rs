@@ -4,6 +4,7 @@ pub mod fit;
 pub mod image;
 pub mod mpv;
 pub mod reel;
+pub mod scene;
 pub mod shader;
 pub mod video;
 pub mod web;
@@ -26,6 +27,10 @@ pub struct Frame<'a> {
     pub fps: u32,
     /// Cursor over the desktop, in pixels from the wallpaper's top left.
     pub cursor: Option<(i32, i32)>,
+    /// How far the picture has moved with the mouse, -1 to 1 each way.
+    pub drift: [f32; 2],
+    /// Presses and releases of the mouse on the empty desktop, and where.
+    pub taps: &'a [(bool, (i32, i32))],
     pub audio: &'a Bands,
 }
 
@@ -56,6 +61,14 @@ pub trait Wallpaper {
     fn wants_audio(&self) -> bool {
         false
     }
+    /// Moves with the mouse, as set.
+    fn drifts(&self) -> bool {
+        false
+    }
+    /// Takes clicks on the desktop, as set.
+    fn wants_taps(&self) -> bool {
+        false
+    }
     /// Something the user should know while it lasts.
     fn note(&self) -> Option<&'static str> {
         None
@@ -77,6 +90,7 @@ pub fn open(
     let mut w: Box<dyn Wallpaper> = match media {
         Media::Shader(code) => Box::new(shader::Shader::new(gpu, hwnd, size, code)?),
         Media::Image(p) => Box::new(image::Still::new(gpu, hwnd, size, p, config.wallpaper.fit)?),
+        Media::Scene { picture, props } => Box::new(scene::Scene::new(gpu, hwnd, size, picture, props, config.wallpaper.fit)?),
         Media::Gif(p) => Box::new(image::Gif::new(gpu, hwnd, size, p, config.wallpaper.fit)?),
         Media::Video(p) => Box::new(mpv::Clip::new(gpu, hwnd, size, p, config.wallpaper.fit)?),
         Media::Page { .. } | Media::Url(_) => Box::new(web.open(hwnd, size, media)?),

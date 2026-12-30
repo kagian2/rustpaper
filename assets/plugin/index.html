@@ -1,0 +1,33 @@
+<!DOCTYPE html>
+<!-- A widget is a page with a clear background. It can load files from its own
+     folder and nothing else, except the sites in plugin.json under "sites".
+     rustpaper.on('music' | 'pc', f) needs that word in plugin.json under
+     "wants". rustpaper.on('action', id => ...) is called from the app wheel. -->
+<meta charset="utf-8">
+<style>
+  body { margin: 0; font: 500 16px 'Segoe UI Variable Text', 'Segoe UI', sans-serif; color: #fff; text-shadow: 0 1px 4px rgb(0 0 0 / .6); overflow: hidden; }
+  main { padding: 12px 16px; }
+  .row { display: flex; justify-content: space-between; }
+  .bar { height: 4px; margin: 8px 0; border-radius: 2px; background: rgb(255 255 255 / .3); box-shadow: 0 1px 4px rgb(0 0 0 / .4); }
+  .bar div { height: 100%; border-radius: 2px; background: #fff; }
+  #song { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; opacity: .85; font-size: 14px; }
+</style>
+<main>
+  <div class="row"><span id="what"></span><b id="much"></b></div>
+  <div class="bar"><div id="done"></div></div>
+  <div id="song"></div>
+</main>
+<script>
+  let week = localStorage.week === '1';
+  function draw() {
+    const d = new Date(), day = (d.getHours() * 60 + d.getMinutes()) / 1440;
+    const part = week ? ((d.getDay() + 6) % 7 + day) / 7 : day;
+    what.textContent = week ? 'This week' : 'Today';
+    much.textContent = Math.floor(part * 100) + '%';
+    done.style.width = part * 100 + '%';
+  }
+  draw();
+  setInterval(draw, 30000);
+  rustpaper.on('music', m => { song.textContent = m ? [m.title, m.artist].filter(Boolean).join(', ') : ''; });
+  rustpaper.on('action', id => { if (id === 'swap') { week = !week; localStorage.week = week ? '1' : '0'; draw(); } });
+</script>

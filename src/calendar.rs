@@ -6,8 +6,9 @@ use windows_core::PCWSTR;
 
 use crate::{
     island::{DAYS, MONTHS, Spring},
-    paint::{Align, Canvas, WHITE, faded, rect},
+    paint::{Align, Canvas, faded, rect},
     popup::inside,
+    theme::Skin,
 };
 
 pub const WIDE: f32 = 308.0;
@@ -125,33 +126,33 @@ impl Calendar {
         [Part::Back, Part::On, Part::Title].into_iter().find(|p| inside(Self::part(*p, at), x, y)).unwrap_or(Part::Free)
     }
 
-    pub fn draw(&self, c: &Canvas, at: D2D_RECT_F, over: Option<Part>, accent: D2D1_COLOR_F, sheet: D2D1_COLOR_F) -> Result<()> {
+    pub fn draw(&self, c: &Canvas, at: D2D_RECT_F, over: Option<Part>, skin: &Skin) -> Result<()> {
         if self.seen.at < 0.01 {
             return Ok(());
         }
         c.veil((self.seen.at * 1.8).min(1.0), (1.0 - self.seen.at) * 14.0, || {
-            c.pill(at, 18.0, sheet)?;
-            c.outline(at, 18.0, 1.0, faded(WHITE, 0.1))?;
+            c.pill(at, 18.0, skin.base)?;
+            c.outline(at, 18.0, 1.0, skin.mark(0.1))?;
             if let Some(p) = over.filter(|p| *p != Part::Free) {
-                c.pill(Self::part(p, at), 10.0, faded(WHITE, 0.08))?;
+                c.pill(Self::part(p, at), 10.0, skin.mark(0.08))?;
             }
             let (year, month, day) = self.today;
             let title = rect(at.left + EDGE + 6.0, at.top + 14.0, 190.0, 26.0);
-            c.line(&format!("{} {}", MONTHS[self.month.1 as usize - 1], self.month.0), 17.0, 600, Align::Left, title, WHITE)?;
+            c.line(&format!("{} {}", MONTHS[self.month.1 as usize - 1], self.month.0), 17.0, 600, Align::Left, title, skin.text)?;
             let now = format!("{}, {day} {}", DAYS[((starts(year, month) + day - 1) % 7) as usize], MONTHS[month as usize - 1]);
-            c.line(&now, 12.0, 400, Align::Left, rect(title.left, at.top + 38.0, 190.0, 18.0), faded(WHITE, 0.6))?;
-            c.glyph('\u{E76B}', 11.0, Self::part(Part::Back, at), faded(WHITE, 0.85))?;
-            c.glyph('\u{E76C}', 11.0, Self::part(Part::On, at), faded(WHITE, 0.85))?;
+            c.line(&now, 12.0, 400, Align::Left, rect(title.left, at.top + 38.0, 190.0, 18.0), skin.ink(0.6))?;
+            c.glyph('\u{E76B}', 11.0, Self::part(Part::Back, at), skin.ink(0.85))?;
+            c.glyph('\u{E76C}', 11.0, Self::part(Part::On, at), skin.ink(0.85))?;
             for i in 0..7 {
                 let name = &DAYS[((i + self.first) % 7) as usize][..2];
-                c.line(name, 11.5, 400, Align::Center, rect(at.left + EDGE + i as f32 * CELL, at.top + NAMES, CELL, 18.0), faded(WHITE, 0.5))?;
+                c.line(name, 11.5, 400, Align::Center, rect(at.left + EDGE + i as f32 * CELL, at.top + NAMES, CELL, 18.0), skin.ink(0.5))?;
             }
-            self.month(c, at, accent)
+            self.month(c, at, skin)
         })
     }
 
     /// The days, on their way in from the side they come from.
-    fn month(&self, c: &Canvas, at: D2D_RECT_F, accent: D2D1_COLOR_F) -> Result<()> {
+    fn month(&self, c: &Canvas, at: D2D_RECT_F, skin: &Skin) -> Result<()> {
         let (year, month) = self.month;
         let lead = (starts(year, month) - self.first).rem_euclid(7);
         let before = later(self.month, -1);
@@ -166,15 +167,12 @@ impl Calendar {
             let r = rect(x, y, CELL, CELL);
             let today = own && (year, month, d) == self.today;
             if today {
-                c.pill(rect(x + 2.0, y + 2.0, CELL - 4.0, CELL - 4.0), 18.0, faded(accent, clear))?;
+                c.pill(rect(x + 2.0, y + 2.0, CELL - 4.0, CELL - 4.0), 18.0, faded(skin.accent, clear))?;
             }
-            // Dark on a light accent, white on a dark one.
-            let light = accent.r * 0.3 + accent.g * 0.59 + accent.b * 0.11 > 0.55;
             let ink = match (today, own) {
-                (true, _) if light => D2D1_COLOR_F { r: 0.06, g: 0.06, b: 0.07, a: clear },
-                (true, _) => faded(WHITE, clear),
-                (_, true) => faded(WHITE, 0.92 * clear),
-                _ => faded(WHITE, 0.28 * clear),
+                (true, _) => faded(skin.on(skin.accent), clear),
+                (_, true) => faded(skin.ink(0.92), clear),
+                _ => faded(skin.hint(0.28), clear),
             };
             c.line(&text.to_string(), 13.0, if today { 600 } else { 400 }, Align::Center, r, ink)?;
         }

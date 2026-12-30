@@ -1,16 +1,12 @@
-//! How busy the PC is, for wallpapers that show it. Counts once a second, and
-//! only while one of them is in sight.
+//! How busy the PC is, for wallpapers that show it; see `sensors.rs`.
 
-use std::sync::{
-    Mutex,
-    atomic::{AtomicBool, Ordering::SeqCst},
-};
-use std::time::Duration;
+use std::sync::LazyLock;
 
-use anyhow::{Result, ensure};
 use serde::Serialize;
-use windows::Win32::System::{Performance::*, Registry::*, SystemInformation::*};
-use windows_core::{HSTRING, PCWSTR, w};
+use windows::Win32::System::Registry::*;
+use windows_core::{PCWSTR, w};
+
+use crate::sensors;
 
 /// Named as Lively's pages expect.
 #[derive(Clone, Default, Serialize)]
@@ -34,23 +30,22 @@ pub struct Load {
     total_ram: u64,
 }
 
-static NOW: Mutex<Option<Load>> = Mutex::new(None);
-static ASKED: AtomicBool = AtomicBool::new(false);
-static RUNNING: AtomicBool = AtomicBool::new(false);
-
 /// The latest numbers. Asking keeps them coming.
 pub fn load() -> Option<Load> {
-    ASKED.store(true, SeqCst);
-    if !RUNNING.swap(true, SeqCst) {
-        std::thread::spawn(|| {
-            if let Err(e) = count() {
-                log::warn!("system load: {e:#}");
-            }
-            *NOW.lock().unwrap() = None;
-            RUNNING.store(false, SeqCst);
-        });
-    }
-    NOW.lock().unwrap().clone()
+    static CPU: LazyLock<String> =
+        LazyLock::new(|| registry(w!(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"), w!("ProcessorNameString")));
+    let r = sensors::now()?;
+    Some(Load {
+        name_cpu: CPU.clone(),
+        name_gpu: r.card,
+        name_net_card: "Network".into(),
+        cpu: r.cpu as f64,
+        gpu: r.gpu.unwrap_or(0.0) as f64,
+        down: r.down,
+        up: r.up,
+        free: (r.memory.1 - r.memory.0) >> 20,
+        total_ram: r.memory.1 >> 20,
+    })
 }
 
 fn registry(key: PCWSTR, name: PCWSTR) -> String {
@@ -61,71 +56,6 @@ fn registry(key: PCWSTR, name: PCWSTR) -> String {
     };
     let n = buf.iter().position(|&c| c == 0).unwrap_or(0);
     if read.is_ok() { String::from_utf16_lossy(&buf[..n]).trim().to_string() } else { String::new() }
-}
-
-struct Query(PDH_HQUERY);
-
-impl Drop for Query {
-    fn drop(&mut self) {
-        unsafe { PdhCloseQuery(self.0) };
-    }
-}
-
-fn count() -> Result<()> {
-    unsafe {
-        let mut q = PDH_HQUERY::default();
-        ensure!(PdhOpenQueryW(None, 0, &mut q) == 0, "no performance counters");
-        let q = Query(q);
-        let add = |path: &str| {
-            let mut c = PDH_HCOUNTER::default();
-            (PdhAddEnglishCounterW(q.0, &HSTRING::from(path), 0, &mut c) == 0).then_some(c)
-        };
-        let cpu = add(r"\Processor(_Total)\% Processor Time");
-        let gpu = add(r"\GPU Engine(*engtype_3D)\Utilization Percentage");
-        let down = add(r"\Network Interface(*)\Bytes Received/sec");
-        let up = add(r"\Network Interface(*)\Bytes Sent/sec");
-        let card = w!(r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}\0000");
-        let mut l = Load {
-            name_cpu: registry(w!(r"HARDWARE\DESCRIPTION\System\CentralProcessor\0"), w!("ProcessorNameString")),
-            name_gpu: registry(card, w!("DriverDesc")),
-            name_net_card: "Network".into(),
-            ..Default::default()
-        };
-        PdhCollectQueryData(q.0);
-        while ASKED.swap(false, SeqCst) {
-            std::thread::sleep(Duration::from_secs(1));
-            PdhCollectQueryData(q.0);
-            l.cpu = cpu.map_or(0.0, |c| sum(c));
-            l.gpu = gpu.map_or(0.0, |c| sum(c)).min(100.0);
-            l.down = down.map_or(0.0, |c| sum(c));
-            l.up = up.map_or(0.0, |c| sum(c));
-            let mut m = MEMORYSTATUSEX { dwLength: size_of::<MEMORYSTATUSEX>() as u32, ..Default::default() };
-            if GlobalMemoryStatusEx(&mut m).is_ok() {
-                (l.free, l.total_ram) = (m.ullAvailPhys >> 20, m.ullTotalPhys >> 20);
-            }
-            *NOW.lock().unwrap() = Some(l.clone());
-        }
-    }
-    Ok(())
-}
-
-/// Everything a counter found, added up.
-fn sum(c: PDH_HCOUNTER) -> f64 {
-    unsafe {
-        let (mut size, mut n) = (0, 0);
-        PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut n, None);
-        if size == 0 {
-            return 0.0;
-        }
-        // The names are stored behind the items; u64 keeps it all aligned.
-        let mut buf = vec![0u64; size as usize / 8 + 1];
-        let items = buf.as_mut_ptr() as *mut PDH_FMT_COUNTERVALUE_ITEM_W;
-        if PdhGetFormattedCounterArrayW(c, PDH_FMT_DOUBLE, &mut size, &mut n, Some(items)) != 0 {
-            return 0.0;
-        }
-        let items = std::slice::from_raw_parts(items, n as usize);
-        items.iter().filter(|i| i.FmtValue.CStatus == 0).map(|i| i.FmtValue.Anonymous.doubleValue).sum()
-    }
 }
 
 #[cfg(test)]

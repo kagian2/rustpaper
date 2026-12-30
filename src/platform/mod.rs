@@ -3,14 +3,14 @@
 pub mod desktop;
 
 use std::{
-    sync::atomic::{AtomicIsize, AtomicU64, Ordering::Relaxed},
+    sync::atomic::{AtomicIsize, AtomicU32, AtomicU64, Ordering::{Relaxed, SeqCst}},
     time::Duration,
 };
 
 use windows::Win32::{
     Foundation::*,
     Graphics::{Dwm::*, Gdi::*},
-    System::{Power::*, Registry::*},
+    System::{Power::*, Registry::*, SystemInformation::GetTickCount64, Threading::*},
     UI::{Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON}, Shell::*, WindowsAndMessaging::*},
 };
 use windows_core::{BOOL, PCWSTR, w};
@@ -25,6 +25,85 @@ impl From<RECT> for Rect {
     fn from(r: RECT) -> Self {
         Rect::new(r.left, r.top, r.right, r.bottom)
     }
+}
+
+/// Somebody pressed a key and waits for a menu. The threads of the graphics
+/// driver count too, and with the rest of this program they would come after
+/// a game that takes all of the CPU. For two seconds they come first.
+pub fn hurry() {
+    static UNTIL: AtomicU64 = AtomicU64::new(0);
+    static BACK: std::sync::OnceLock<std::thread::Thread> = std::sync::OnceLock::new();
+    const LONG: u64 = 2000;
+    unsafe {
+        let now = GetTickCount64();
+        if UNTIL.swap(now + LONG, SeqCst) > now {
+            return;
+        }
+        let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
+    }
+    let back = BACK.get_or_init(|| {
+        let t = std::thread::spawn(|| loop {
+            let left = UNTIL.load(SeqCst).saturating_sub(unsafe { GetTickCount64() });
+            if left > 0 || HOLDS.load(SeqCst) > 0 {
+                std::thread::sleep(Duration::from_millis(left.max(50)));
+                continue;
+            }
+            unsafe {
+                let _ = SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS);
+            }
+            // Another call may have come just before that.
+            if UNTIL.load(SeqCst) > unsafe { GetTickCount64() } || HOLDS.load(SeqCst) > 0 {
+                let _ = unsafe { SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) };
+                continue;
+            }
+            std::thread::park();
+        });
+        t.thread().clone()
+    });
+    back.unpark();
+}
+
+static HOLDS: AtomicU32 = AtomicU32::new(0);
+
+/// Hurry until it is dropped. A program started below normal priority would
+/// keep that for as long as it runs, also a game.
+pub struct Rush;
+
+impl Rush {
+    pub fn new() -> Self {
+        HOLDS.fetch_add(1, SeqCst);
+        hurry();
+        Rush
+    }
+}
+
+impl Drop for Rush {
+    fn drop(&mut self) {
+        HOLDS.fetch_sub(1, SeqCst);
+    }
+}
+
+/// Run something for good on threads of its own. When the graphics driver
+/// starts anew it may fail, and is begun again; its windows go with its thread.
+pub fn keep(name: &'static str, run: fn() -> anyhow::Result<()>, failed: fn()) {
+    std::thread::spawn(move || {
+        let mut wait = 1;
+        loop {
+            let began = std::time::Instant::now();
+            match std::thread::spawn(run).join() {
+                Ok(Ok(())) => return,
+                Ok(Err(e)) => log::error!("{name}: {e:#}"),
+                // The logger has told already.
+                Err(_) => {}
+            }
+            failed();
+            if began.elapsed() > Duration::from_secs(60) {
+                wait = 1;
+            }
+            std::thread::sleep(Duration::from_secs(wait));
+            wait = (wait * 2).min(60);
+        }
+    });
 }
 
 /// Sleep until this thread gets a message, an event of a hook, or `ms` pass.
@@ -248,7 +327,8 @@ pub fn game_in_front() -> bool {
         // The overview fills the screen too, and closes with the key that opened it.
         fills && !matches!(class_name(fg).as_str(), "Progman" | "WorkerW") && {
             GetWindowThreadProcessId(fg, Some(&mut process));
-            process != std::process::id()
+            // Without gaps and a taskbar, one that is arranged fills it as well.
+            process != std::process::id() && !crate::tile::fills(fg)
         }
     }
 }
@@ -376,24 +456,28 @@ const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const RUN_NAME: PCWSTR = w!("RustPaper");
 
 pub fn autostart() -> bool {
+    if crate::admin::on() && crate::admin::installed() {
+        return crate::admin::autostart();
+    }
     unsafe {
         RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, RRF_RT_REG_SZ, None, None, None).is_ok()
     }
 }
 
+/// What Windows starts, without an administrator's rights.
+pub fn set_run(exe: &str) -> anyhow::Result<()> {
+    let exe = wide(&format!("\"{exe}\""));
+    unsafe { RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, REG_SZ.0, Some(exe.as_ptr() as _), (exe.len() * 2) as u32).ok()? };
+    Ok(())
+}
+
 pub fn set_autostart(on: bool) -> anyhow::Result<()> {
+    if crate::admin::on() && crate::admin::installed() {
+        return crate::admin::set_autostart(on);
+    }
     unsafe {
         if on {
-            let exe = wide(&format!("\"{}\"", std::env::current_exe()?.display()));
-            RegSetKeyValueW(
-                HKEY_CURRENT_USER,
-                RUN_KEY,
-                RUN_NAME,
-                REG_SZ.0,
-                Some(exe.as_ptr() as _),
-                (exe.len() * 2) as u32,
-            )
-            .ok()?;
+            set_run(&std::env::current_exe()?.to_string_lossy())?;
         } else if autostart() {
             RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME).ok()?;
         }

@@ -123,6 +123,10 @@ pub enum Kind {
     Web,
     /// Something that was copied, see `clips.rs`.
     Clip,
+    /// See `games.rs`.
+    Game,
+    /// To start or stop one, see `timer.rs`.
+    Timer,
 }
 
 pub fn kind(id: &str) -> Kind {
@@ -132,6 +136,10 @@ pub fn kind(id: &str) -> Kind {
         Kind::Web
     } else if id.starts_with(crate::clips::CLIP) {
         Kind::Clip
+    } else if crate::games::is(id) {
+        Kind::Game
+    } else if id.starts_with(crate::timer::TIMER) || id.starts_with(crate::todo::TODO) {
+        Kind::Timer
     } else if id.as_bytes().get(1..3) == Some(br":\") || id.starts_with(r"\\") {
         Kind::File
     } else if TOOLS.iter().any(|t| t.1 == id) {
@@ -330,7 +338,7 @@ mod tests {
     fn knows_what_is_what() {
         assert_eq!((kind("=42"), kind(r"C:\a.txt"), kind("devmgmt.msc"), kind(r"shell:AppsFolder\x")), (Kind::Sum, Kind::File, Kind::Tool, Kind::App));
         assert_eq!(google("a b&c\u{e9}"), "https://www.google.com/search?q=a+b%26c%C3%A9");
-        assert_eq!(kind(&google("x")), Kind::Web);
+        assert_eq!((kind(&google("x")), kind("steam://rungameid/7"), kind("timer:60")), (Kind::Web, Kind::Game, Kind::Timer));
         assert!(runs("cmd /k dir") && runs(r"C:\Windows") && !runs("how to tie a tie"));
     }
 

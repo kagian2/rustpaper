@@ -8,26 +8,27 @@ use serde_json::json;
 use windows::Win32::{
     Foundation::*,
     Graphics::Gdi::*,
-    System::{Com::*, SystemInformation::GetLocalTime, Threading::*},
+    System::{Com::*, Threading::*},
     UI::WindowsAndMessaging::*,
 };
 
 use crate::{
-    audio,
-    cmd::{self, Cmd},
+    audio, click, cursors, quick, wheel,
+    cmd::{self, Cmd, Keep},
     apps, colors,
-    config::{Adjust, Config, Slot, Theme, Transition, slot_at},
+    config::{self, Adjust, Config, Slot, Theme, Transition},
     geom::{Rect, visible_fraction},
     governor::{self, PauseReason, RenderDecision, SystemState},
     gpu::Gpu,
-    clips, dock, extras, grab, island, library, overview, picker, start, strip, switcher, tap, tile,
+    board, clips, dock, hours, lyrics, plugins, setup, extras, genie, grab, guard, island, library, overview, picker, replay, rules, scratch, snip, start, strip, switcher, tap, theme, tile,
     platform::{self, Monitor, desktop::Desktop},
+    parallax::{self, Drift, Ear}, profiles,
     render::{self, Frame, Wallpaper, web::Browser},
-    shop,
-    source::{self, Media, Props},
+    saver, shop,
+    source::{self, Media},
     lights, shell,
     thumbs::{self, Size},
-    ui, update,
+    times, ui, update, wallrules, widgets,
 };
 
 /// How often to look around while the PC is locked or the display off.
@@ -39,6 +40,8 @@ const PATIENCE: Duration = Duration::from_millis(1200);
 /// Slivers smaller than this (rounded corners, a hidden taskbar's edge) do not
 /// count as seeing the wallpaper.
 const SLIVER: f64 = 0.004;
+/// How long the screensaver takes to come.
+const FADE: Duration = Duration::from_millis(1200);
 
 /// The wallpaper on its way out.
 struct Leaving {
@@ -90,9 +93,78 @@ struct Screen {
     /// Since when nobody can see it.
     hidden: Option<Instant>,
     entrance: Option<Entrance>,
+    /// How far the picture follows the mouse.
+    drift: Drift,
+    /// Clicks its page does not know about yet.
+    taps: Vec<click::Tap>,
+}
+
+/// The screensaver: the same wallpapers again, in front of everything.
+struct Cover {
+    screens: Vec<Screen>,
+    show: saver::Show,
+    /// Since when all of them have a picture.
+    seen: Option<Instant>,
+    /// Monitors came or went.
+    stale: bool,
 }
 
 impl Screen {
+    fn new(id: String, area: Rect, source: String, fps: u32) -> Self {
+        let now = Instant::now();
+        Self {
+            id,
+            area,
+            title: source.clone(),
+            source,
+            frame: HWND::default(),
+            hwnd: HWND::default(),
+            wallpaper: None,
+            has_sound: false,
+            error: None,
+            decision: RenderDecision::Render { fps },
+            drawn: false,
+            due: now,
+            clock: 0.0,
+            ticked: now,
+            speed: 1.0,
+            frames: 0,
+            hidden: None,
+            entrance: None,
+            drift: Drift::default(),
+            taps: Vec::new(),
+        }
+    }
+
+    /// Pause or go on, if that is anything new.
+    fn obey(&mut self, decision: RenderDecision) {
+        if decision == self.decision {
+            return;
+        }
+        log::info!("{}: {decision:?}", self.id);
+        let was = std::mem::replace(&mut self.decision, decision);
+        let pausing = |d| matches!(d, RenderDecision::Pause { .. });
+        if (pausing(was), hidden(was)) != (pausing(decision), hidden(decision))
+            && let Some(w) = &mut self.wallpaper
+        {
+            w.set_paused(pausing(decision), hidden(decision));
+        }
+        self.ticked = Instant::now();
+        self.due = self.ticked;
+        self.hidden = hidden(decision).then(|| self.hidden.unwrap_or(self.ticked));
+    }
+
+    /// It is seen, and its picture would move with the mouse.
+    fn rests(&self) -> bool {
+        self.drawn
+            && matches!(self.decision, RenderDecision::Render { .. })
+            && self.wallpaper.as_ref().is_some_and(|w| w.is_static() && w.drifts())
+    }
+
+    fn wants_taps(&self) -> bool {
+        matches!(self.decision, RenderDecision::Render { .. }) && self.wallpaper.as_ref().is_some_and(|w| w.wants_taps())
+    }
+
     fn close(&mut self) {
         if self.clock > 0.0 {
             let load = self.wallpaper.as_ref().and_then(|w| w.load());
@@ -169,7 +241,7 @@ impl Screen {
         let rendering = matches!(self.decision, RenderDecision::Render { .. });
         // A paused but visible wallpaper still needs its first frame.
         let first = !self.drawn && !hidden(self.decision);
-        (first || (rendering && !(self.drawn && w.is_static()))).then_some(self.due)
+        (first || (rendering && !(self.drawn && w.is_static() && !self.drift.moving()))).then_some(self.due)
     }
 }
 
@@ -192,6 +264,9 @@ fn hidden(d: RenderDecision) -> bool {
 struct Engine {
     // Dropped first: wallpapers must go before the device they draw with.
     screens: Vec<Screen>,
+    /// The screensaver, while it is shown: the same again in front of all.
+    saver: Option<Cover>,
+    idle: saver::Idle,
     browser: Browser,
     gpu: Gpu,
     desktop: Option<Desktop>,
@@ -204,6 +279,8 @@ struct Engine {
     rotated: Instant,
     timer: HANDLE,
     notice: String,
+    /// The notice is about something that went wrong.
+    failed: bool,
     /// Where the user came from, to go back: monitor and wallpaper.
     history: Vec<(String, String)>,
     /// For the next change: from which side, and where the cursor was.
@@ -218,7 +295,12 @@ struct Engine {
     still: Option<std::path::PathBuf>,
     /// What the overview shows behind the windows, once all of it is there.
     backdrop: Option<Vec<(Rect, String)>>,
-    slot: Option<Slot>,
+    /// The entry of the schedule that holds, and the day it began.
+    slot: Option<(Slot, i64)>,
+    /// Wallpapers that belong to a program.
+    rules: wallrules::Watch,
+    ear: Ear,
+    clicks: click::Clicks,
     /// The library as the settings window shows it: for which sources, and when.
     shelf: Option<(Vec<String>, serde_json::Value, Instant)>,
 }
@@ -249,6 +331,8 @@ pub fn run(config: Config) -> Result<()> {
     }
     let mut e = Engine {
         screens: Vec::new(),
+        saver: None,
+        idle: Default::default(),
         browser: Browser::default(),
         gpu: Gpu::new()?,
         desktop: None,
@@ -261,6 +345,7 @@ pub fn run(config: Config) -> Result<()> {
         rotated: Instant::now(),
         timer,
         notice: String::new(),
+        failed: false,
         history: Vec::new(),
         side: 1,
         pointer: None,
@@ -270,6 +355,9 @@ pub fn run(config: Config) -> Result<()> {
         still: None,
         backdrop: None,
         slot: None,
+        rules: Default::default(),
+        ear: Ear::default(),
+        clicks: Default::default(),
         shelf: None,
     };
     e.share();
@@ -277,7 +365,10 @@ pub fn run(config: Config) -> Result<()> {
     start::leave();
     dock::leave();
     tile::stop();
+    scratch::leave();
     shell::leave();
+    cursors::restore();
+    e.saver = None;
     e.screens.clear();
     if let Some(d) = &e.desktop {
         d.restore();
@@ -291,8 +382,12 @@ impl Engine {
         loop {
             while let Some(c) = cmd::next() {
                 match c {
-                    Cmd::Quit => return Ok(()),
+                    Cmd::Quit => {
+                        hours::flush();
+                        return Ok(());
+                    }
                     Cmd::Restart => {
+                        hours::flush();
                         update::AGAIN.store(true, std::sync::atomic::Ordering::SeqCst);
                         return Ok(());
                     }
@@ -305,11 +400,13 @@ impl Engine {
             }
             let now = Instant::now();
             if now >= look_at {
+                self.follow_rules();
                 self.schedule();
                 self.look();
                 look_at = Instant::now() + if self.locked || self.display_off { AWAY } else { platform::look_every() };
             }
             self.render();
+            self.save_screen();
             let mut next = self.screens.iter().filter_map(Screen::next).min().unwrap_or(look_at).min(look_at);
             let motion = &self.config.motion;
             let length = Duration::from_millis(motion.duration.clamp(100, 3000) as u64);
@@ -318,6 +415,12 @@ impl Engine {
                     s.enter(motion.transition, length);
                 }
                 next = next.min(Instant::now() + Duration::from_millis(6));
+            }
+            next = next.min(self.listen().unwrap_or(next));
+            if let Some(c) = &self.saver {
+                // A key may go to somebody else, and is noticed by looking.
+                let often = Instant::now() + if self.display_off { AWAY } else { Duration::from_millis(100) };
+                next = c.screens.iter().filter_map(Screen::next).fold(next.min(often), Instant::min);
             }
             // Only the one that changed: another may rest, and would never say
             // that it is ready.
@@ -417,9 +520,11 @@ impl Engine {
             self.monitors = monitors;
             self.screens.clear();
             self.sync();
+            self.saver.iter_mut().for_each(|c| c.stale = true);
         }
         let every = self.config.wallpaper.rotate_minutes as u64 * 60;
-        if every > 0 && !self.paused && self.rotated.elapsed().as_secs() >= every {
+        let held = self.paused || self.rules.app().is_some() || self.saver.is_some();
+        if every > 0 && !held && self.rotated.elapsed().as_secs() >= every {
             self.step(false, None);
         }
 
@@ -429,32 +534,26 @@ impl Engine {
         let power = platform::power_source();
         let policy = self.config.policy();
         let mut rested = false;
+        self.watch_idle(fullscreen);
+        let away = self.locked || self.display_off;
+        let behind = self.saver.as_ref().is_some_and(|c| c.seen.is_some_and(|t| t.elapsed() > FADE));
         for s in &mut self.screens {
             let state = SystemState {
                 fullscreen_app_active: fullscreen,
-                wallpaper_occluded: visible_fraction(s.area, &covers) < SLIVER,
-                session_idle: self.locked || self.display_off,
+                wallpaper_occluded: behind || visible_fraction(s.area, &covers) < SLIVER,
+                session_idle: away,
                 power,
             };
             let mut decision = governor::decide(state, policy, self.paused);
+            if self.rules.pauses() && matches!(decision, RenderDecision::Render { .. }) {
+                decision = RenderDecision::Pause { reason: PauseReason::Rule };
+            }
             // A piece of the desktop came into sight behind a window that is
             // being dragged. Waking the player now would make that stutter.
             if hidden(s.decision) && !hidden(decision) && platform::moving() {
                 decision = s.decision;
             }
-            if decision != s.decision {
-                log::info!("{}: {decision:?}", s.id);
-                let was = std::mem::replace(&mut s.decision, decision);
-                let pausing = |d| matches!(d, RenderDecision::Pause { .. });
-                if (pausing(was), hidden(was)) != (pausing(decision), hidden(decision))
-                    && let Some(w) = &mut s.wallpaper
-                {
-                    w.set_paused(pausing(decision), hidden(decision));
-                }
-                s.ticked = Instant::now();
-                s.due = s.ticked;
-                s.hidden = hidden(decision).then(|| s.hidden.unwrap_or(s.ticked));
-            }
+            s.obey(decision);
             if s.hidden.is_some_and(|t| t.elapsed() > REST) {
                 s.hidden = None;
                 if let Some(w) = &mut s.wallpaper {
@@ -464,33 +563,242 @@ impl Engine {
                 }
             }
         }
-        if rested && self.screens.iter().all(|s| hidden(s.decision)) {
+        for s in self.saver.iter_mut().flat_map(|c| &mut c.screens) {
+            let state = SystemState { fullscreen_app_active: false, wallpaper_occluded: false, session_idle: away, power };
+            s.obey(governor::decide(state, policy, self.paused));
+        }
+        // Read back from the disk while a game loads, Start would be late.
+        let c = &self.config;
+        let ready = c.start.on || c.switcher.on || c.taskbar.style != config::Bar::Off;
+        if rested && !ready && self.screens.iter().all(|s| hidden(s.decision)) {
             // Most of the memory was for playing; a game may have it.
             unsafe {
                 let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
             }
         }
-        let audible = self.screens.iter().any(|s| {
+        let audible = self.screens.iter().chain(self.saver.iter().flat_map(|c| &c.screens)).any(|s| {
             matches!(s.decision, RenderDecision::Render { .. })
                 && s.wallpaper.as_ref().is_some_and(|w| w.wants_audio())
         });
         audio::listen(audio::WALLPAPER, audible);
+        widgets::look(self.desktop, &self.monitors, &covers, self.locked || self.display_off, fullscreen && policy.pause_on_fullscreen);
+        plugins::look(self.desktop, &self.monitors, &covers, self.locked || self.display_off, fullscreen && policy.pause_on_fullscreen);
         picker::configure(None, Some(self.screens.iter().any(|s| !hidden(s.decision))));
+    }
+
+    /// What the user chose for a screen, though a rule may show another one.
+    fn chosen(&self, id: &str) -> &str {
+        if id == "all" { &self.config.wallpaper.default } else { self.config.source_for(id) }
+    }
+
+    /// What belongs on each screen now: its name, place and wallpaper.
+    fn wanted(&self) -> Vec<(String, Rect, String)> {
+        let source = |id: &str| self.rules.shows().unwrap_or(self.chosen(id)).to_string();
+        if self.config.wallpaper.span && self.monitors.len() > 1 {
+            let all = self.monitors.iter().map(|m| m.rect).reduce(Rect::union).unwrap();
+            vec![("all".into(), all, source("all"))]
+        } else {
+            self.monitors.iter().map(|m| (m.id.clone(), m.rect, source(&m.id))).collect()
+        }
+    }
+
+    /// Show what belongs to a program that runs, or what was there before.
+    fn follow_rules(&mut self) {
+        if self.locked || self.display_off {
+            return;
+        }
+        let usable = |w: &str| source::resolve(w).is_ok();
+        if self.rules.look(&self.config.rules.apps, Instant::now(), wallrules::running, usable) {
+            log::info!("rule for {:?}: {:?}, pause {}", self.rules.app(), self.rules.shows(), self.rules.pauses());
+            // The next change by itself is not due the moment this is over.
+            self.rotated = Instant::now();
+            self.sync();
+        }
+    }
+
+    /// Have pictures follow the mouse. When to come back, if it is known;
+    /// while the mouse rests, Windows wakes this thread when it moves.
+    fn listen(&mut self) -> Option<Instant> {
+        if !self.screens.iter().any(Screen::rests) {
+            self.ear.close();
+            return None;
+        }
+        if self.ear.heard() {
+            let at = platform::cursor_on_desktop();
+            let mut any = false;
+            for s in self.screens.iter_mut().filter(|s| s.rests()) {
+                if let Some(p) = parallax::inside(s.area, at)
+                    && s.drift.aim(p, (s.area.w(), s.area.h()))
+                {
+                    any = true;
+                    s.due = Instant::now();
+                }
+            }
+            if any {
+                return Some(Instant::now());
+            }
+            self.ear.wait();
+        }
+        if self.screens.iter().any(|s| s.rests() && s.drift.moving()) {
+            return None;
+        }
+        self.ear.open();
+        self.ear.next()
+    }
+
+    /// Begin the screensaver when nobody has been there for long enough.
+    fn watch_idle(&mut self, fullscreen: bool) {
+        if let Some(c) = &self.saver {
+            c.screens.iter().for_each(|s| saver::raise(s.frame));
+            saver::look();
+            return;
+        }
+        let c = &self.config.saver;
+        if !c.on || self.locked || self.display_off {
+            self.idle = Default::default();
+            return;
+        }
+        let ours = self.config.wallpaper.volume > 0 && self.screens.iter().any(|s| s.has_sound);
+        if self.idle.due(saver::clock(), c.minutes, || saver::signs(fullscreen, ours)) {
+            self.cover(false);
+        }
+    }
+
+    /// Begin the screensaver.
+    fn cover(&mut self, by_hand: bool) {
+        let Some(desktop) = self.desktop.filter(|_| self.saver.is_none() && !self.locked && !self.display_off) else { return };
+        let mut show = saver::Show::new(by_hand);
+        let wanted = self.wanted();
+        let mut quiet = self.config.clone();
+        quiet.wallpaper.volume = 0;
+        if quiet.performance.gpu_budget > 0 {
+            quiet.performance.gpu_budget = (quiet.performance.gpu_budget / wanted.len().max(1) as u32).max(1);
+        }
+        let mut screens = Vec::new();
+        for (id, area, source) in wanted {
+            let mut s = Screen::new(format!("{id} (screensaver)"), area, source, self.config.policy().max_fps);
+            let mut ready = || -> Result<()> {
+                let item = source::resolve(&s.source)?.with(self.config.wallpaper.props.get(&s.source));
+                s.frame = saver::window(area, false)?;
+                s.hwnd = desktop.create_window(s.frame)?;
+                if desktop.layered() {
+                    unsafe { SetLayeredWindowAttributes(s.hwnd, COLORREF(0), 0, LWA_ALPHA)? };
+                }
+                let size = (area.w() as u32, area.h() as u32);
+                s.wallpaper = Some(render::open(&self.gpu, &mut self.browser, s.hwnd, size, &item.media, &quiet)?);
+                self.adjust(&mut s)?;
+                draw(&self.gpu, &mut s, 30, self.epoch, None)?;
+                unsafe {
+                    let _ = ShowWindow(s.hwnd, SW_SHOWNA);
+                }
+                Ok(())
+            };
+            if let Err(e) = ready() {
+                log::warn!("{}: {}: {e:#}", s.id, s.source);
+                // Black is better than nothing at all.
+                s = Screen::new(s.id.clone(), area, String::new(), 1);
+                match saver::window(area, true) {
+                    Ok(w) => s.frame = w,
+                    Err(e) => log::error!("{e:#}"),
+                }
+            }
+            screens.push(s);
+        }
+        screens.iter().for_each(|s| saver::raise(s.frame));
+        show.front(screens.first().map(|s| s.frame));
+        log::info!("the screensaver begins");
+        self.saver = Some(Cover { screens, show, seen: None, stale: false });
+    }
+
+    /// Fade the screensaver in, and end it when somebody is back.
+    fn save_screen(&mut self) {
+        let Some(c) = &mut self.saver else { return };
+        if self.locked {
+            return self.wake();
+        }
+        if c.show.locking() || c.show.ended() {
+            if c.show.lock(self.config.saver.lock) {
+                self.wake();
+            }
+            return;
+        }
+        if c.stale && !self.display_off {
+            // It begins again at once, on the monitors there are now.
+            return self.wake();
+        }
+        let since = match c.seen {
+            Some(t) => t.elapsed(),
+            None if c.show.age() > PATIENCE || c.screens.iter().all(|s| s.wallpaper.as_ref().is_none_or(|w| w.ready())) => {
+                c.seen = Some(Instant::now());
+                Duration::ZERO
+            }
+            None => return,
+        };
+        // Once more after its end, for the last step.
+        if since < FADE * 2 {
+            let alpha = (since.as_secs_f32() / FADE.as_secs_f32()).min(1.0);
+            for s in c.screens.iter().filter(|s| !s.hwnd.is_invalid()) {
+                unsafe {
+                    let _ = SetLayeredWindowAttributes(s.hwnd, COLORREF(0), (alpha * 255.0) as u8, LWA_ALPHA);
+                }
+            }
+        }
+    }
+
+    /// End the screensaver.
+    fn wake(&mut self) {
+        saver::leave();
+        self.saver = None;
+        // The wallpapers go on at once, and not at the next look around.
+        cmd::send(Cmd::Look);
+    }
+
+    /// Save, use or drop a look of the whole desktop.
+    fn profile(&mut self, name: &str, how: Keep) {
+        let Some(name) = profiles::name(name) else {
+            self.notice = format!("A name needs 1 to {} letters", profiles::NAME);
+            return;
+        };
+        match how {
+            Keep::Save => {
+                let all = &self.config.profiles;
+                if !all.contains_key(&name) && all.len() >= profiles::MOST {
+                    self.notice = format!("There are {} profiles already, which is the most", profiles::MOST);
+                    return;
+                }
+                let look = profiles::take(&self.config);
+                self.config.profiles.insert(name, look);
+                self.save();
+            }
+            Keep::Drop => {
+                if self.config.profiles.remove(&name).is_some() {
+                    self.save();
+                }
+            }
+            Keep::Use => {
+                let Some(look) = profiles::find(&self.config, &name) else {
+                    self.notice = format!("There is no profile named {name}");
+                    return;
+                };
+                let new = profiles::put(&self.config, &look);
+                let refit = new.wallpaper.fit != self.config.wallpaper.fit;
+                self.config = new;
+                self.save();
+                self.share();
+                if refit {
+                    // As if each were another one: the new comes in over the old.
+                    self.screens.iter_mut().for_each(|s| s.source.clear());
+                }
+                self.rotated = Instant::now();
+                self.sync();
+            }
+        }
     }
 
     /// Make the open windows match the settings, touching only what changed.
     fn sync(&mut self) {
         let Some(desktop) = self.desktop else { return };
-        let span = self.config.wallpaper.span && self.monitors.len() > 1;
-        let wanted: Vec<(String, Rect, String)> = if span {
-            let all = self.monitors.iter().map(|m| m.rect).reduce(Rect::union).unwrap();
-            vec![("all".into(), all, self.config.wallpaper.default.clone())]
-        } else {
-            self.monitors
-                .iter()
-                .map(|m| (m.id.clone(), m.rect, self.config.source_for(&m.id).to_string()))
-                .collect()
-        };
+        let wanted = self.wanted();
         self.screens.retain(|s| wanted.iter().any(|w| (&w.0, w.1) == (&s.id, s.area)));
 
         for (id, area, source) in wanted {
@@ -499,26 +807,8 @@ impl Engine {
                 continue;
             }
             let now = Instant::now();
-            let mut s = Screen {
-                id,
-                area,
-                title: source.clone(),
-                source,
-                frame: old.map(|i| std::mem::take(&mut self.screens[i].frame)).unwrap_or_default(),
-                hwnd: HWND::default(),
-                wallpaper: None,
-                has_sound: false,
-                error: None,
-                decision: RenderDecision::Render { fps: self.config.policy().max_fps },
-                drawn: false,
-                due: now,
-                clock: 0.0,
-                ticked: now,
-                speed: 1.0,
-                frames: 0,
-                hidden: None,
-                entrance: None,
-            };
+            let mut s = Screen::new(id, area, source, self.config.policy().max_fps);
+            s.frame = old.map(|i| std::mem::take(&mut self.screens[i].frame)).unwrap_or_default();
             if s.source.is_empty() {
                 s.title = "No wallpaper".into();
             } else if let Err(e) = self.open(&desktop, &mut s, old) {
@@ -570,10 +860,12 @@ impl Engine {
         }
         lights::show(self.color.as_ref().and_then(|c| c.1).filter(|_| self.config.general.lights));
         start::color(self.color.as_ref().and_then(|c| c.1));
+        self.paint();
         shell::wish(shell::Wish {
             taskbar: t.clone(),
             windows: w.clone(),
             glass: self.config.glass.clone(),
+            rules: self.config.rules.clone(),
             color: self.color.as_ref().and_then(|c| c.1),
             picture: self.still.clone(),
         });
@@ -648,7 +940,11 @@ impl Engine {
             let c = if s.has_sound && !taken { &loud } else { &silent };
             taken |= s.has_sound;
             if let Some(w) = &mut s.wallpaper {
+                let moved = w.drifts();
                 w.configure(c);
+                if w.is_static() && (moved || w.drifts()) {
+                    (s.drawn, s.due) = (false, Instant::now());
+                }
             }
         }
     }
@@ -656,8 +952,18 @@ impl Engine {
     fn render(&mut self) {
         let now = Instant::now();
         let mut cursor = None;
-        for i in 0..self.screens.len() {
-            let s = &mut self.screens[i];
+        if self.screens.iter().any(|s| s.wants_taps() && s.due <= now) {
+            let at = *cursor.get_or_insert_with(platform::cursor_on_desktop);
+            for (down, p) in self.clicks.look(at) {
+                // Whoever has the press gets its end, wherever that is.
+                for s in self.screens.iter_mut().filter(|s| s.wants_taps() && (!down || parallax::inside(s.area, Some(p)).is_some())) {
+                    s.taps.push((down, (p.0 - s.area.l, p.1 - s.area.t)));
+                }
+            }
+        } else if !self.screens.iter().any(Screen::wants_taps) {
+            self.clicks.stop();
+        }
+        for s in self.screens.iter_mut().chain(self.saver.iter_mut().flat_map(|c| &mut c.screens)) {
             if s.next().is_none_or(|t| t > now) {
                 continue;
             }
@@ -679,6 +985,9 @@ impl Engine {
     }
 
     fn reset_gpu(&mut self) {
+        if self.saver.is_some() {
+            self.wake();
+        }
         self.screens.clear();
         match Gpu::new() {
             Ok(g) => self.gpu = g,
@@ -690,20 +999,50 @@ impl Engine {
         }
     }
 
+    /// Give everything of ours the colors of the theme.
+    fn paint(&self) {
+        if theme::paint(&self.config.look, self.color.as_ref().and_then(|c| c.1)) {
+            dock::dyed();
+        }
+    }
+
     /// Tell the other parts of the program about their settings.
     fn share(&self) {
-        ui::set_keys(&self.config.keys);
+        self.paint();
+        // A part that is off leaves its keys to others.
+        let mut keys = self.config.keys.clone();
+        if !self.config.board.on {
+            keys.board.clear();
+        }
+        if !self.config.replay.on {
+            keys.replay.clear();
+        }
+        ui::set_keys(&keys, board::keys(&self.config.board));
         picker::configure(Some(self.config.motion.hold), None);
         island::configure(&self.config.island);
         island::set_pace(self.config.windows.speed);
+        widgets::configure(&self.config.widgets, self.config.island.hours24);
         dock::configure(&self.config.taskbar, &self.config.dock, self.config.island.hours24);
         strip::configure(self.config.taskbar.music);
         switcher::configure(&self.config.switcher);
         clips::configure(&self.config.clipboard);
+        snip::configure(&self.config.snip);
+        board::configure(&self.config.board);
+        replay::configure(&self.config.replay);
+        hours::configure(&self.config.hours);
+        lyrics::configure(&self.config.lyrics);
+        plugins::configure(&self.config.plugins);
         start::configure(&self.config.start, self.config.island.hours24);
+        rules::configure(&self.config.rules);
+        genie::configure(self.config.windows.curve);
+        scratch::configure(&self.config.scratch, self.config.windows.speed);
         tile::configure(&self.config.tiling, self.config.windows.speed);
         overview::configure(self.config.overview.on);
-        grab::configure(self.config.grab.hold);
+        quick::configure(self.config.dock.quick);
+        let pins = [&self.config.dock.pins, &self.config.start.pins].into_iter().find(|p| !p.is_empty()).cloned().unwrap_or_default();
+        wheel::configure(&self.config.wheel, &pins, &self.config.keys.wheel);
+        cursors::configure(&self.config.cursors);
+        grab::configure(&self.config.grab);
         tap::configure(&self.config);
         update::keep(self.config.general.update);
         render::fit::configure(self.config.performance.fit);
@@ -712,15 +1051,13 @@ impl Engine {
     /// Start the playlist whose time has come, once, so choosing another one
     /// by hand holds until the next.
     fn schedule(&mut self) {
-        let now = unsafe { GetLocalTime() };
-        let now = now.wHour as u32 * 60 + now.wMinute as u32;
         let w = &self.config.wallpaper;
-        let due = slot_at(&w.schedule, now).cloned();
+        let due = times::due_now(&w.schedule, &self.config.general.place);
         if due == self.slot {
             return;
         }
         self.slot = due.clone();
-        let Some(due) = due.filter(|d| d.list != w.playing) else { return };
+        let Some((due, _)) = due.filter(|d| d.0.list != w.playing) else { return };
         self.config.wallpaper.playing = due.list;
         self.save();
         self.enter_playlist();
@@ -729,7 +1066,7 @@ impl Engine {
     /// Switch to the chosen playlist where something else is showing.
     fn enter_playlist(&mut self) {
         let list = self.playable();
-        if self.screens.iter().any(|s| !list.contains(&s.source)) && !list.is_empty() {
+        if self.screens.iter().any(|s| !list.iter().any(|l| l == self.chosen(&s.id))) && !list.is_empty() {
             self.step(false, None);
         }
     }
@@ -744,7 +1081,8 @@ impl Engine {
             if at.is_some_and(|(x, y)| !s.area.contains(Rect::new(x, y, x + 1, y + 1))) {
                 continue;
             }
-            let here = library.iter().position(|l| *l == s.source);
+            let was = self.chosen(&s.id).to_string();
+            let here = library.iter().position(|l| *l == was);
             let jump = if shuffle && library.len() > 1 { random() % (library.len() - 1) } else { 0 };
             let count = library.len();
             let first = here.map_or(0, |i| i + 1) + jump;
@@ -753,10 +1091,10 @@ impl Engine {
                 let before = self.history.iter().rposition(|h| h.0 == s.id).map(|i| self.history.remove(i).1);
                 let last = here.unwrap_or(0) + count.saturating_sub(1);
                 before
-                    .filter(|b| *b != s.source && playable(&b))
+                    .filter(|b| *b != was && playable(&b))
                     .or_else(|| (0..count).map(|k| &library[(last + count - k) % count]).find(playable).cloned())
             } else {
-                self.history.push((s.id.clone(), s.source.clone()));
+                self.history.push((s.id.clone(), was));
                 (0..count).map(|k| &library[(first + k) % count]).find(playable).cloned()
             };
             if let Some(n) = next {
@@ -779,21 +1117,27 @@ impl Engine {
     fn save(&mut self) {
         if let Err(e) = self.config.save() {
             log::error!("saving settings: {e:#}");
-            self.notice = format!("Settings could not be saved: {e:#}");
+            self.fail(format!("Settings could not be saved: {e:#}"));
         }
     }
 
+    fn fail(&mut self, why: String) {
+        (self.notice, self.failed) = (why, true);
+    }
+
     fn handle(&mut self, c: Cmd) {
-        if !matches!(c, Cmd::Report | Cmd::Downloaded(_) | Cmd::Adjust { save: false, .. } | Cmd::Property { save: false, .. }) {
+        if !matches!(c, Cmd::Report | Cmd::Downloaded(_) | Cmd::Slide(..) | Cmd::Adjust { save: false, .. } | Cmd::Property { save: false, .. }) {
             log::debug!("{c:?}");
             self.notice.clear();
+            self.failed = false;
         }
         match c {
             Cmd::Set { source, monitor } => {
                 if let Err(e) = source::resolve(&source) {
                     log::error!("{source}: {e:#}");
-                    self.notice = format!("{e:#}");
+                    self.fail(format!("{e:#}"));
                 } else {
+                    self.rules.waive();
                     let w = &mut self.config.wallpaper;
                     match monitor.filter(|_| !w.span) {
                         Some(m) => drop(w.monitors.insert(m, source)),
@@ -816,17 +1160,18 @@ impl Engine {
                     }
                     self.save();
                 }
-                Err(e) => self.notice = format!("{e:#}"),
+                Err(e) => self.fail(format!("{e:#}")),
             },
             Cmd::Remove(source) => {
                 // Our own download; a wallpaper still on screen keeps its file.
                 let w = &self.config.wallpaper;
-                let used = w.default == source || w.monitors.values().any(|m| *m == source);
+                let used = w.default == source || w.monitors.values().any(|m| *m == source) || self.screens.iter().any(|s| s.source == source);
                 let saved = shop::title(source.as_ref()).is_some();
                 if !used && (saved || library::entry(source.as_ref()).is_some()) {
                     let _ = std::fs::remove_file(&source);
                 }
-                if !used && extras::ours(source.as_ref()) {
+                let made = std::path::Path::new(&source).parent() == Some(&source::scenes());
+                if !used && (made || extras::ours(source.as_ref())) {
                     let _ = std::fs::remove_dir_all(&source);
                 }
                 self.config.wallpaper.props.remove(&source);
@@ -853,7 +1198,8 @@ impl Engine {
                 };
                 self.save();
             }
-            Cmd::Extras => extras::download(),
+            Cmd::Extras(true) => extras::download(),
+            Cmd::Extras(false) => extras::stop(),
             Cmd::Download(true) => library::download(),
             Cmd::Download(false) => library::stop(),
             Cmd::Downloaded(files) => {
@@ -867,14 +1213,26 @@ impl Engine {
                 }
                 self.save();
             }
+            Cmd::Sound(file) => {
+                self.config.board.sounds = board::with(&self.config.board, file);
+                self.share();
+                self.save();
+            }
             Cmd::Change(section, key, value) => {
-                if let Err(e) = self.change(&section, &key, value) {
-                    self.notice = format!("{e:#}");
+                if let Err(e) = self.change(&section, &key, value, true) {
+                    self.fail(format!("{e:#}"));
                 }
+            }
+            Cmd::Slide(section, key, value) => {
+                // The page has it already, and does not wait for an answer.
+                if let Err(e) = self.change(&section, &key, value, false) {
+                    log::debug!("{section}.{key}: {e:#}");
+                }
+                return;
             }
             Cmd::Autostart(on) => {
                 if let Err(e) = platform::set_autostart(on) {
-                    self.notice = format!("Could not change startup: {e:#}");
+                    self.fail(format!("Could not change startup: {e:#}"));
                 }
             }
             Cmd::Adjust { source, adjust, save } => {
@@ -887,7 +1245,7 @@ impl Engine {
                 for s in screens.iter_mut().filter(|s| s.source == source) {
                     if let Err(e) = self.adjust(s) {
                         log::error!("{}: {e:#}", s.id);
-                        self.notice = format!("{e:#}");
+                        self.fail(format!("{e:#}"));
                     }
                 }
                 self.screens = screens;
@@ -902,7 +1260,7 @@ impl Engine {
                     None => drop(all.remove(&source)),
                 }
                 let item = source::resolve(&source).map(|i| i.with(all.get(&source)));
-                if let Ok(Media::Page { props: Props::Lively(p) | Props::WallpaperEngine(p), .. }) = item.map(|i| i.media) {
+                if let Some(p) = item.as_ref().ok().and_then(|i| i.media.props()) {
                     let same = |s: &&mut Screen| s.source == source;
                     for w in self.screens.iter_mut().filter(same).filter_map(|s| s.wallpaper.as_mut()) {
                         for (name, definition) in p.as_object().into_iter().flatten() {
@@ -925,7 +1283,9 @@ impl Engine {
                 self.save();
             }
             Cmd::Reset => {
-                let old = std::mem::take(&mut self.config).wallpaper;
+                let old = std::mem::take(&mut self.config);
+                self.config.profiles = old.profiles;
+                let old = old.wallpaper;
                 self.config.general.welcomed = true;
                 let w = &mut self.config.wallpaper;
                 (w.default, w.monitors, w.library) = (old.default, old.monitors, old.library);
@@ -940,15 +1300,48 @@ impl Engine {
                 self.save();
             }
             Cmd::Pause(on) => self.paused = on.unwrap_or(!self.paused),
+            Cmd::Next | Cmd::Step { .. } if self.rules.shows().is_some() => {
+                self.notice = format!("While {} runs, its wallpaper stays", self.rules.app().unwrap_or_default());
+            }
             Cmd::Next => self.step(false, None),
             Cmd::Step { back, at } => self.step(back, at),
+            Cmd::Profile { name, how } => self.profile(&name, how),
+            Cmd::Pack { name, to } => {
+                let look = name.as_ref().and_then(|n| profiles::find(&self.config, n)).unwrap_or_else(|| profiles::take(&self.config));
+                let shown = self.monitors.iter().find(|m| m.primary).map(|m| self.config.source_for(&m.id).to_string()).unwrap_or_default();
+                let config = self.config.clone();
+                // A large wallpaper takes a while.
+                std::thread::spawn(move || {
+                    let to = std::path::PathBuf::from(to);
+                    let title = name.unwrap_or_else(|| to.file_stem().unwrap_or_default().to_string_lossy().into_owned());
+                    cmd::send(Cmd::Notice(match setup::export(&config, &title, &look, &shown, &to) {
+                        Ok("") => "The setup is saved. Send the file to anyone with RustPaper.".into(),
+                        Ok(but) => format!("The setup is saved, {but}"),
+                        Err(e) => format!("{e:#}"),
+                    }));
+                });
+            }
+            Cmd::Setup { name, look, wallpaper } => {
+                if let Some(w) = wallpaper {
+                    self.config.wallpaper.library.push(w);
+                }
+                // The way back.
+                let before = profiles::take(&self.config);
+                self.config.profiles.insert("Before the last file".into(), before);
+                let name = std::iter::once(name.clone()).chain((2..).map(|i| format!("{name} {i}"))).find(|n| !self.config.profiles.contains_key(n)).unwrap_or(name);
+                self.config.profiles.insert(name.clone(), look);
+                self.profile(&name, Keep::Use);
+                self.notice = format!("{name} is in use. How it was before is saved under Setups.");
+            }
+            Cmd::Saver => self.cover(true),
             Cmd::Pick(at) => match self.deck(at) {
                 Some(d) => picker::show(d),
                 None => picker::cancel(),
             },
             Cmd::Take { source, monitor, back, covered } => {
-                if let Some(s) = self.screens.iter().find(|s| s.id == monitor) {
-                    self.history.push((s.id.clone(), s.source.clone()));
+                self.rules.waive();
+                if self.screens.iter().any(|s| s.id == monitor) {
+                    self.history.push((monitor.clone(), self.chosen(&monitor).to_string()));
                 }
                 self.rotated = Instant::now();
                 self.covered = covered.then(|| monitor.clone());
@@ -995,7 +1388,7 @@ impl Engine {
                 }
                 Err(e) => {
                     log::error!("{e:#}");
-                    self.notice = format!("{e:#}");
+                    self.fail(format!("{e:#}"));
                 }
             },
             Cmd::Locked(on) => self.locked = on,
@@ -1017,7 +1410,9 @@ impl Engine {
                 let w = &mut self.config.wallpaper;
                 for (old, new) in all {
                     let lists = [&mut w.library, &mut w.favorites].into_iter().chain(w.playlists.values_mut());
-                    let shown = w.monitors.values_mut().chain([&mut w.default]);
+                    self.config.profiles.values_mut().for_each(|p| profiles::moved(p, &old, &new));
+                    let ruled = self.config.rules.apps.iter_mut().map(|r| &mut r.wallpaper);
+                    let shown = w.monitors.values_mut().chain([&mut w.default]).chain(ruled);
                     for s in lists.flatten().chain(shown).filter(|s| **s == old) {
                         s.clone_from(&new);
                     }
@@ -1038,16 +1433,22 @@ impl Engine {
         }
     }
 
-    fn change(&mut self, section: &str, key: &str, value: serde_json::Value) -> Result<()> {
+    /// Without `save` a slider is still moving.
+    fn change(&mut self, section: &str, key: &str, value: serde_json::Value, save: bool) -> Result<()> {
         let mut all = serde_json::to_value(&self.config)?;
-        *all.get_mut(section).and_then(|s| s.get_mut(key)).context("unknown setting")? = value;
+        let part = all.get_mut(section).context("unknown setting")?;
+        put(part, key, value)?;
         self.config = serde_json::from_value(all)?;
-        self.save();
         self.share();
+        if !save {
+            self.sync();
+            return Ok(());
+        }
+        self.save();
         if key == "playing" {
             self.enter_playlist();
         }
-        if key == "fit" {
+        if section == "wallpaper" && key == "fit" {
             self.screens.clear();
         }
         self.rotated = Instant::now();
@@ -1068,10 +1469,14 @@ impl Engine {
                 let item = source::resolve(source);
                 let thumb = item.as_ref().ok().and_then(|i| thumbs::lookup(source, i, Size::Small, thumbs));
                 let ours = library::entry(source.as_ref());
+                let saved = shop::title(source.as_ref()).is_some();
                 let author = extras::author(source.as_ref());
-                let own = if author.is_some() { "Interactive" } else if shop::title(source.as_ref()).is_some() { "MotionBGs" } else { "Yours" };
+                let made = std::path::Path::new(source).parent() == Some(&source::scenes());
+                let own = if made { "Made here" } else if author.is_some() { "Interactive" } else if saved { "MotionBGs" } else { "Yours" };
                 json!({
                     "source": source,
+                    // Taking it out of the library deletes the file.
+                    "ours": ours.is_some() || saved || extras::ours(source.as_ref()),
                     "group": ours.map_or(own, |e| &e.category),
                     "about": ours.map(|_| "MotionBGs".to_string()).or(author),
                     "title": item.as_ref().map_or(source.as_str(), |i| i.title.as_str()),
@@ -1093,13 +1498,16 @@ impl Engine {
             thumbs::lookup(&s.source, &item, size, &mut thumbs)
         };
         let glass = self.config.look.theme == Theme::Glass;
+        let download = library::progress();
+        let coming = download.running;
         let screens: Vec<_> = self
             .screens
             .iter()
             .map(|s| {
                 let (status, active) = match (&s.error, s.decision) {
                     (Some(e), _) => (e.clone(), false),
-                    _ if s.source.is_empty() => ("The first one is on its way".into(), false),
+                    _ if s.source.is_empty() && coming => ("The first one is on its way".into(), false),
+                    _ if s.source.is_empty() => ("No wallpaper yet, pick one below".into(), false),
                     (_, RenderDecision::Pause { reason }) => (format!("Paused, {}", reason.as_str()), false),
                     _ if s.wallpaper.as_ref().is_some_and(|w| w.is_static()) => ("Still image, no GPU use".into(), true),
                     _ if s.wallpaper.as_ref().is_some_and(|w| w.note().is_some()) => {
@@ -1112,6 +1520,7 @@ impl Engine {
                     "thumb": picture(s, Size::Small),
                     "choices": source::resolve(&s.source).map(|i| i.with(self.config.wallpaper.props.get(&s.source)).choices()).ok(),
                     "backdrop": glass.then(|| picture(s, Size::Big)).flatten(),
+                    "primary": self.monitors.iter().any(|m| m.primary && m.id == s.id),
                     "id": s.id, "title": s.title, "source": s.source,
                     "x": s.area.l, "y": s.area.t, "w": s.area.w(), "h": s.area.h(),
                     "status": status, "active": active, "failed": s.error.is_some(),
@@ -1125,24 +1534,64 @@ impl Engine {
                 "screens": screens,
                 "library": library,
                 "monitors": self.monitors.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
-                "download": library::progress(),
+                "download": download,
                 "extras": extras::progress(),
                 "config": self.config,
                 "paused": self.paused,
                 "autostart": platform::autostart(),
+                "guard": guard::installed(),
+                "admin": crate::admin::on(),
                 "icons_left": platform::icons_left(),
                 "notice": self.notice,
+                "failed": self.failed,
+                "broken": config::BROKEN.load(std::sync::atomic::Ordering::SeqCst),
+                "defaults": *DEFAULTS,
+                "memory": ui::memory(),
+                "asking": ui::asking(),
+                "running": apps::running(),
+                "deeds": crate::deeds::list(),
+                "programs": crate::deeds::programs(),
+                "wheel": wheel::shown(),
+                "sounds": board::list(),
+                "outs": board::outs(),
+                "replay": replay::status(),
+                "hours": hours::report(),
+                "plugins": plugins::list(),
+                "plugin_actions": plugins::actions(),
+                "dock_fits": dock::fits(),
                 "taken": ui::taken_keys(),
                 "apps": apps::installed(),
                 "translucent": apps::translucent_runs(),
                 "lights": lights::status(),
                 "update": update::status(),
+                "profiles": self.config.profiles.keys().collect::<Vec<_>>(),
+                "profiles_ready": profiles::ready_names(&self.config),
+                "sun": times::today(&self.config.general.place),
+                "ruled": self.rules.app(),
                 "color": self.color.as_ref().and_then(|c| c.1).map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")),
                 "version": env!("CARGO_PKG_VERSION"),
+                "themes": theme::list(),
+                "skin": theme::page(),
             })
             .to_string(),
         );
     }
+}
+
+/// What the settings window goes back to.
+static DEFAULTS: std::sync::LazyLock<serde_json::Value> =
+    std::sync::LazyLock::new(|| serde_json::to_value(Config::default()).unwrap_or_default());
+
+/// Set one key of a part of the settings, or, without a key, each one in `value`.
+fn put(part: &mut serde_json::Value, key: &str, value: serde_json::Value) -> Result<()> {
+    let all = match value {
+        serde_json::Value::Object(all) if key.is_empty() => all,
+        value => [(key.to_string(), value)].into_iter().collect(),
+    };
+    for (key, value) in all {
+        *part.get_mut(&key).context("unknown setting")? = value;
+    }
+    Ok(())
 }
 
 /// Good enough to pick a wallpaper; seeded by the system each time.
@@ -1164,7 +1613,14 @@ fn draw(gpu: &Gpu, s: &mut Screen, fps: u32, epoch: Instant, cursor: Option<(i32
         .filter(|(x, y)| (0..s.area.w()).contains(x) && (0..s.area.h()).contains(y));
     let bands = audio::bands();
     let Some(w) = &mut s.wallpaper else { return Ok(()) };
-    w.frame(gpu, &Frame { time: s.clock, fps, cursor, audio: &bands })?;
+    if w.drifts() {
+        if let Some(at) = cursor {
+            s.drift.aim(at, (s.area.w(), s.area.h()));
+        }
+        s.drift.step(now);
+    }
+    let taps = std::mem::take(&mut s.taps);
+    w.frame(gpu, &Frame { time: s.clock, fps, cursor, drift: s.drift.at, taps: &taps, audio: &bands })?;
     let next = w.next();
     s.drawn = true;
     s.frames += 1;
@@ -1172,4 +1628,22 @@ fn draw(gpu: &Gpu, s: &mut Screen, fps: u32, epoch: Instant, cursor: Option<(i32
     let beat = (now.duration_since(epoch).as_secs_f64() / step + 0.5).floor() + 1.0;
     s.due = next.unwrap_or(epoch + Duration::from_secs_f64(beat * step));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sets_one_or_several_keys() {
+        let mut part = json!({ "style": "off", "opacity": 45, "radius": 3 });
+        put(&mut part, "opacity", json!(60)).unwrap();
+        put(&mut part, "", json!({ "style": "dock", "radius": 0 })).unwrap();
+        assert_eq!(part, json!({ "style": "dock", "opacity": 60, "radius": 0 }));
+        assert!(put(&mut part, "new", json!(1)).is_err() && put(&mut part, "", json!(1)).is_err());
+        // Objects are values too, like those of a widget.
+        put(&mut part, "style", json!({ "on": true })).unwrap();
+        assert_eq!(part["style"]["on"], true);
+        assert!(DEFAULTS["look"]["accent"].is_string());
+    }
 }
