@@ -603,7 +603,7 @@ impl Tiler {
         let mut go = Vec::new();
         for (w, want) in self.goals(screens) {
             let h = HWND(w as _);
-            if self.held == Some(w) || genie::moving(w) || unsafe { IsZoomed(h) }.as_bool() && self.told.contains_key(&w) {
+            if self.held == Some(w) || genie::moving(w) || unsafe { IsZoomed(h) }.as_bool() {
                 continue;
             }
             let Some((seen, all)) = frame(h) else { continue };
@@ -621,8 +621,12 @@ impl Tiler {
                 // It has its own mind, or was on its way to another monitor
                 // and changed its size for that.
                 Some((old, times)) if *old == to => {
-                    *times += 1;
-                    if *times <= 2 {
+                    let close = (all.left - to.left).abs() <= 4
+                        && (all.top - to.top).abs() <= 4
+                        && (all.right - to.right).abs() <= 4
+                        && (all.bottom - to.bottom).abs() <= 4;
+                    if !close && *times < 2 {
+                        *times += 1;
                         let _ = unsafe { SetWindowPos(h, None, to.left, to.top, to.right - to.left, to.bottom - to.top, genie::QUIET) };
                     }
                 }
