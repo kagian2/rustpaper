@@ -560,16 +560,36 @@ impl Tiler {
     fn put_in(&mut self, s: &Screen, w: isize, at: Option<isize>, side: Option<Way>) {
         let h = HWND(w as _);
         let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        if unsafe { GetWindowPlacement(h, &mut p) }.is_ok() {
-            self.before.entry(w).or_insert(p);
-            if p.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
-                // Filling the screen it would only cover the others.
-                p.showCmd = SW_SHOWNOACTIVATE.0 as u32;
-                p.flags = WPF_ASYNCWINDOWPLACEMENT;
-                let _ = unsafe { SetWindowPlacement(h, &p) };
+        let existing = self.trees.get(&s.place).cloned();
+        let alone_flush = existing.is_none() && self.config.edge == 0;
+        let unmax = |before: &mut HashMap<isize, WINDOWPLACEMENT>, w: isize| {
+            let h = HWND(w as _);
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if unsafe { GetWindowPlacement(h, &mut p) }.is_ok() {
+                before.entry(w).or_insert(p);
+                if p.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
+                    // Filling the screen it would only cover the others.
+                    p.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+                    p.flags = WPF_ASYNCWINDOWPLACEMENT;
+                    let _ = unsafe { SetWindowPlacement(h, &p) };
+                }
+            }
+        };
+        if let Some(tree) = &existing {
+            let mut others = Vec::new();
+            tree.windows(&mut others);
+            for other in others {
+                unmax(&mut self.before, other);
             }
         }
-        let new = self.with(s, self.trees.get(&s.place).cloned(), w, at, side);
+        if alone_flush {
+            if unsafe { GetWindowPlacement(h, &mut p) }.is_ok() {
+                self.before.entry(w).or_insert(p);
+            }
+        } else {
+            unmax(&mut self.before, w);
+        }
+        let new = self.with(s, existing, w, at, side);
         let mut order = Vec::new();
         new.windows(&mut order);
         self.shaped.insert(s.place.clone(), (self.config.layout, s.room.w() >= s.room.h(), order.len()));
