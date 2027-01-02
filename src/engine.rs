@@ -26,7 +26,7 @@ use crate::{
     render::{self, Frame, Wallpaper, web::Browser},
     saver, shop,
     source::{self, Media},
-    lights, shell,
+    curtain, folders, fonts, handy, pack, tint, lights, menu, mini, notes, shell, spaces,
     thumbs::{self, Size},
     times, ui, update, wallrules, widgets,
 };
@@ -42,6 +42,15 @@ const PATIENCE: Duration = Duration::from_millis(1200);
 const SLIVER: f64 = 0.004;
 /// How long the screensaver takes to come.
 const FADE: Duration = Duration::from_millis(1200);
+
+/// All icons of programs have to be read again.
+fn redress() {
+    switcher::fresh();
+    quick::fresh();
+    wheel::fresh();
+    menu::fresh();
+    dock::dyed();
+}
 
 /// The wallpaper on its way out.
 struct Leaving {
@@ -107,6 +116,8 @@ struct Cover {
     seen: Option<Instant>,
     /// Monitors came or went.
     stale: bool,
+    /// The lock screen, and not only the screensaver.
+    curtain: bool,
 }
 
 impl Screen {
@@ -364,6 +375,10 @@ pub fn run(config: Config) -> Result<()> {
     let result = e.main_loop();
     start::leave();
     dock::leave();
+    spaces::leave();
+    notes::leave();
+    mini::leave();
+    handy::leave();
     tile::stop();
     scratch::leave();
     shell::leave();
@@ -497,6 +512,11 @@ impl Engine {
 
     /// Check what is visible and decide what each screen may do.
     fn look(&mut self) {
+        // Wallpapers that nobody sees do not draw, and would not notice.
+        if self.gpu.lost() {
+            log::warn!("GPU was reset; starting over");
+            self.reset_gpu();
+        }
         // Explorer restarted and took our windows with it.
         if self.desktop.is_none_or(|d| !d.alive()) {
             self.screens.clear();
@@ -653,21 +673,28 @@ impl Engine {
             saver::look();
             return;
         }
-        let c = &self.config.saver;
-        if !c.on || self.locked || self.display_off {
+        let (c, curtain) = (&self.config.saver, &self.config.curtain);
+        // Whichever is first; both at once make no sense.
+        let locks = curtain.on && (!c.on || curtain.minutes <= c.minutes);
+        let (on, minutes) = if locks { (true, curtain.minutes) } else { (c.on, c.minutes) };
+        if !on || self.locked || self.display_off {
             self.idle = Default::default();
             return;
         }
         let ours = self.config.wallpaper.volume > 0 && self.screens.iter().any(|s| s.has_sound);
-        if self.idle.due(saver::clock(), c.minutes, || saver::signs(fullscreen, ours)) {
-            self.cover(false);
+        if self.idle.due(saver::clock(), minutes, || saver::signs(fullscreen, ours)) {
+            self.cover(false, locks);
         }
     }
 
     /// Begin the screensaver.
-    fn cover(&mut self, by_hand: bool) {
+    fn cover(&mut self, by_hand: bool, curtain: bool) {
         let Some(desktop) = self.desktop.filter(|_| self.saver.is_none() && !self.locked && !self.display_off) else { return };
         let mut show = saver::Show::new(by_hand);
+        show.at_once = curtain;
+        if curtain {
+            curtain::show(&self.config.curtain);
+        }
         let wanted = self.wanted();
         let mut quiet = self.config.clone();
         quiet.wallpaper.volume = 0;
@@ -706,8 +733,8 @@ impl Engine {
         }
         screens.iter().for_each(|s| saver::raise(s.frame));
         show.front(screens.first().map(|s| s.frame));
-        log::info!("the screensaver begins");
-        self.saver = Some(Cover { screens, show, seen: None, stale: false });
+        log::info!("the {} begins", if curtain { "lock screen" } else { "screensaver" });
+        self.saver = Some(Cover { screens, show, seen: None, stale: false, curtain });
     }
 
     /// Fade the screensaver in, and end it when somebody is back.
@@ -716,8 +743,8 @@ impl Engine {
         if self.locked {
             return self.wake();
         }
-        if c.show.locking() || c.show.ended() {
-            if c.show.lock(self.config.saver.lock) {
+        if c.show.locking() || c.show.ended() || c.stale && c.curtain && !self.display_off {
+            if c.show.lock(self.config.saver.lock || c.curtain) {
                 self.wake();
             }
             return;
@@ -748,6 +775,7 @@ impl Engine {
     /// End the screensaver.
     fn wake(&mut self) {
         saver::leave();
+        curtain::hide();
         self.saver = None;
         // The wallpapers go on at once, and not at the next look around.
         cmd::send(Cmd::Look);
@@ -866,6 +894,8 @@ impl Engine {
             windows: w.clone(),
             glass: self.config.glass.clone(),
             rules: self.config.rules.clone(),
+            looks: self.config.looks.clone(),
+            tones: crate::theme::tones(),
             color: self.color.as_ref().and_then(|c| c.1),
             picture: self.still.clone(),
         });
@@ -1003,12 +1033,24 @@ impl Engine {
     fn paint(&self) {
         if theme::paint(&self.config.look, self.color.as_ref().and_then(|c| c.1)) {
             dock::dyed();
+            if pack::dyed() {
+                redress();
+            }
         }
+        let worn = crate::skins::wear(&self.config.looks, "Discord.exe");
+        tint::configure(&config::Tint { discord: self.config.tint.discord || worn.is_some(), ..self.config.tint.clone() }, worn);
     }
 
     /// Tell the other parts of the program about their settings.
     fn share(&self) {
+        if pack::configure(&self.config.icons) {
+            redress();
+        }
+        if fonts::configure(&self.config.look.font) {
+            dock::dyed();
+        }
         self.paint();
+        folders::configure(&self.config.folders);
         // A part that is off leaves its keys to others.
         let mut keys = self.config.keys.clone();
         if !self.config.board.on {
@@ -1037,6 +1079,10 @@ impl Engine {
         genie::configure(self.config.windows.curve);
         scratch::configure(&self.config.scratch, self.config.windows.speed);
         tile::configure(&self.config.tiling, self.config.windows.speed);
+        spaces::configure(&self.config.spaces, self.config.windows.speed);
+        notes::configure(&self.config.notes);
+        menu::configure(&self.config.menu);
+        handy::configure(&self.config.handy);
         overview::configure(self.config.overview.on);
         quick::configure(self.config.dock.quick);
         let pins = [&self.config.dock.pins, &self.config.start.pins].into_iter().find(|p| !p.is_empty()).cloned().unwrap_or_default();
@@ -1202,6 +1248,7 @@ impl Engine {
             Cmd::Extras(false) => extras::stop(),
             Cmd::Download(true) => library::download(),
             Cmd::Download(false) => library::stop(),
+            Cmd::More => library::more(),
             Cmd::Downloaded(files) => {
                 let lib = &mut self.config.wallpaper.library;
                 lib.extend(files.into_iter().filter(|f| !lib.contains(f)).collect::<Vec<_>>());
@@ -1311,7 +1358,7 @@ impl Engine {
                 let shown = self.monitors.iter().find(|m| m.primary).map(|m| self.config.source_for(&m.id).to_string()).unwrap_or_default();
                 let config = self.config.clone();
                 // A large wallpaper takes a while.
-                std::thread::spawn(move || {
+                crate::load::spawn(move || {
                     let to = std::path::PathBuf::from(to);
                     let title = name.unwrap_or_else(|| to.file_stem().unwrap_or_default().to_string_lossy().into_owned());
                     cmd::send(Cmd::Notice(match setup::export(&config, &title, &look, &shown, &to) {
@@ -1333,7 +1380,25 @@ impl Engine {
                 self.profile(&name, Keep::Use);
                 self.notice = format!("{name} is in use. How it was before is saved under Setups.");
             }
-            Cmd::Saver => self.cover(true),
+            Cmd::Icon { app, file } => {
+                self.config.icons.own.insert(app, file);
+                self.save();
+                self.share();
+            }
+            Cmd::Folder { path, look } => {
+                self.config.folders.own.insert(path, look);
+                self.save();
+                self.share();
+            }
+            Cmd::Saver => self.cover(true, false),
+            Cmd::Load => crate::load::report(),
+            Cmd::Curtain => {
+                self.cover(true, true);
+                // Whatever is there instead, it has to lock.
+                if !self.locked && !self.saver.as_ref().is_some_and(|c| c.curtain) {
+                    let _ = unsafe { windows::Win32::System::Shutdown::LockWorkStation() };
+                }
+            }
             Cmd::Pick(at) => match self.deck(at) {
                 Some(d) => picker::show(d),
                 None => picker::cancel(),
@@ -1498,8 +1563,8 @@ impl Engine {
             thumbs::lookup(&s.source, &item, size, &mut thumbs)
         };
         let glass = self.config.look.theme == Theme::Glass;
-        let download = library::progress();
-        let coming = download.running;
+        let [download, more] = library::progress();
+        let coming = download.running || more.running;
         let screens: Vec<_> = self
             .screens
             .iter()
@@ -1535,7 +1600,18 @@ impl Engine {
                 "library": library,
                 "monitors": self.monitors.iter().map(|m| m.id.as_str()).collect::<Vec<_>>(),
                 "download": download,
+                "more": more,
+                "overlay": crate::hud::status(),
                 "extras": extras::progress(),
+                "notes": notes::problem(),
+                "menu": menu::problem(),
+                "menu_first": menu::FIRST.map(|f| [f, crate::deeds::find(f).map_or("", |d| d.name)]),
+                "classic": handy::classic(),
+                "awake": handy::awake(),
+                "packs": pack::list(),
+                "tint": tint::report(),
+                "fonts": fonts::report(&self.config.look),
+                "folders": folders::report(&self.config.folders),
                 "config": self.config,
                 "paused": self.paused,
                 "autostart": platform::autostart(),
@@ -1551,6 +1627,7 @@ impl Engine {
                 "running": apps::running(),
                 "deeds": crate::deeds::list(),
                 "programs": crate::deeds::programs(),
+                "program_files": crate::deeds::files(),
                 "wheel": wheel::shown(),
                 "sounds": board::list(),
                 "outs": board::outs(),
@@ -1645,5 +1722,9 @@ mod tests {
         put(&mut part, "style", json!({ "on": true })).unwrap();
         assert_eq!(part["style"]["on"], true);
         assert!(DEFAULTS["look"]["accent"].is_string());
+        // For looking at the settings page without the program.
+        if let Ok(to) = std::env::var("RP_SHOTS") {
+            std::fs::write(std::path::Path::new(&to).join("defaults.json"), DEFAULTS.to_string()).unwrap();
+        }
     }
 }

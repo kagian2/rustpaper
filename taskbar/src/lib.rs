@@ -9,6 +9,10 @@
 //! This code runs in Explorer, so it never unwraps and gives up quietly.
 
 mod bar;
+mod files;
+mod pane;
+mod lift;
+mod skin;
 mod xaml;
 
 use std::{
@@ -26,7 +30,8 @@ use windows::Win32::{
     System::{
         Com::*, DataExchange::COPYDATASTRUCT, LibraryLoader::*, Ole::{IObjectWithSite, IObjectWithSite_Impl},
     },
-    UI::WindowsAndMessaging::*,
+    Graphics::Gdi::ClientToScreen,
+    UI::{Controls::*, WindowsAndMessaging::*},
 };
 use windows_core::{BOOL, BSTR, GUID, HRESULT, HSTRING, IInspectable, IUnknown, Interface, PCSTR, PCWSTR, Ref, implement, w};
 use xaml::*;
@@ -34,7 +39,7 @@ use xaml::*;
 const CLASS: GUID = GUID::from_u128(0x7d1c9a52_4f0e_4b7b_9b0e_5f2a6c1d8e24);
 /// Raise the number with every change to this library: Explorer keeps the old
 /// one until it restarts, and the new one works beside it.
-const WINDOW: PCWSTR = w!("RustPaperTaskbar24");
+const WINDOW: PCWSTR = w!("RustPaperTaskbar27");
 
 /// Properties changed by the last style, and the first refusal: step and code.
 static DONE: AtomicU64 = AtomicU64::new(0);
@@ -61,7 +66,7 @@ pub unsafe extern "system" fn enter(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
     unsafe {
         if code >= 0 && lp.0 != 0 {
             let m = &*(lp.0 as *const CWPSTRUCT);
-            if m.message == RegisterWindowMessageW(w!("RustPaperTaskbarEnter24")) && !ENTERED.swap(true, SeqCst) {
+            if m.message == RegisterWindowMessageW(w!("RustPaperTaskbarEnter27")) && !ENTERED.swap(true, SeqCst) {
                 std::thread::spawn(|| {
                     if connect().is_none() {
                         ENTERED.store(false, SeqCst);
@@ -70,6 +75,71 @@ pub unsafe extern "system" fn enter(code: i32, wp: WPARAM, lp: LPARAM) -> LRESUL
             }
         }
         CallNextHookEx(None, code, wp, lp)
+    }
+}
+
+/// The hook RustPaper sets on the threads of the desktop and of open folders
+/// for as long as it shows menus of its own there.
+///
+/// # Safety
+/// Called by Windows with the arguments of a `WH_GETMESSAGE` hook.
+#[unsafe(no_mangle)]
+pub unsafe extern "system" fn desk(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    unsafe {
+        if code == 0 && wp.0 == PM_REMOVE.0 as usize && lp.0 != 0 {
+            let m = &mut *(lp.0 as *mut MSG);
+            if matches!(m.message, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP) && right(m) {
+                m.message = WM_NULL;
+            } else if (matches!(m.message, WM_RBUTTONDOWN | WM_RBUTTONDBLCLK | WM_RBUTTONUP | WM_KEYDOWN) || m.message == files::word()) && files::message(m) {
+                m.message = WM_NULL;
+            }
+        }
+        CallNextHookEx(None, code, wp, lp)
+    }
+}
+
+/// Whether this right click is for RustPaper.
+unsafe fn right(m: &MSG) -> bool {
+    static OURS: AtomicBool = AtomicBool::new(false);
+    unsafe {
+        if m.message == WM_RBUTTONUP {
+            if !OURS.swap(false, SeqCst) {
+                return false;
+            }
+            if let Ok(w) = FindWindowW(w!("RustPaperMenu"), None) {
+                let mut p = POINT { x: (m.lParam.0 & 0xffff) as i16 as i32, y: (m.lParam.0 >> 16 & 0xffff) as i16 as i32 };
+                let _ = ClientToScreen(m.hwnd, &mut p);
+                let _ = AllowSetForegroundWindow(ASFW_ANY);
+                let _ = PostMessageW(Some(w), WM_APP + 1, WPARAM(0), LPARAM((p.y as isize) << 16 | (p.x as isize & 0xffff)));
+            }
+            return true;
+        }
+        let shift = m.wParam.0 & 4 != 0;
+        let ours = !shift && FindWindowW(w!("RustPaperMenu"), None).is_ok_and(|w| !GetPropW(w, w!("desk")).is_invalid()) && empty(m);
+        OURS.store(ours, SeqCst);
+        ours
+    }
+}
+
+/// Nothing is at that place of the desktop.
+unsafe fn empty(m: &MSG) -> bool {
+    unsafe {
+        let mut name = [0u16; 32];
+        let n = GetClassNameW(m.hwnd, &mut name) as usize;
+        match String::from_utf16_lossy(&name[..n]).as_str() {
+            "SHELLDLL_DefView" => true,
+            "SysListView32" => {
+                let mut hit = LVHITTESTINFO { pt: POINT { x: (m.lParam.0 & 0xffff) as i16 as i32, y: (m.lParam.0 >> 16 & 0xffff) as i16 as i32 }, ..Default::default() };
+                let i = SendMessageW(m.hwnd, LVM_HITTEST, None, Some(LPARAM(&mut hit as *mut _ as isize))).0;
+                if i < 0 {
+                    // As Explorer does it: nothing is chosen any more.
+                    let none = LVITEMW { stateMask: LVIS_SELECTED, ..Default::default() };
+                    SendMessageW(m.hwnd, LVM_SETITEMSTATE, Some(WPARAM(usize::MAX)), Some(LPARAM(&none as *const _ as isize)));
+                }
+                i < 0
+            }
+            _ => false,
+        }
     }
 }
 
@@ -106,14 +176,14 @@ fn connect() -> Option<()> {
 }
 
 #[implement(IClassFactory)]
-struct Factory;
+struct Factory(bool);
 
 impl IClassFactory_Impl for Factory_Impl {
     fn CreateInstance(&self, outer: Ref<IUnknown>, iid: *const GUID, out: *mut *mut c_void) -> windows_core::Result<()> {
         if !outer.is_null() {
             return Err(CLASS_E_NOAGGREGATION.into());
         }
-        let site: IObjectWithSite = Site.into();
+        let site: IObjectWithSite = if self.0 { skin::Site.into() } else { Site.into() };
         unsafe { site.query(iid, out).ok() }
     }
 
@@ -130,10 +200,10 @@ pub unsafe extern "system" fn DllGetClassObject(class: *const GUID, iid: *const 
         if class.is_null() || iid.is_null() || out.is_null() {
             return E_POINTER;
         }
-        if *class != CLASS {
+        if *class != CLASS && *class != skin::CLASS {
             return CLASS_E_CLASSNOTAVAILABLE;
         }
-        let f: IClassFactory = Factory.into();
+        let f: IClassFactory = Factory(*class == skin::CLASS).into();
         f.query(iid, out)
     }
 }

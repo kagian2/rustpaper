@@ -155,7 +155,7 @@ impl Mpv {
             return Err(e);
         }
         let (orders, inbox) = channel();
-        std::thread::spawn(move || deliver(&pipe, inbox));
+        crate::load::spawn(move || deliver(&pipe, inbox));
         Ok(Self { child, orders, fps: 0 })
     }
 
@@ -282,7 +282,7 @@ impl Clip {
 
 fn fetch() -> Player {
     let (tx, rx) = channel();
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         let _ = tx.send(get());
         cmd::send(Cmd::Report);
     });

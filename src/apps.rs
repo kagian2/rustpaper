@@ -17,7 +17,7 @@ use windows::{
     Management::Deployment::PackageManager,
     Win32::{
         Foundation::ERROR_SUCCESS,
-        Storage::EnhancedStorage::PKEY_FileDescription,
+        Storage::EnhancedStorage::{PKEY_FileDescription, PKEY_Link_Arguments, PKEY_Link_TargetParsingPath},
         System::{Com::*, Registry::*},
         UI::{Shell::{IShellItem2, SHCreateItemFromParsingName, ShellExecuteW}, WindowsAndMessaging::SW_SHOWNORMAL},
     },
@@ -66,7 +66,7 @@ pub fn installed() -> Option<Vec<App>> {
     static LOOKING: AtomicBool = AtomicBool::new(false);
     let found = FOUND.lock().unwrap();
     if found.1.is_none_or(|t| t.elapsed() > Duration::from_secs(5)) && !LOOKING.swap(true, SeqCst) {
-        std::thread::spawn(|| {
+        crate::load::spawn(|| {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
@@ -98,7 +98,7 @@ pub fn running() -> Vec<Running> {
     let now = NOW.lock().unwrap();
     if now.1.is_none_or(|t| t.elapsed() > Duration::from_secs(4)) && !LOOKING.swap(true, SeqCst) {
         let before = now.0.clone();
-        std::thread::spawn(move || {
+        crate::load::spawn(move || {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
@@ -128,6 +128,49 @@ fn windowed(before: &[Running]) -> Vec<Running> {
     }
     all.sort_by_cached_key(|r| r.name.to_lowercase());
     all
+}
+
+/// The file name of what an entry of the Start menu starts, like `game.exe`.
+pub fn file(id: &str) -> Option<String> {
+    let bare = id.trim_start_matches("shell:AppsFolder\\");
+    if let Some((family, app)) = bare.split_once('!') {
+        let all = PackageManager::new().ok()?.FindPackagesByUserSecurityIdPackageFamilyName(&HSTRING::new(), &HSTRING::from(family)).ok()?;
+        let dir = all.into_iter().next()?.InstalledPath().ok()?;
+        return started(&std::fs::read_to_string(Path::new(&dir.to_string()).join("AppxManifest.xml")).ok()?, app);
+    }
+    unsafe {
+        let item: IShellItem2 = SHCreateItemFromParsingName(&HSTRING::from(id), None).ok()?;
+        let text = |key| {
+            let t = item.GetString(key).ok()?;
+            let s = t.to_string().ok();
+            CoTaskMemFree(Some(t.0 as _));
+            s
+        };
+        target(&text(&PKEY_Link_TargetParsingPath)?, &text(&PKEY_Link_Arguments).unwrap_or_default())
+    }
+}
+
+/// The program behind a shortcut. Some start themselves through a helper that
+/// looks for updates first.
+fn target(path: &str, args: &str) -> Option<String> {
+    let name = path.rsplit(['\\', '/']).next()?;
+    let real = args.split_once("--processStart").map(|a| {
+        let rest = a.1.trim_start_matches(['=', ' ']);
+        rest.strip_prefix('"').map_or_else(|| rest.split(' ').next(), |r| r.split('"').next()).unwrap_or_default()
+    });
+    let name = real.filter(|r| !r.is_empty()).unwrap_or(name);
+    name.to_ascii_lowercase().ends_with(".exe").then(|| name.to_string())
+}
+
+/// The file an app of a Store package starts, from its manifest.
+fn started(manifest: &str, app: &str) -> Option<String> {
+    let word = |tag: &str, name: &str| {
+        let at = tag.find(&format!(" {name}=\""))? + name.len() + 3;
+        tag.get(at..)?.split('"').next().map(String::from)
+    };
+    let flat = manifest.replace(['\r', '\n', '\t'], " ");
+    let tag = flat.split("<Application ").skip(1).map(|t| format!(" {}", t.split('>').next().unwrap_or_default())).find(|t| word(t, "Id").is_some_and(|i| i == app))?;
+    target(&word(&tag, "Executable")?, "")
 }
 
 /// What a program calls itself.
@@ -210,7 +253,8 @@ fn split(command: &str) -> Option<(&str, &str)> {
     Some((command[..end].trim(), command.get(end..)?.trim()))
 }
 
-fn open(what: &str, with: &str) -> Result<()> {
+/// Like a double click.
+pub fn open(what: &str, with: &str) -> Result<()> {
     if crate::admin::on() {
         return crate::admin::start_normal(what, with, "", "open");
     }
@@ -223,7 +267,7 @@ fn open(what: &str, with: &str) -> Result<()> {
 /// not know how, Windows shows its own list.
 pub fn remove(name: &str, id: &str) {
     let (name, id) = (name.to_string(), id.to_string());
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -266,7 +310,7 @@ pub fn uninstall(id: &str, ours: Vec<String>) {
     let app = FOUND.lock().unwrap().0.iter().find(|a| a.id == id).cloned();
     let Some(app) = app else { return };
     ASKED.lock().unwrap().push(app.id);
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }
@@ -351,6 +395,27 @@ pub fn translucent_runs() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn finds_the_file_behind_an_entry() {
+        assert_eq!(target(r"C:\Apps\Discord\Update.exe", "--processStart Discord.exe").as_deref(), Some("Discord.exe"));
+        assert_eq!(target(r"C:\Apps\x\Update.exe", "--processStart=\"My App.exe\"").as_deref(), Some("My App.exe"));
+        assert_eq!((target(r"C:\a b\Game.EXE", "").as_deref(), target(r"C:\help.chm", "")), (Some("Game.EXE"), None));
+        let m = "<Applications><Application Id=\"One\" Executable=\"a.exe\"/><Application\r\n Id=\"App\"\r\n Executable=\"Notepad\\Notepad.exe\" EntryPoint=\"x\">";
+        assert_eq!((started(m, "App").as_deref(), started(m, "One").as_deref(), started(m, "Two")), (Some("Notepad.exe"), Some("a.exe"), None));
+    }
+
+    /// `cargo test what_programs_start -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn what_programs_start() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        let began = Instant::now();
+        let all = icons::programs().unwrap();
+        let known: Vec<_> = all.iter().map(|(n, id)| (n, file(id))).collect();
+        println!("{} of {} in {:?}", known.iter().filter(|k| k.1.is_some()).count(), known.len(), began.elapsed());
+        known.iter().filter(|k| k.1.is_none() || ["Discord", "Notepad", "Settings", "Calculator"].contains(&k.0.as_str())).for_each(|k| println!("{k:?}"));
+    }
 
     #[test]
     fn finds_the_right_uninstaller() {

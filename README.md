@@ -57,6 +57,7 @@ The wallpapers come from [MotionBGs](https://motionbgs.com). Your PC downloads t
 - **Browse MotionBGs** opens the site in a small window: thousands of anime, game, car and samurai loops. Use the site's own download button and the wallpaper lands in your library.
 - **The first ten** arrive by themselves when you start RustPaper for the first time (270 MB).
 - **Download library** adds the rest of a list of 150 (3.8 GB), all 4K: anime girls, anime, games, cars and samurai.
+- **Optional library download** adds 1,000 more in 4K (27 GB): games, anime, superheroes, cars, cyberpunk, samurai and landscapes. You can stop it and go on later.
 - **Interactive wallpapers** adds the ones people know from Lively: fluids, rain, snow, matrix rain, music visualizers and more (70 MB). Each has its own settings.
 - **Bring a picture to life** gives any picture depth with the mouse, a slow camera, rain, snow, fog, glow and glowing dust, each with a slider.
 - **Import from other apps** finds installed Lively and Wallpaper Engine wallpapers. Files stay where they are.
@@ -66,7 +67,7 @@ The wallpapers come from [MotionBGs](https://motionbgs.com). Your PC downloads t
 - **Hold Alt and scroll on the desktop** to open the picker. Scroll to a wallpaper and let go of Alt to use it; right-click to cancel. The key, card size, slant and darkness are yours to change.
 - **Playlists.** Put wallpapers in named lists, play one, or have a list start at a set time of day, on certain days only, or with sunrise and sunset. For the sun, type in where you are; that stays on your PC.
 - **A wallpaper for a program.** While a game or app runs, show its own wallpaper or pause all of them. Afterwards everything is as you had it.
-- **The island** sits at the top of your main monitor with the clock, the date and what is playing. Rest the cursor on it for the cover, progress and controls. It works with every player that shows up in Windows' own media controls, stays out of the way of windows and fullscreen games, and can be resized, faded or turned off.
+- **The island** sits at the top of your main monitor with the clock, the date and what is playing. Rest the cursor on it for the cover, progress and controls. It works with every player that shows up in Windows' own media controls, stays out of the way of windows and fullscreen games, and can be resized, faded or turned off. It also shows what goes on: downloads in your browser and on Steam, calls, recordings with OBS, and the battery of Bluetooth headsets. When a download is done or a headset connects it grows for a moment to say so.
 - **Shortcuts** for the picker, next, previous, pause, mute and favorite: Ctrl+Win+Alt with W, Right, Left, P, U and F, until you choose your own.
 
 ## The rest of the desktop
@@ -75,9 +76,24 @@ All of this is off until you turn it on, and turning it off brings back what you
 
 - **Taskbar**: clear, blurred, tinted or liquid glass, with a color you choose or one from the wallpaper. It is RustPaper's own, from edge to edge, with the same menus, window previews, calendar and volume mixer as the dock. You choose how tall it is, how large its icons are, and whether it is always there, hides behind windows or waits for the mouse at the edge. It can also show the song that is playing: click to pause, scroll for the next one.
 - **Dock**, instead of the taskbar: a pill in the middle that is just as wide as its large icons, which grow under the mouse. Tray icons, network, sound and the time have a small pill of their own. It starts with the programs you pinned in Windows. Rest on one to see its windows, on a window to see it in full, and click to open or close it. Drag to reorder, middle click for another window, right click for the rest, such as ending it or Task Manager. The clock opens a calendar, the sound symbol the volume of each app, and scrolling on an app changes only its volume. It hides until the mouse reaches the edge, or until nothing covers it.
-- **App windows**: colored borders, colored or glass title bars, corner shape and see-through windows that are not in use. Windows shrink or pour into the taskbar when minimized, at the full refresh rate of the screen. File Explorer can be see-through. Programs that run as administrator keep the animations of Windows.
+- **App windows**: colored borders, colored or glass title bars, corner shape and see-through windows that are not in use. Windows grow, rise or fade in when they open and close, and shrink or pour into the taskbar when minimized, at the full refresh rate of the screen. File Explorer can be see-through. Programs that run as administrator keep the animations of Windows.
 - **Alt+Tab**: live pictures of all windows in one panel on the main monitor, the last used first, also above borderless games. Tab and the arrow keys choose, a click goes straight to a window, and its cross or Delete closes it. A short tap switches at once.
 - **Window tiling**: windows share the screen side by side with a gap between them, and slide to their new place when one opens, closes or moves. Win+Arrows goes to the window there, Win+Shift+Arrows moves it, Win+Alt+Arrows makes it larger or smaller, Win+T lets it float, and Win+Y turns tiling on or off for that monitor. Drop a window on another to split that one. Dialogs, small windows and games are left alone.
+- **Workspaces**: up to nine sets of windows on each monitor, and each monitor changes on its own. Win and a number goes there, with Shift the window goes there, and Win+Ctrl+Left or Right goes to the next one. They work with tiling.
+- **Notifications** of all apps in the look of RustPaper, in the corner you choose. Click one to open what it is about, right click to remove it. They have no buttons and no replies. Do not disturb works as before, and what you missed waits in the list of Windows.
+- **Right-click menus**: a right click on the empty desktop opens a menu of your own with apps, folders and actions. Files and folders get one in the same look, with everything your programs add to it and without "Show more options". Shift and a right click opens the one of Windows.
+- **Icons**: all apps in one shape, one color or your accent color, a pack of pictures, or your own picture for a single app. They show in the dock, the Start menu, the app wheel, Alt+Tab and the menus. Icons on the desktop stay as they are.
+- **App looks**: give File Explorer, Task Manager, Windows Settings, Notepad, Calculator and Discord a theme, each its own. The apps draw it themselves: RustPaper changes the colors, corners and bars inside them, so icons keep their colors, text stays sharp and moving a window costs nothing extra. Choose a theme, an accent, how round corners are and how much shows through, and what only that app has, like an Explorer toolbar in the middle without words, Settings without tips, or round keys in Calculator. Discord needs Vencord and builds on [Midnight](https://github.com/refact0r/midnight-discord) by refact0r; server icons stay as they are. Uncheck an app, or quit RustPaper, and it looks as before. Right click an app in the dock to get there. In Explorer, address, search and tools can share one line, or the toolbar can go.
+- **Folders**: every folder in the accent color or one you choose, in five styles, and a color or picture of its own for single ones. Explorer can also put its rows closer together and leave out Home and Gallery.
+- **Same colors elsewhere**: Windows Terminal and Visual Studio Code take the colors of your theme, and get theirs back when you turn it off. Discord and Spotify can too, but only with the unofficial mods Vencord or BetterDiscord and Spicetify. Those can break with any update, and Discord forbids them.
+- **Fonts**: one for RustPaper, and one for Windows. The second needs administrator rights and shows after you sign in again.
+- **Lock screen**: your wallpaper with the time, the date and the song, on Ctrl+Win+Alt+L or after some minutes. The first key or movement locks the PC, and Windows asks for your PIN as always. Win+L still goes straight to the one of Windows.
+- **Look into files**: press Space on a file in a folder or on the desktop for a large look at it, with the arrow keys for the next one. Pictures, films, music, PDF, text, code and folders, without opening a program.
+- **Paste as a file**: Ctrl + V in a folder turns a copied picture or text into a file, and its name can be typed at once.
+- **Reopen what was closed**: Ctrl + Shift + T in a folder, or Ctrl + Win + Alt + Z anywhere, brings back the last closed folder, tab or app.
+- **Who is using this?** in the right-click menu of a file names the programs that keep Windows from deleting it, and closes them.
+- **Fix what you typed**: Ctrl + Win + Alt + G puts right a text typed with Caps Lock on or with the keyboard of another language.
+- **Handy things**: copy a color from the screen, a small live view of any window, paste only the text, keep the PC awake, a sign for Caps Lock, a restart of Explorer from the app wheel, and the keyboard for the window under the mouse.
 - **Overview** on Win+Tab: every window of every monitor spread out, live. Click one to go to it, middle click to close it.
 - **Drag from anywhere**: hold a key and drag any part of a window to move it, or drag with the right button to change its size.
 - **Clipboard history** on Win+V or in the Start menu: the text, pictures and files you copied, with search. It stays in memory on this PC, is never saved, and skips what password managers mark as secret.
@@ -86,6 +102,7 @@ All of this is off until you turn it on, and turning it off brings back what you
 - **Instant replay**: a key saves the last moments of a game as a video, with its sound. The graphics card's own encoder does the work, the recording waits in memory, and nothing is written until you ask.
 - **Soundboard**: short sounds on a panel, on the app wheel or on keys of their own. For friends in voice chat it needs a virtual cable that you install yourself.
 - **Game stats**: how long you play, by day and by game, in one file on this PC.
+- **Game overlay**: FPS, temperatures and load over your games, with [Simple Overlay](https://github.com/kagian2/simple-overlay). One button downloads it, checks it and sets it up; then you show or hide it from the settings or the app wheel. It is a separate program with its own administrator prompt and sensor driver.
 - **Lyrics** in the island or on the wallpaper, line by line. Off at first, because it sends the name and artist of each song to [lrclib.net](https://lrclib.net).
 - **Plugins**: widgets and wheel actions as small web pages. Each sees only its own folder, and the sites and facts you agreed to. *Make an example* in the settings writes one to start from.
 - **Setup files**: a whole look with its colors and wallpaper as one file for somebody else. They hold pictures and videos, never programs.
@@ -136,6 +153,9 @@ rustpaper start | overview | clipboard | saver
 rustpaper profile <name> | save <name> | drop <name>
 rustpaper tile left | right | up | down [move | size]
 rustpaper tile float | monitor
+rustpaper space <n> | next | previous [move]
+rustpaper fix | reopen
+rustpaper lock | color | mini | awake | explorer
 rustpaper snapshot <shader> <out.png>
 ```
 
@@ -167,7 +187,7 @@ RustPaper looks for a new version on GitHub every six hours, checks the download
 
 If you turned on **Run RustPaper as administrator** or the helper, turn it off first. Then remove RustPaper in Windows' settings under **Apps**; it asks whether your settings and downloaded wallpapers should go too.
 
-With the zip: turn off **Start with Windows** and whatever you changed under **Desktop**, quit RustPaper, and delete the program and those two folders.
+With the zip: turn off **Start with Windows** and whatever you changed under **Desktop**, quit RustPaper, run `rustpaper tidy`, which takes its colors out of other programs and gives Windows its font and folders back, and delete the program and those two folders.
 
 ## Building
 
@@ -176,7 +196,7 @@ cargo build --release --workspace
 cargo test --workspace
 ```
 
-`src/engine.rs` is the render loop, `src/governor.rs` decides who may draw, `src/render/` has one file per kind of wallpaper, and `src/platform/desktop.rs` gets windows behind the icons. `src/shell.rs` looks after windows and colors, `src/genie.rs` animates them, `src/glass.rs` makes the glass, `src/switcher.rs`, `src/start.rs`, `src/dock.rs` and `src/strip.rs` are Alt+Tab, the Start menu, the dock and the song on the taskbar, `src/tray.rs` collects the tray icons for the dock, `src/crisp.rs` makes sharp icons for the normal taskbar, `src/wallrules.rs`, `src/times.rs`, `src/profiles.rs`, `src/parallax.rs`, `src/click.rs` and `src/saver.rs` are wallpapers for programs, the schedule and the sun, saved looks, movement with the mouse, clicks in web wallpapers and the screensaver, `src/tile.rs`, `src/overview.rs`, `src/grab.rs`, `src/clips.rs` and `src/mixer.rs` are tiling, the overview, dragging from anywhere, the clipboard history and the volume of each app, `src/tap.rs` listens for their keys, `taskbar/` is the library that runs in Explorer, and `setup/` is the installer.
+`src/engine.rs` is the render loop, `src/governor.rs` decides who may draw, `src/render/` has one file per kind of wallpaper, and `src/platform/desktop.rs` gets windows behind the icons. `src/shell.rs` looks after windows and colors, `src/genie.rs` animates them, `src/glass.rs` makes the glass, `src/switcher.rs`, `src/start.rs`, `src/dock.rs` and `src/strip.rs` are Alt+Tab, the Start menu, the dock and the song on the taskbar, `src/tray.rs` collects the tray icons for the dock, `src/crisp.rs` makes sharp icons for the normal taskbar, `src/wallrules.rs`, `src/times.rs`, `src/profiles.rs`, `src/parallax.rs`, `src/click.rs` and `src/saver.rs` are wallpapers for programs, the schedule and the sun, saved looks, movement with the mouse, clicks in web wallpapers and the screensaver, `src/tile.rs`, `src/overview.rs`, `src/grab.rs`, `src/clips.rs` and `src/mixer.rs` are tiling, the overview, dragging from anywhere, the clipboard history and the volume of each app, `src/tap.rs` listens for their keys, `src/hud.rs` fetches and opens Simple Overlay, `src/spaces.rs`, `src/notes.rs`, `src/menu.rs` with `src/files.rs`, `src/looks.rs` with `src/film.rs` and `src/zones.rs`, `src/curtain.rs`, `src/mini.rs` and `src/handy.rs` are workspaces, notifications, the right-click menus, the looks of apps, the lock screen, the small live view and the rest, `src/pack.rs`, `src/tint.rs` and `src/fonts.rs` are icons, the colors of other programs and fonts, `taskbar/` is the library that runs in Explorer, and `setup/` is the installer.
 
 ## License
 

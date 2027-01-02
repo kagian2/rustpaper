@@ -48,7 +48,7 @@ pub fn configure(on: bool) {
     ON.store(on, SeqCst);
     if on {
         START.call_once(|| {
-            std::thread::spawn(|| {
+            crate::load::spawn(|| {
                 if let Err(e) = run() {
                     log::error!("music on the taskbar: {e:#}");
                 }

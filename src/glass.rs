@@ -57,7 +57,7 @@ pub fn wish(new: Wish) {
     match THREAD.load(SeqCst) {
         0 if on => {
             static START: std::sync::Once = std::sync::Once::new();
-            START.call_once(|| drop(std::thread::spawn(run)));
+            START.call_once(|| drop(crate::load::spawn(run)));
         }
         0 => {}
         id => unsafe {
@@ -193,22 +193,27 @@ fn behind(at: RECT, screen: RECT) -> RECT {
 
 /// Shared by all panes; making it takes a fifth of a second.
 #[derive(Clone)]
-struct Workshop {
-    dwm: Dwm,
-    device: ID3D11Device,
-    dev: IDCompositionDesktopDevice,
+pub struct Workshop {
+    pub dwm: Dwm,
+    pub device: ID3D11Device,
+    pub dev: IDCompositionDesktopDevice,
 }
 
 impl Workshop {
-    fn new() -> Result<Self> {
+    pub fn new() -> Result<Self> {
         let device = paint::device()?;
         let dev = unsafe { DCompositionCreateDevice3(&device.cast::<IDXGIDevice>()?)? };
         Ok(Self { dwm: Dwm::get()?, device, dev })
     }
+
+    /// The graphics driver restarted, and nothing of it works any more.
+    pub fn lost(&self) -> bool {
+        unsafe { self.device.GetDeviceRemovedReason() }.is_err()
+    }
 }
 
-struct Pane {
-    hwnd: HWND,
+pub struct Pane {
+    pub hwnd: HWND,
     dwm: Dwm,
     dev: IDCompositionDesktopDevice,
     _target: IDCompositionTarget,
@@ -238,7 +243,7 @@ struct Pane {
 }
 
 impl Pane {
-    fn new(shop: &Workshop) -> Result<Self> {
+    pub fn new(shop: &Workshop) -> Result<Self> {
         unsafe {
             let Workshop { dwm, device, dev } = shop.clone();
             let me = GetModuleHandleW(None)?;
@@ -273,7 +278,7 @@ impl Pane {
         }
     }
 
-    fn hide(&mut self) {
+    pub fn hide(&mut self) {
         if std::mem::take(&mut self.shown) {
             unsafe {
                 let _ = ShowWindow(self.hwnd, SW_HIDE);
@@ -283,7 +288,7 @@ impl Pane {
 
     /// Put the pane at `at`, on its way to or from `rest` on `screen`.
     /// A `radius` of `None` fills it from edge to edge.
-    fn show(&mut self, at: RECT, rest: RECT, screen: RECT, radius: Option<f32>, w: &Wish, without: Vec<isize>) -> Result<()> {
+    pub fn show(&mut self, at: RECT, rest: RECT, screen: RECT, radius: Option<f32>, w: &Wish, without: Vec<isize>) -> Result<()> {
         let size = (at.right - at.left, at.bottom - at.top);
         let from = behind(rest, screen);
         let shape = Shape { size, radius: radius.unwrap_or(0.0), full: radius.is_none(), spare: (rest.left - from.left, rest.top - from.top) };
@@ -300,7 +305,8 @@ impl Pane {
             if moved || away || new || covered || self.due() {
                 // What to leave out only works once the compositor has shown the
                 // pane, which can take most of a second.
-                let fresh = away || new;
+                // One that is aimed at all of a screen only slides over it.
+                let fresh = away || new && rest != screen;
                 // Aiming is slow, so not while it slides.
                 if fresh || !moved && (covered || self.due()) {
                     (self.again, self.since) = if fresh || covered { (0, Instant::now()) } else { (self.again + 1, self.since) };
@@ -335,6 +341,11 @@ impl Pane {
             a.End(0.52, 1.0)?;
             Ok(self.glass.SetOpacity(&a)?)
         }
+    }
+
+    /// It has to be shown again soon, see `SETTLE`.
+    pub fn settling(&self) -> bool {
+        self.shown && self.again < SETTLE.len()
     }
 
     /// Point the live pictures at what is behind.
@@ -373,7 +384,7 @@ impl Pane {
         unsafe {
             shape(&self.edge, [0.0, 0.0, w, h], s.radius)?;
             self.inner.SetTransform2(&lens((w, h), wish.look.bend, s.spare))?;
-            self.blur.SetStandardDeviation2(0.6 + wish.look.frost.min(100) as f32 * 0.16)?;
+            self.blur.SetStandardDeviation2(0.6 + wish.look.frost.min(200) as f32 * 0.16)?;
         }
         let canvas = &mut self.canvas;
         canvas.resize((s.size.0 as u32, s.size.1 as u32))?;
@@ -420,7 +431,7 @@ impl Drop for Pane {
     }
 }
 
-fn shape(c: &IDCompositionRectangleClip, [l, t, r, b]: [f32; 4], round: f32) -> Result<()> {
+pub fn shape(c: &IDCompositionRectangleClip, [l, t, r, b]: [f32; 4], round: f32) -> Result<()> {
     unsafe {
         c.SetLeft2(l)?;
         c.SetTop2(t)?;
@@ -448,6 +459,17 @@ fn lens((w, h): (f32, f32), bend: u32, spare: (i32, i32)) -> Matrix3x2 {
     Matrix3x2 { M11: kx, M12: 0.0, M21: 0.0, M22: k, M31: cx - kx * (cx + spare.0 as f32), M32: cy - k * (cy + spare.1 as f32) }
 }
 
+type Compose = unsafe extern "system" fn(HWND, *mut Attribute) -> windows_core::BOOL;
+
+fn compose(hwnd: HWND, kind: u32, data: *mut c_void, size: u32) {
+    unsafe {
+        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else { return };
+        let Some(f) = GetProcAddress(user32, PCSTR(c"SetWindowCompositionAttribute".as_ptr() as _)) else { return };
+        let set = std::mem::transmute::<unsafe extern "system" fn() -> isize, Compose>(f);
+        let _ = set(hwnd, &mut Attribute { kind, data, size });
+    }
+}
+
 #[repr(C)]
 struct Attribute {
     kind: u32,
@@ -457,14 +479,8 @@ struct Attribute {
 
 /// Keep one of our windows out of the pictures, or glass would show glass.
 pub fn unseen(hwnd: HWND) {
-    type Set = unsafe extern "system" fn(HWND, *mut Attribute) -> windows_core::BOOL;
-    unsafe {
-        let Ok(user32) = GetModuleHandleW(w!("user32.dll")) else { return };
-        let Some(f) = GetProcAddress(user32, PCSTR(c"SetWindowCompositionAttribute".as_ptr() as _)) else { return };
-        let set = std::mem::transmute::<unsafe extern "system" fn() -> isize, Set>(f);
-        let mut on = 1i32;
-        let _ = set(hwnd, &mut Attribute { kind: 13, data: &mut on as *mut _ as _, size: 4 });
-    }
+    let mut on = 1i32;
+    compose(hwnd, 13, &mut on as *mut _ as _, 4);
 }
 
 thread_local! {
@@ -535,7 +551,7 @@ struct Glass {
 
 impl Glass {
     fn update(&mut self, w: &Wish) -> Result<()> {
-        if self.shop.as_ref().is_some_and(|s| unsafe { s.device.GetDeviceRemovedReason() }.is_err()) {
+        if self.shop.as_ref().is_some_and(Workshop::lost) {
             log::info!("glass: the graphics driver restarted");
             *self = Self::default();
         }
@@ -543,7 +559,7 @@ impl Glass {
     }
 
     fn settling(&self) -> bool {
-        self.bars.iter().any(|(_, p)| p.shown && p.again < SETTLE.len())
+        self.bars.iter().any(|(_, p)| p.settling())
     }
 
     fn pane(&mut self) -> Result<Pane> {

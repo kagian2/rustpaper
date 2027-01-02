@@ -79,7 +79,7 @@ pub unsafe trait IVisualTreeService: IUnknown {
 pub unsafe trait IXamlDiagnostics: IUnknown {
     fn GetDispatcher(&self, out: *mut *mut c_void) -> HRESULT;
     fn GetUiLayer(&self, out: *mut *mut c_void) -> HRESULT;
-    fn GetApplication(&self, out: *mut *mut c_void) -> HRESULT;
+    pub fn GetApplication(&self, out: *mut *mut c_void) -> HRESULT;
     pub fn GetIInspectableFromHandle(&self, h: Handle, out: *mut *mut c_void) -> HRESULT;
     fn GetHandleFromIInspectable(&self, object: *mut c_void, out: *mut Handle) -> HRESULT;
     fn HitTest(&self, r: windows::Win32::Foundation::RECT, n: *mut u32, out: *mut *mut Handle) -> HRESULT;

@@ -52,7 +52,7 @@ pub fn configure(c: &config::Grab) {
     };
     KEY.store(key.0 as u8, SeqCst);
     if key.0 != 0 && WORKER.get().is_none() {
-        let _ = WORKER.set(std::thread::spawn(work).thread().clone());
+        let _ = WORKER.set(crate::load::spawn(work).thread().clone());
     }
 }
 
@@ -424,7 +424,7 @@ mod tests {
             let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
             let m = platform::monitors().into_iter().find(|m| !m.primary).expect("a second monitor").rect;
             let (send, made) = std::sync::mpsc::channel();
-            std::thread::spawn(move || {
+            crate::load::spawn(move || {
                 let h = CreateWindowExW(WS_EX_NOACTIVATE, windows_core::w!("STATIC"), windows_core::w!("RP pulled"), WS_OVERLAPPEDWINDOW, m.l + 300, m.t + 300, 800, 500, None, None, None, None).unwrap();
                 let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
                 send.send(h.0 as isize).unwrap();
@@ -443,7 +443,7 @@ mod tests {
             let drag = |from: (i32, i32), by: (i32, i32), sizing: bool| {
                 BUSY.store(true, SeqCst);
                 *platform::MOUSE.lock().unwrap() = Some(from);
-                let hand = std::thread::spawn(move || {
+                let hand = crate::load::spawn(move || {
                     let mut worst = 0;
                     for i in 1..=60 {
                         let at = (from.0 + by.0 * i / 60, from.1 + by.1 * i / 60);

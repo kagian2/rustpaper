@@ -67,6 +67,11 @@ static THREAD: AtomicU32 = AtomicU32::new(0);
 static ASKED: AtomicU32 = AtomicU32::new(0);
 static CLOSED: Mutex<Option<Instant>> = Mutex::new(None);
 
+/// Icons look different now.
+pub fn fresh() {
+    ICONS.lock().unwrap().clear();
+}
+
 pub fn configure(on: bool) {
     ON.store(on, SeqCst);
 }
@@ -93,7 +98,7 @@ pub fn mixer() {
 
 /// From the wheel, where nobody waits for the answer.
 pub fn turn_dark() {
-    std::thread::spawn(|| {
+    crate::load::spawn(|| {
         if let Err(e) = set_dark(!dark()) {
             log::warn!("dark mode: {e:#}");
         }
@@ -507,7 +512,7 @@ fn run() -> Result<()> {
     }
     let hwnd = float::window(w!("RustPaper quick settings"), false)?;
     let (send, orders) = channel();
-    std::thread::spawn(move || worker(orders));
+    crate::load::spawn(move || worker(orders));
     let mut device = None;
     loop {
         if ASKED.swap(0, SeqCst) % 2 == 1 {

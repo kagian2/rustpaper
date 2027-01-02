@@ -213,7 +213,7 @@ impl Track {
 
 /// Fill a track until `stop`, with whatever device is in use.
 fn hear(from: sound::From<'static>, track: Arc<Mutex<Track>>, stop: Arc<AtomicBool>) {
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         while !stop.load(SeqCst) {
             let done = (|| -> Result<()> {
@@ -422,7 +422,7 @@ impl Drop for Encoder {
             let _ = self.it.ProcessMessage(MFT_MESSAGE_NOTIFY_END_STREAMING, 0);
         }
         let late = Late(self.it.clone(), self.events.clone(), self.manager.clone());
-        std::thread::spawn(move || {
+        crate::load::spawn(move || {
             let late = late;
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             std::thread::sleep(Duration::from_millis(1500));
@@ -854,7 +854,7 @@ pub fn save() {
     if SAVING.swap(true, SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
+    crate::load::spawn(|| {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let done = folder().and_then(|f| write(&f));
         match done {
@@ -1048,7 +1048,7 @@ mod tests {
             (k.dwLowDateTime as u64 + u.dwLowDateTime as u64) as f64 / 1e7
         };
         let was = cpu();
-        std::thread::spawn(move || {
+        crate::load::spawn(move || {
             std::thread::sleep(Duration::from_secs(long));
             NOW.lock().unwrap().as_mut().unwrap().on = false;
         });

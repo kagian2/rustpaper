@@ -21,6 +21,8 @@ pub enum Cmd {
     Import,
     /// Fetch the wallpaper library, or stop doing so.
     Download(bool),
+    /// Fetch the large optional part of it.
+    More,
     /// Library files that are ready to use.
     Downloaded(Vec<String>),
     /// Settings changed in the window: section, key, value. Without a key, the
@@ -55,6 +57,12 @@ pub enum Cmd {
     Setup { name: String, look: serde_json::Value, wallpaper: Option<String> },
     /// Begin the screensaver now.
     Saver,
+    /// A picture for the icon of this program.
+    Icon { app: String, file: String },
+    /// The same for a folder, where it can also be a color.
+    Folder { path: String, look: String },
+    /// Show the lock screen now.
+    Curtain,
     /// Get the interactive wallpapers, or stop doing so.
     Extras(bool),
     Favorite(String, bool),
@@ -75,6 +83,8 @@ pub enum Cmd {
     DisplayOff(bool),
     /// The settings window wants fresh numbers.
     Report,
+    /// Measure what each part costs.
+    Load,
     Quit,
 }
 
@@ -123,12 +133,23 @@ RustPaper: live wallpapers that stay off your GPU
   rustpaper tile float | monitor        let the window in use float, or stop
                                         arranging windows on its monitor
   rustpaper tile fill                   let it fill the monitor for a moment
+  rustpaper space <n>|next|previous [move]
+                                        go to a workspace of the monitor with
+                                        the mouse, or send the window there
+  rustpaper lock                        show the lock screen
+  rustpaper fix|reopen                  correct what was just typed, open again
+                                        what was closed last
+  rustpaper color|mini|awake            copy a color, a small live view of the
+                                        window in use, keep the PC awake
+  rustpaper explorer                    restart Explorer
   rustpaper top                         keep the window in use above others
   rustpaper snip                        take a screenshot
   rustpaper board                       open the soundboard
   rustpaper replay                      save the last seconds of a game
   rustpaper scratch                     bring up the chosen program, or send
                                         it away
+  rustpaper load                        write into the log what each part of
+                                        RustPaper costs the processor
   rustpaper snapshot <shader> <out.png> render one frame to a file
 
 <wallpaper> is an image, GIF, video, .html or .glsl file, a web address, a
@@ -151,7 +172,9 @@ pub fn parse(words: &[&str]) -> Option<Cmd> {
         ["profile", "save", name] => Cmd::Profile { name: name.to_string(), how: Keep::Save },
         ["profile", "drop", name] => Cmd::Profile { name: name.to_string(), how: Keep::Drop },
         ["saver"] => Cmd::Saver,
+        ["lock"] => Cmd::Curtain,
         ["reload"] => Cmd::Reload,
+        ["load"] => Cmd::Load,
         ["quit"] => Cmd::Quit,
         _ => return None,
     })

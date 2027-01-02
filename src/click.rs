@@ -133,7 +133,7 @@ impl Clicks {
         }
         let sender = self.questions.get_or_insert_with(|| {
             let (tx, rx) = sync_channel(4);
-            std::thread::spawn(move || answer(rx));
+            crate::load::spawn(move || answer(rx));
             tx
         });
         let count = &mut self.count;

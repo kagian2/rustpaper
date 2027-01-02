@@ -31,13 +31,14 @@ use windows_core::{BOOL, HSTRING, PCSTR, PCWSTR, s, w};
 
 use crate::{
     colors::{self, Rgb},
-    config::{self, Bar, Corners, Titles, local_dir},
+    config::{self, Appear, Bar, Corners, Titles, local_dir},
     dim::{self, Dim},
     dock,
-    genie::{self, Move, Place},
+    genie::{self, Ghost, Move, Place},
+    geom::Rect,
     glass,
     platform::{self, class_name},
-    rules, tile, top,
+    rules, skins, snip, spaces, tile, top,
 };
 
 /// What the desktop should look like.
@@ -48,6 +49,9 @@ pub struct Wish {
     pub glass: config::Glass,
     /// Read through `rules.rs`; here to notice that they changed.
     pub rules: config::Rules,
+    pub looks: config::Looks,
+    /// Of the theme, for apps that get a color.
+    pub tones: crate::theme::Tones,
     /// Taken from the wallpaper on the main monitor.
     pub color: Option<Rgb>,
     /// A still of it.
@@ -66,6 +70,10 @@ const WM_MINIMIZE: u32 = WM_APP + 23;
 const WM_KEY: u32 = WM_APP + 24;
 /// Keep the window in use above others, or no longer.
 const WM_TOP: u32 = WM_APP + 25;
+/// Close this window, or only be ready for that, if lParam is 1.
+const WM_SHUT: u32 = WM_APP + 30;
+/// How long a picture of a window that may close is good enough.
+const GHOST: Duration = Duration::from_millis(700);
 /// How long after that everything stays ready.
 const KEY: Duration = Duration::from_millis(1500);
 /// Events tell about everything; this often it is looked at to be sure.
@@ -82,7 +90,7 @@ pub fn wish(new: Wish) {
     *now = Some(new);
     drop(now);
     START.call_once(|| {
-        std::thread::spawn(run);
+        crate::load::spawn(run);
     });
     unsafe {
         let _ = PostThreadMessageW(THREAD.load(SeqCst), WM_WISH, WPARAM(0), LPARAM(0));
@@ -94,6 +102,18 @@ pub fn minimize(window: HWND) {
     if unsafe { PostThreadMessageW(THREAD.load(SeqCst), WM_MINIMIZE, WPARAM(window.0 as usize), LPARAM(0)) }.is_err() {
         let _ = unsafe { ShowWindowAsync(window, SW_MINIMIZE) };
     }
+}
+
+/// Close a window, prepared better than when others do it.
+pub fn close(window: HWND) {
+    if unsafe { PostThreadMessageW(THREAD.load(SeqCst), WM_SHUT, WPARAM(window.0 as usize), LPARAM(0)) }.is_err() {
+        let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+    }
+}
+
+/// The window in use is asked to close.
+pub fn closing() {
+    let _ = unsafe { PostThreadMessageW(THREAD.load(SeqCst), WM_SHUT, WPARAM(0), LPARAM(1)) };
 }
 
 /// The window in use stays above others from now on, or no longer.
@@ -151,10 +171,12 @@ impl Before {
 struct Touched {
     /// Border, corners and title bar as last set.
     set: (u32, i32, u32, u32),
-    /// Its title bar is acrylic; which backdrop and dark mode it had before.
-    glass: Option<(u32, u32)>,
+    /// What is behind it now, and which backdrop and dark mode it had before.
+    glass: Option<(DWM_SYSTEMBACKDROP_TYPE, (u32, u32))>,
     /// Percent; moves to its goal in small steps.
     clear: f32,
+    /// Its program draws itself in a theme. See `skins.rs`.
+    worn: bool,
     /// A folder window.
     explorer: bool,
     ours: bool,
@@ -201,6 +223,12 @@ struct Shell {
     dim: Dim,
     /// Windows that have opened already, so they may be anywhere.
     opened: HashSet<isize>,
+    /// Those that are open now. Closed ones may come back.
+    here: HashSet<isize>,
+    /// The one whose picture waits behind it, as it may close, and since when.
+    ghost: Option<(isize, Instant)>,
+    /// Windows whose app is not in them yet, and since when.
+    empty: HashMap<isize, Instant>,
 }
 
 fn run() {
@@ -217,6 +245,7 @@ fn run() {
             hook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_FOREGROUND),
             hook(EVENT_OBJECT_SHOW, EVENT_OBJECT_SHOW),
             hook(EVENT_OBJECT_DESTROY, EVENT_OBJECT_DESTROY),
+            hook(EVENT_OBJECT_HIDE, EVENT_OBJECT_HIDE),
             // Store apps are there long before they can be seen.
             hook(EVENT_OBJECT_UNCLOAKED, EVENT_OBJECT_UNCLOAKED),
             hook(EVENT_SYSTEM_MINIMIZESTART, EVENT_SYSTEM_MINIMIZEEND),
@@ -241,8 +270,12 @@ fn run() {
             lock: None,
             dim: Dim::default(),
             opened: HashSet::new(),
+            here: HashSet::new(),
+            ghost: None,
+            empty: HashMap::new(),
         };
         genie::repair();
+        repair();
         top::repair();
         s.all();
         let tested = std::env::var_os("RUSTPAPER_FRONT").is_some();
@@ -265,7 +298,7 @@ fn run() {
                 }
             }
             let moving = s.fade() | s.dim.step();
-            let watch = s.wish.taskbar.style != Bar::Off || s.wish.windows.animate || s.wish.windows.dim > 0;
+            let watch = s.wish.taskbar.style != Bar::Off || s.wish.windows.animate || s.wish.windows.dim > 0 || !s.wish.looks.on.is_empty();
             let left = look.saturating_duration_since(Instant::now()).as_millis() as u32 + 1;
             // Should the word of its end get lost.
             let left = if dragged { left.min(200) } else { s.hover().map_or(left, |ms| left.min(ms)) };
@@ -309,6 +342,17 @@ fn run() {
                         }
                         let _ = ShowWindowAsync(hwnd, SW_MINIMIZE);
                     }
+                    WM_SHUT => {
+                        let ready = msg.lParam.0 == 1;
+                        let h = if ready { platform::front().0 as isize } else { msg.wParam.0 as isize };
+                        if h == s.front && s.haunt(h) && !ready {
+                            // Until it is surely behind the window.
+                            std::thread::sleep(Duration::from_millis(20));
+                        }
+                        if !ready {
+                            let _ = PostMessageW(Some(HWND(h as _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
                     WM_WINDOW => {
                         s.window(msg.wParam.0 as isize, msg.lParam.0 as u32);
                         // Once more when it has settled: an event can be ahead
@@ -325,10 +369,15 @@ fn run() {
                 if tested {
                     s.front = platform::front().0 as isize;
                 }
+                s.filled();
                 s.taskbar();
                 s.dim.look(s.wish.windows.dim);
                 s.moved(s.front);
-                if s.settle() {
+                // Explorer has just started, and its taskbar is not ready.
+                if (1..TRIES).contains(&s.failed.1) {
+                    look = look.min(s.failed.2.max(Instant::now()));
+                }
+                if s.settle() || !s.empty.is_empty() {
                     look = look.min(Instant::now() + Duration::from_millis(200));
                 }
                 for hwnd in s.windows.keys().map(|h| HWND(*h as _)).filter(|h| genie::stray(*h)) {
@@ -345,7 +394,7 @@ fn run() {
 unsafe extern "system" fn event(_: HWINEVENTHOOK, event: u32, hwnd: HWND, object: i32, child: i32, _: u32, _: u32) {
     // Moves are only reported for the program in use. Which of its windows is in
     // front may not be known yet, so any will do, but not the parts of one.
-    let part = || event == EVENT_OBJECT_LOCATIONCHANGE && unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd;
+    let part = || matches!(event, EVENT_OBJECT_LOCATIONCHANGE | EVENT_OBJECT_HIDE) && unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd;
     if object == OBJID_WINDOW.0 && child == 0 && !hwnd.is_invalid() && !part() {
         unsafe {
             let _ = PostThreadMessageW(GetCurrentThreadId(), WM_WINDOW, WPARAM(hwnd.0 as usize), LPARAM(event as isize));
@@ -395,23 +444,19 @@ fn put(hwnd: HWND, what: DWMWINDOWATTRIBUTE, value: u32) -> bool {
     unsafe { DwmSetWindowAttribute(hwnd, what, &value as *const _ as _, 4) }.is_ok()
 }
 
-/// Let Windows fill a title bar with a blur of what is behind it. It belongs to
-/// the window then, so it moves with it and costs next to nothing.
-fn acrylic(hwnd: HWND, t: &mut Touched, on: bool) {
-    if on == t.glass.is_some() {
+/// What Windows puts behind a window: a blur of what is there, or nothing. It
+/// belongs to the window, so it moves with it and costs next to nothing.
+fn behind(hwnd: HWND, t: &mut Touched, want: Option<DWM_SYSTEMBACKDROP_TYPE>) {
+    if want == t.glass.map(|g| g.0) {
         return;
     }
     let get = |what| {
         let mut v = 0u32;
         unsafe { DwmGetWindowAttribute(hwnd, what, &mut v as *mut _ as _, 4) }.ok().map(|_| v)
     };
-    let (backdrop, dark) = if on {
-        let before = (get(DWMWA_SYSTEMBACKDROP_TYPE).unwrap_or(0), get(DWMWA_USE_IMMERSIVE_DARK_MODE).unwrap_or(0));
-        t.glass = Some(before);
-        (DWMSBT_TRANSIENTWINDOW.0 as u32, 1)
-    } else {
-        t.glass.take().unwrap_or_default()
-    };
+    let before = t.glass.map(|g| g.1).unwrap_or_else(|| (get(DWMWA_SYSTEMBACKDROP_TYPE).unwrap_or(0), get(DWMWA_USE_IMMERSIVE_DARK_MODE).unwrap_or(0)));
+    t.glass = want.map(|w| (w, before));
+    let (backdrop, dark) = want.map_or(before, |w| (w.0 as u32, 1));
     put(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, backdrop);
     put(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, dark);
 }
@@ -442,6 +487,12 @@ fn on_minimize(hwnd: HWND, seen: RECT, (x, y): (i32, i32)) -> bool {
         // Apps that draw their own buttons do not say, but put them where all do.
         _ => (scale(88)..scale(156)).contains(&across),
     }
+}
+
+/// The same for the one that closes it.
+fn on_close(hwnd: HWND, seen: RECT, (x, y): (i32, i32)) -> bool {
+    let scale = |v: i32| v * unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96) as i32 / 96;
+    (-scale(8)..scale(48)).contains(&(seen.right - x)) && (-scale(8)..scale(48)).contains(&(y - seen.top))
 }
 
 /// Whether a window takes orders from us; those of administrators do not.
@@ -498,7 +549,7 @@ impl Shell {
             unsafe { (*(out.0 as *mut Vec<isize>)).push(hwnd.0 as isize) };
             true.into()
         }
-        if !changes(&self.wish.windows) {
+        if !changes(&self.wish.windows) && self.wish.looks.on.is_empty() {
             let gone: Vec<isize> = self.windows.keys().copied().filter(|h| !top::on(HWND(*h as _))).collect();
             for h in gone {
                 self.undo(h);
@@ -510,9 +561,28 @@ impl Shell {
         }
         if self.opened.is_empty() {
             self.opened.extend(&found);
+            self.here.extend(found.iter().filter(|h| minimizes(HWND(**h as _))));
         }
         for h in found {
             self.dress(h);
+        }
+    }
+
+    /// Look again at windows whose app was not in them yet, or only just came:
+    /// some set their own background once more when they are ready.
+    fn filled(&mut self) {
+        for (h, since) in std::mem::take(&mut self.empty) {
+            let hwnd = HWND(h as _);
+            if !unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+                continue;
+            }
+            let unknown = skins::unknown(hwnd);
+            if !unknown {
+                self.dress(h);
+            }
+            if since.elapsed() < Duration::from_secs(if unknown { 10 } else { 4 }) {
+                self.empty.entry(h).or_insert(since);
+            }
         }
     }
 
@@ -528,11 +598,95 @@ impl Shell {
         }
     }
 
+    /// It can be seen and could not before: let it come in softly.
+    fn appear(&mut self, h: isize) {
+        let hwnd = HWND(h as _);
+        let w = &self.wish.windows;
+        if !w.animate || self.here.contains(&h) || !is_app(hwnd) {
+            return;
+        }
+        self.here.insert(h);
+        let fine = w.opens != Appear::Off
+            && !unsafe { IsIconic(hwnd) }.as_bool()
+            && !genie::moving(h)
+            && !spaces::away(hwnd)
+            && !rules::plain(hwnd)
+            && !draws_through(hwnd)
+            && may_move();
+        if fine {
+            genie::play(h, Move::Open(w.opens), w.speed, w.motion);
+        }
+    }
+
+    /// Have a picture of the window in use behind it, which stays for a moment
+    /// when it closes.
+    fn haunt(&mut self, h: isize) -> bool {
+        let hwnd = HWND(h as _);
+        if self.ghost.is_some_and(|g| g.0 == h && g.1.elapsed() < GHOST) {
+            return true;
+        }
+        let w = &self.wish.windows;
+        let ours = w.animate && w.opens != Appear::Off && self.windows.get(&h).is_some_and(|t| t.framed && !t.native && !t.plain && t.clear >= 100.0);
+        if !ours || genie::moving(h) || platform::moving() || !may_move() || platform::front() != hwnd {
+            return false;
+        }
+        let Some(place) = genie::place(hwnd) else { return false };
+        // Only what is on the screen can be seen there.
+        let r = place.seen;
+        let m = platform::monitor_at((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+        let at = RECT { left: r.left.max(m.left), top: r.top.max(m.top), right: r.right.min(m.right), bottom: r.bottom.min(m.bottom) };
+        let Ok(px) = snip::copy(Rect::from(at)) else { return false };
+        let round = if self.wish.windows.corners == Corners::Square || unsafe { IsZoomed(hwnd) }.as_bool() {
+            0.0
+        } else {
+            8.0 * unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) }.max(96) as f32 / 96.0
+        };
+        let first = self.ghost.is_none_or(|g| g.0 != h);
+        if first {
+            self.unhover();
+        }
+        if let Some(t) = self.windows.get_mut(&h) {
+            quiet(hwnd, t, true);
+        }
+        genie::ghost(Ghost { window: h, at, px, round });
+        self.ghost = Some((h, Instant::now()));
+        true
+    }
+
+    /// It will not close now.
+    fn calm(&mut self) {
+        let Some((h, _)) = self.ghost.take() else { return };
+        genie::wait(None);
+        let hwnd = HWND(h as _);
+        if let Some(t) = self.windows.get_mut(&h).filter(|_| self.hovered != h && !unsafe { IsIconic(hwnd) }.as_bool()) {
+            quiet(hwnd, t, false);
+        }
+    }
+
+    /// A window went away.
+    fn vanished(&mut self, h: isize) {
+        self.here.remove(&h);
+        if self.ghost.is_some_and(|g| g.0 == h) {
+            self.ghost = None;
+            genie::vanish(h, self.wish.windows.opens, self.wish.windows.speed);
+            // It may only be hidden, and come back.
+            if let Some(t) = self.windows.get_mut(&h) {
+                quiet(HWND(h as _), t, false);
+            }
+        }
+    }
+
     fn window(&mut self, h: isize, event: u32) {
         match event {
             EVENT_OBJECT_DESTROY => {
+                self.vanished(h);
                 self.windows.remove(&h);
                 self.opened.remove(&h);
+            }
+            EVENT_OBJECT_HIDE => {
+                if !spaces::away(HWND(h as _)) {
+                    self.vanished(h);
+                }
             }
             EVENT_SYSTEM_MINIMIZESTART => {
                 self.minimize(h);
@@ -555,12 +709,16 @@ impl Shell {
                 self.dress(old);
                 self.dress(h);
                 self.moved(h);
+                if self.ghost.is_some_and(|g| g.0 != h && unsafe { IsWindowVisible(HWND(g.0 as _)) }.as_bool()) {
+                    self.calm();
+                }
                 self.dim.look(self.wish.windows.dim);
                 if let (Some(x), Some(t)) = (on_taskbar(), self.windows.get_mut(&h)) {
                     t.button = Some(x);
                 }
             }
             _ => {
+                self.appear(h);
                 self.open(h);
                 self.dress(h);
             }
@@ -579,10 +737,19 @@ impl Shell {
         // Even a game may show that the user keeps it on top.
         let sign = top::on(hwnd) && !rules::of(hwnd).is_some_and(|r| r.plain);
         let w = if plain { config::Windows::default() } else { self.wish.windows.clone() };
-        if !sign && !changes(&w) {
+        let framed = has_frame(hwnd);
+        if framed && !self.wish.looks.on.is_empty() && skins::unknown(hwnd) {
+            self.empty.entry(h).or_insert_with(Instant::now);
+        }
+        let worn = (!plain && framed).then(|| skins::inside(hwnd)).flatten();
+        let worn = worn.and_then(|(app, process)| {
+            let l = skins::wear(&self.wish.looks, &rules::name(hwnd));
+            skins::follow(app, process, l.as_ref());
+            Some((app, process, l?))
+        });
+        if !sign && !changes(&w) && worn.is_none() {
             return self.undo(h);
         }
-        let framed = has_frame(hwnd);
         // Without a frame there is only something to do when it minimizes.
         if !framed && !w.animate && !self.windows.contains_key(&h) {
             return;
@@ -601,6 +768,7 @@ impl Shell {
             Corners::Square => DWMWCP_DONOTROUND,
         };
         let (title, text) = match w.titles {
+            _ if let Some((_, _, l)) = &worn => (if l.1.clear > 0 { DWMWA_COLOR_NONE } else { colors::bgr(skins::ground(&l.0)) }, colors::bgr(l.0.text)),
             Titles::Off => (DWMWA_COLOR_DEFAULT, DWMWA_COLOR_DEFAULT),
             Titles::Color => (colors::bgr(mix(color, [18, 18, 20], if front { 0.72 } else { 0.86 })), DWMWA_COLOR_DEFAULT),
             Titles::Glass if glass::has_title(hwnd) => (DWMWA_COLOR_NONE, 0xffffff),
@@ -638,7 +806,22 @@ impl Shell {
             return;
         }
         let old = std::mem::replace(&mut t.set, new);
-        acrylic(hwnd, t, title == DWMWA_COLOR_NONE);
+        let want = match &worn {
+            // A frame that Windows lends has its own.
+            Some((app, _, l)) if app.newer() || *app == skins::App::Tasks => Some(if l.1.clear > 0 { DWMSBT_TRANSIENTWINDOW } else { DWMSBT_NONE }),
+            Some(_) => None,
+            None => (title == DWMWA_COLOR_NONE).then_some(DWMSBT_TRANSIENTWINDOW),
+        };
+        let first = worn.is_some() && !t.worn;
+        t.worn = worn.is_some();
+        behind(hwnd, t, want);
+        if let (Some(w), true) = (want, t.worn) {
+            put(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, w.0 as u32);
+            put(hwnd, DWMWA_CAPTION_COLOR, new.2);
+        }
+        if first {
+            self.empty.insert(h, Instant::now());
+        }
         if old.0 != new.0 {
             put(hwnd, DWMWA_BORDER_COLOR, new.0);
         }
@@ -651,7 +834,7 @@ impl Shell {
         if old.3 != new.3 {
             put(hwnd, DWMWA_TEXT_COLOR, new.3);
         }
-        if t.place.is_none() {
+        if self.windows.get(&h).is_some_and(|t| t.place.is_none()) {
             self.place(h);
         }
     }
@@ -710,6 +893,9 @@ impl Shell {
             if !same && self.hovered == h {
                 self.unhover();
             }
+            if !same && self.ghost.is_some_and(|g| g.0 == h) {
+                self.calm();
+            }
         }
     }
 
@@ -750,12 +936,23 @@ impl Shell {
         if !same {
             // Asked again as long as it moves.
             self.mouse = (mouse, if genie::moving(h) { 0 } else { h }, Instant::now());
-            let on = platform::tested() && std::env::var_os("RUSTPAPER_HOVER").is_some() || on_minimize(hwnd, place.seen, mouse) || on_taskbar().is_some();
+            let shut = on_close(hwnd, place.seen, mouse);
+            if shut {
+                self.haunt(h);
+            } else {
+                self.calm();
+            }
+            let on = platform::tested() && std::env::var_os("RUSTPAPER_HOVER").is_some() || !shut && (on_minimize(hwnd, place.seen, mouse) || on_taskbar().is_some());
             if !on {
                 self.unhover();
             } else if self.hovered != h {
                 self.prepare(h);
             }
+        }
+        // What the window shows may change while the mouse rests there.
+        if same && self.ghost.is_some_and(|g| g.0 == h && g.1.elapsed() >= GHOST) && since.elapsed() < Duration::from_secs(6) {
+            self.ghost = self.ghost.map(|g| (g.0, g.1 - GHOST));
+            self.haunt(h);
         }
         // Nobody gets anywhere and clicks sooner than this.
         Some(if !same || since.elapsed() < Duration::from_secs(1) { 40 } else { 120 })
@@ -839,7 +1036,7 @@ impl Shell {
             let hwnd = HWND(*h as _);
             let gone = unsafe { IsIconic(hwnd) }.as_bool();
             t.gone = gone;
-            if t.quiet != (gone && pours) && *h != self.hovered && t.still && !t.native {
+            if t.quiet != (gone && pours) && *h != self.hovered && !self.ghost.is_some_and(|g| g.0 == *h) && t.still && !t.native {
                 if genie::moving(*h) {
                     later = true;
                 } else {
@@ -899,7 +1096,12 @@ impl Shell {
             if t.clear == to || !t.framed {
                 continue;
             }
-            if genie::moving(*h) {
+            // One in the taskbar is kept invisible, and would come back solid.
+            let hwnd = HWND(*h as _);
+            if unsafe { IsIconic(hwnd) }.as_bool() {
+                continue;
+            }
+            if genie::moving(*h) || genie::stray(hwnd) {
                 moving = true;
                 continue;
             }
@@ -936,7 +1138,7 @@ impl Shell {
                 put(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 0);
                 genie::forget(hwnd);
             }
-            acrylic(hwnd, &mut t, false);
+            behind(hwnd, &mut t, None);
             t.clear = 100.0;
             unsafe { see_through(hwnd, &mut t) };
         }
@@ -1001,7 +1203,7 @@ impl Shell {
                     log::warn!("taskbar: {e:#}");
                 }
                 self.taskbar = None;
-                self.failed = (explorer, tries + 1, Instant::now() + Duration::from_secs(2 << tries));
+                self.failed = (explorer, tries + 1, Instant::now() + Duration::from_secs(1 << tries));
                 false
             }
         }
@@ -1106,6 +1308,21 @@ fn local_path(uri: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+const CLEAR: PCWSTR = w!("RustPaperClear");
+
+/// Make windows solid again that one of us left see-through.
+fn repair() {
+    unsafe extern "system" fn each(hwnd: HWND, _: LPARAM) -> BOOL {
+        unsafe {
+            if !GetPropW(hwnd, CLEAR).is_invalid() {
+                see_through(hwnd, &mut Touched { clear: 100.0, ours: true, ..Default::default() });
+            }
+        }
+        true.into()
+    }
+    let _ = unsafe { EnumWindows(Some(each), LPARAM(0)) };
+}
+
 unsafe fn see_through(hwnd: HWND, t: &mut Touched) {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
@@ -1114,6 +1331,7 @@ unsafe fn see_through(hwnd: HWND, t: &mut Touched) {
             if t.ours && layered {
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
                 SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex & !(WS_EX_LAYERED.0 as isize));
+                let _ = RemovePropW(hwnd, CLEAR);
             }
             t.ours = false;
             return;
@@ -1124,6 +1342,8 @@ unsafe fn see_through(hwnd: HWND, t: &mut Touched) {
         }
         if !layered {
             SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED.0 as isize);
+            // Should we not get to put it back, the next one of us does.
+            let _ = SetPropW(hwnd, CLEAR, Some(HANDLE(1 as _)));
             t.ours = true;
         }
         let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), (t.clear * 2.55) as u8, LWA_ALPHA);
@@ -1131,7 +1351,7 @@ unsafe fn see_through(hwnd: HWND, t: &mut Touched) {
 }
 
 /// Our library inside Explorer; the number is its version.
-const BAR: PCWSTR = w!("RustPaperTaskbar24");
+const BAR: PCWSTR = w!("RustPaperTaskbar27");
 
 /// One for every thread of Explorer that draws a taskbar.
 fn listeners() -> Vec<isize> {
@@ -1190,26 +1410,34 @@ fn tell_taskbar(style: &str) -> Result<usize> {
 }
 
 /// Get our library loaded into Explorer's taskbar thread.
+/// Our library for Explorer, where Explorer may load it from.
+pub fn library() -> Result<std::path::PathBuf> {
+    let from = std::env::current_exe()?.with_file_name("rustpaper_taskbar.dll");
+    let bytes = std::fs::read(&from).with_context(|| format!("{} is missing", from.display()))?;
+    // Explorer keeps the file open, so it uses a copy: updates stay possible.
+    let mark = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3));
+    let dir = crate::admin::code_dir()?;
+    std::fs::create_dir_all(&dir)?;
+    let copy = dir.join(format!("taskbar-{mark:016x}.dll"));
+    if std::fs::metadata(&copy).map_or(true, |m| m.len() != bytes.len() as u64) {
+        std::fs::write(&copy, bytes)?;
+    }
+    Ok(copy)
+}
+
 fn enter_explorer() -> Result<()> {
     unsafe {
         let bar = platform::taskbar().context("there is no taskbar")?;
         let content = FindWindowExW(Some(bar), None, w!("Windows.UI.Composition.DesktopWindowContentBridge"), None);
         ensure!(content.is_ok(), "only the Windows 11 taskbar can be changed");
-        let from = std::env::current_exe()?.with_file_name("rustpaper_taskbar.dll");
-        let bytes = std::fs::read(&from).with_context(|| format!("{} is missing", from.display()))?;
-        // Explorer keeps the file open, so it uses a copy: updates stay possible.
-        let mark = bytes.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ *b as u64).wrapping_mul(0x100_0000_01b3));
-        let copy = crate::admin::code_dir()?.join(format!("taskbar-{mark:016x}.dll"));
-        if std::fs::metadata(&copy).map_or(true, |m| m.len() != bytes.len() as u64) {
-            std::fs::write(&copy, bytes)?;
-        }
+        let copy = library()?;
         let library = LoadLibraryW(&HSTRING::from(copy.as_os_str()))?;
         let result = (|| {
             let enter = GetProcAddress(library, s!("enter")).context("a damaged library")?;
             let enter: unsafe extern "system" fn(i32, WPARAM, LPARAM) -> LRESULT = std::mem::transmute(enter);
             let thread = GetWindowThreadProcessId(bar, None);
             let hook = SetWindowsHookExW(WH_CALLWNDPROC, Some(enter), Some(library.into()), thread)?;
-            let message = RegisterWindowMessageW(w!("RustPaperTaskbarEnter24"));
+            let message = RegisterWindowMessageW(w!("RustPaperTaskbarEnter27"));
             SendMessageTimeoutW(bar, message, WPARAM(0), LPARAM(0), SMTO_ABORTIFHUNG, 2000, None);
             let _ = UnhookWindowsHookEx(hook);
             for _ in 0..100 {

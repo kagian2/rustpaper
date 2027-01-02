@@ -5,6 +5,8 @@ use std::{
     fs::File,
     io::{Read, Write},
     path::{Path, PathBuf},
+    collections::{HashMap, HashSet},
+    ops::Range,
     sync::{
         LazyLock, Mutex,
         atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::SeqCst},
@@ -47,10 +49,17 @@ impl Entry {
 
 /// The first few of the list come by themselves on the first start.
 const STARTERS: usize = 10;
-static CATALOG: LazyLock<Vec<Entry>> =
-    LazyLock::new(|| serde_json::from_str(include_str!("../library/motionbgs.json")).expect("built-in catalog"));
-/// How much of the list the current download covers.
-static GOAL: AtomicUsize = AtomicUsize::new(usize::MAX);
+/// The library. What follows it in the list is the optional part.
+const LIBRARY: usize = 150;
+static CATALOG: LazyLock<Vec<Entry>> = LazyLock::new(|| {
+    let read = |text| serde_json::from_str::<Vec<Entry>>(text).expect("built-in catalog");
+    let mut all = read(include_str!("../library/motionbgs.json"));
+    all.extend(read(include_str!("../library/motionbgs-more.json")));
+    all
+});
+static BY_NAME: LazyLock<HashMap<&str, &Entry>> = LazyLock::new(|| CATALOG.iter().map(|e| (e.file.as_str(), e)).collect());
+/// The part of the list that the current download covers.
+static GOAL: Mutex<Range<usize>> = Mutex::new(0..0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static STOP: AtomicBool = AtomicBool::new(false);
 static GOT: AtomicU64 = AtomicU64::new(0);
@@ -105,26 +114,34 @@ pub fn delete_old() {
 /// The catalog entry behind a downloaded file.
 pub fn entry(path: &Path) -> Option<&'static Entry> {
     let name = path.file_name()?.to_str()?;
-    CATALOG.iter().find(|e| e.file == name && e.path() == path)
+    BY_NAME.get(name).copied().filter(|e| e.path() == path)
 }
 
-fn present(e: &Entry) -> bool {
-    std::fs::metadata(e.path()).is_ok_and(|m| m.len() > 0)
+/// The names of the files that are here. Asking for the whole folder is much
+/// quicker than for each of a thousand files.
+fn present() -> HashSet<String> {
+    let files = std::fs::read_dir(crate::shop::dir()).into_iter().flatten().flatten();
+    files.filter(|f| f.metadata().is_ok_and(|m| m.len() > 0)).filter_map(|f| f.file_name().into_string().ok()).collect()
 }
 
-pub fn progress() -> Progress {
-    let running = RUNNING.load(SeqCst);
-    let list = if running { goal() } else { &CATALOG };
-    let done: Vec<&Entry> = list.iter().filter(|e| present(e)).collect();
-    let on_disk: u64 = done.iter().map(|e| e.bytes).sum();
-    Progress {
-        running,
-        have: done.len(),
-        count: list.len(),
-        got: on_disk + if running { GOT.load(SeqCst) } else { 0 },
-        total: list.iter().map(|e| e.bytes).sum(),
-        error: ERROR.lock().unwrap().clone(),
-    }
+/// Of the library, and of the optional part.
+pub fn progress() -> [Progress; 2] {
+    let (here, goal) = (present(), GOAL.lock().unwrap().clone());
+    [0..LIBRARY, LIBRARY..CATALOG.len()].map(|part| {
+        // The last download was of this part, or of the start of it.
+        let last = goal.start == part.start && !goal.is_empty();
+        let running = last && RUNNING.load(SeqCst);
+        let list = &CATALOG[if running { goal.clone() } else { part }];
+        let done = || list.iter().filter(|e| here.contains(&e.file));
+        Progress {
+            running,
+            have: done().count(),
+            count: list.len(),
+            got: done().map(|e| e.bytes).sum::<u64>() + if running { GOT.load(SeqCst) } else { 0 },
+            total: list.iter().map(|e| e.bytes).sum(),
+            error: if last { ERROR.lock().unwrap().clone() } else { String::new() },
+        }
+    })
 }
 
 pub fn stop() {
@@ -132,28 +149,33 @@ pub fn stop() {
 }
 
 fn goal() -> &'static [Entry] {
-    &CATALOG[..GOAL.load(SeqCst).min(CATALOG.len())]
+    &CATALOG[GOAL.lock().unwrap().clone()]
 }
 
 /// Fetch everything that is missing, in the background.
 pub fn download() {
-    begin(usize::MAX);
+    begin(0..LIBRARY);
+}
+
+/// The same for the optional part.
+pub fn more() {
+    begin(LIBRARY..CATALOG.len());
 }
 
 /// The wallpapers RustPaper starts out with.
 pub fn starters() {
-    begin(STARTERS);
+    begin(0..STARTERS);
 }
 
-fn begin(count: usize) {
+fn begin(part: Range<usize>) {
     if RUNNING.swap(true, SeqCst) {
         return;
     }
-    GOAL.store(count, SeqCst);
+    *GOAL.lock().unwrap() = part;
     STOP.store(false, SeqCst);
     GOT.store(0, SeqCst);
     ERROR.lock().unwrap().clear();
-    std::thread::spawn(|| {
+    crate::load::spawn(|| {
         match fetch_all() {
             // Without a connection, the next start tries again.
             Ok(()) => cmd::send(Cmd::Started),
@@ -170,7 +192,8 @@ fn begin(count: usize) {
 fn fetch_all() -> Result<()> {
     let dir = crate::shop::dir();
     std::fs::create_dir_all(&dir).context("creating the library folder")?;
-    let (have, missing): (Vec<&Entry>, Vec<&Entry>) = goal().iter().partition(|e| present(e));
+    let here = present();
+    let (have, missing): (Vec<&Entry>, Vec<&Entry>) = goal().iter().partition(|e| here.contains(&e.file));
     // Already here, but perhaps taken off the list.
     add(&have);
     let need: u64 = missing.iter().map(|e| e.bytes).sum();
@@ -383,14 +406,33 @@ mod tests {
     #[test]
     fn catalog_is_complete_and_safe() {
         let mut names = std::collections::HashSet::new();
-        assert_eq!(CATALOG.len(), 150);
+        assert_eq!(CATALOG.len(), LIBRARY + 1000);
         for e in CATALOG.iter() {
             // These become file names and web addresses.
             assert!(e.file.ends_with(".mp4") && e.file.chars().all(|c| c.is_ascii_alphanumeric() || "-._".contains(c)), "{}", e.file);
-            assert!(names.insert(&e.file), "twice: {}", e.file);
+            assert!(names.insert(e.file.to_lowercase()), "twice: {}", e.file);
             assert!(e.url.starts_with("/dl/4k/") && e.bytes > 0, "{}", e.file);
             assert!(!e.title.is_empty() && !e.category.is_empty(), "{}", e.file);
         }
+    }
+
+    /// What the settings window asks for all the time must stay quick.
+    #[test]
+    #[ignore = "writes a thousand files"]
+    fn a_full_library_is_counted_quickly() {
+        assert!(std::env::var_os("RUSTPAPER_HOME").is_some());
+        std::fs::create_dir_all(crate::shop::dir()).unwrap();
+        for e in CATALOG.iter() {
+            std::fs::write(e.path(), b"x").unwrap();
+        }
+        let began = std::time::Instant::now();
+        let [library, more] = progress();
+        let counted = began.elapsed();
+        let paths: Vec<_> = CATALOG.iter().map(|e| e.path()).collect();
+        let began = std::time::Instant::now();
+        assert!(paths.iter().all(|p| entry(p).is_some()));
+        println!("counted in {counted:?}, all looked up in {:?}", began.elapsed());
+        assert_eq!((library.have, more.have, library.count, more.count), (150, 1000, 150, 1000));
     }
 
     #[test]

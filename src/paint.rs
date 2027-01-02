@@ -2,7 +2,7 @@
 //! and pictures with Direct2D, into a window that is clear where nothing is.
 
 use anyhow::{Context, Result};
-use crate::island::{Spring, pace};
+use crate::{fonts, island::{Spring, pace}};
 use windows::Win32::{
     Foundation::*,
     Graphics::{
@@ -15,7 +15,7 @@ use windows::Win32::{
         Dxgi::{Common::*, *},
     },
 };
-use windows_core::{Interface, PCWSTR, w};
+use windows_core::{HSTRING, Interface, PCWSTR, w};
 use windows_numerics::{Matrix3x2, Vector2};
 
 pub struct Canvas {
@@ -449,6 +449,12 @@ impl Canvas {
         Ok(())
     }
 
+    /// Fill it with a picture, which begins at the corner of the canvas.
+    pub fn fill(&self, r: D2D_RECT_F, radius: f32, with: &ID2D1BitmapBrush) -> Result<()> {
+        unsafe { self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, with) };
+        Ok(())
+    }
+
     pub fn text(&self, text: &str, size: f32, bold: bool, align: Align, r: D2D_RECT_F, c: D2D1_COLOR_F) -> Result<()> {
         let weight = if bold { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
         self.write_in(&self.face(w!("Segoe UI Variable Display"), size, weight)?, text, align, r, c)
@@ -459,9 +465,38 @@ impl Canvas {
         self.write_in(&self.face(cut(size), size, DWRITE_FONT_WEIGHT(weight))?, text, align, r, c)
     }
 
+    /// A line of a file, in letters that are all as wide.
+    pub fn code(&self, text: &str, align: Align, r: D2D_RECT_F, c: D2D1_COLOR_F) -> Result<()> {
+        self.write_in(&self.face(w!("Consolas"), 13.0, DWRITE_FONT_WEIGHT_NORMAL)?, text, align, r, c)
+    }
+
+    /// Draw, but nothing outside of `r`.
+    pub fn within(&self, r: D2D_RECT_F, draw: impl FnOnce() -> Result<()>) -> Result<()> {
+        unsafe { self.dc.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE) };
+        let done = draw();
+        unsafe { self.dc.PopAxisAlignedClip() };
+        done
+    }
+
+    /// Text of several lines, as many as fit into `r`.
+    pub fn para(&self, text: &str, size: f32, r: D2D_RECT_F, c: D2D1_COLOR_F) -> Result<()> {
+        unsafe {
+            let f = self.face(cut(size), size, DWRITE_FONT_WEIGHT_NORMAL)?;
+            let cut = DWRITE_TRIMMING { granularity: DWRITE_TRIMMING_GRANULARITY_WORD, ..Default::default() };
+            f.SetTrimming(&cut, &self.write.CreateEllipsisTrimmingSign(&f)?)?;
+            let text: Vec<u16> = text.encode_utf16().collect();
+            let o = D2D1_DRAW_TEXT_OPTIONS_CLIP | D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT;
+            self.dc.DrawText(&text, &f, &r, &self.brush(c)?, o, DWRITE_MEASURING_MODE_NATURAL);
+        }
+        Ok(())
+    }
+
     fn face(&self, family: PCWSTR, size: f32, weight: DWRITE_FONT_WEIGHT) -> Result<IDWriteTextFormat> {
         let (style, wide) = (DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL);
-        Ok(unsafe { self.write.CreateTextFormat(family, None, weight, style, wide, size, w!(""))? })
+        // Signs stay what they are.
+        let signs = [w!("Segoe Fluent Icons"), w!("Segoe MDL2 Assets")].iter().any(|s| unsafe { s.as_wide() == family.as_wide() });
+        let family = if signs { HSTRING::from_wide(unsafe { family.as_wide() }) } else { fonts::ours(family) };
+        Ok(unsafe { self.write.CreateTextFormat(&family, None, weight, style, wide, size, w!(""))? })
     }
 
     fn write_in(&self, f: &IDWriteTextFormat, text: &str, align: Align, r: D2D_RECT_F, c: D2D1_COLOR_F) -> Result<()> {
@@ -582,7 +617,7 @@ mod cost {
     fn nobody_draws_into_the_picture_of_another() {
         let all: Vec<_> = (0..8u32)
             .map(|n| {
-                std::thread::spawn(move || {
+                crate::load::spawn(move || {
                     let mut c = Canvas::bare(device().unwrap(), (300, 200), 1.0).unwrap();
                     let v = 0.1 + n as f32 * 0.1;
                     for i in 0..400u32 {

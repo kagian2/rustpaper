@@ -37,7 +37,7 @@ use crate::{
     icons::{self, Icon},
     island::{DAYS, MONTHS, Spring, clock_text},
     paint::{self, Align, Canvas, Layer, faded, rect},
-    peek::Peek,
+    pack, peek::Peek,
     platform,
     popup::{self, Popup, inside, row},
     rules, sensors, shell, start,
@@ -662,6 +662,8 @@ enum Do {
     /// Open what is different for this program: its place in the row.
     Windows(String),
     Rule(rules::About, rules::What),
+    /// Its page in the settings, by file name.
+    Look(String),
 }
 
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -1487,7 +1489,10 @@ impl Dock {
                 if !item.windows.is_empty() {
                     rows.push(row(Do::End(item.windows.clone()), '\u{E733}', "End task"));
                 }
-                if self.about(i).is_some() {
+                if let Some(about) = self.about(i) {
+                    if crate::skins::known(about.app()) {
+                        rows.push(row(Do::Look(about.app().into()), '\u{E790}', "App look"));
+                    }
                     rows.push(row(Do::Windows(item.app.id.clone()), '\u{E7C4}', "Window options"));
                 }
                 rows.push(row(Do::Open("taskmgr.exe".into()), '\u{E9D9}', "Task Manager"));
@@ -1625,7 +1630,7 @@ impl Dock {
             Do::Pin(id) => self.pin(&id),
             Do::Close(all) => {
                 for h in all {
-                    let _ = unsafe { PostMessageW(Some(HWND(h as _)), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+                    shell::close(HWND(h as _));
                 }
             }
             Do::End(all) => all.into_iter().for_each(icons::end),
@@ -1635,6 +1640,7 @@ impl Dock {
                     self.options(i);
                 }
             }
+            Do::Look(app) => crate::ui::ask_look(&app),
             Do::Rule(about, what) => cmd::send(Cmd::Change("rules".into(), "apps".into(), serde_json::json!(about.turn(what)))),
         }
     }
@@ -2050,14 +2056,15 @@ fn run() -> Result<()> {
         let (send, news) = channel();
         let (who, whom) = channel();
         let tell = send.clone();
-        std::thread::spawn(move || knower(whom, tell));
-        std::thread::spawn(move || finder(asked, send));
+        crate::load::spawn(move || knower(whom, tell));
+        crate::load::spawn(move || finder(asked, send));
         // Asked for, but not known yet.
         let mut strange: HashSet<isize> = HashSet::new();
 
         let mut d = Dock::new(WISH.lock().unwrap().clone().unwrap_or_default());
         let mut pixels: HashMap<String, Arc<Icon>> = HashMap::new();
         let mut wanted: HashSet<String> = HashSet::new();
+        let mut dressed = pack::turn();
         let mut art = Art { icons: HashMap::new(), accent: D2D1_COLOR_F { r: 1.0, g: 0.62, b: 0.26, a: 1.0 }, front: 0 };
         let mut device: Option<ID3D11Device> = None;
         let mut layer: Option<Layer> = None;
@@ -2075,6 +2082,8 @@ fn run() -> Result<()> {
         let mut deaf = false;
         // Since when the mouse is at the edge.
         let mut pushed = None::<Instant>;
+        // Whether no window lies on its place, for what, and since when.
+        let mut clear = None::<((u64, crate::geom::Rect), Instant, bool)>;
         // Tells when Explorer, this process, shows its taskbar.
         let mut watched = (0, HWINEVENTHOOK::default());
         let mut held = false;
@@ -2125,6 +2134,12 @@ fn run() -> Result<()> {
             if let Some(all) = games::news(&mut played) {
                 d.games = all;
                 d.play();
+                (stale, redraw) = (true, true);
+            }
+            if std::mem::replace(&mut dressed, pack::turn()) != pack::turn() {
+                art.icons.clear();
+                pixels.clear();
+                wanted.clear();
                 (stale, redraw) = (true, true);
             }
             // Before all programs are known, their pins would get lost.
@@ -2390,8 +2405,16 @@ fn run() -> Result<()> {
                 let px = |v: f32| (v * d.k) as i32;
                 let r = crate::geom::Rect::new(
                     d.origin.0 + px(p.left), d.origin.1 + px(p.top), d.origin.0 + px(p.right), d.origin.1 + px(TALL));
-                look = look.min(Instant::now() + Duration::from_millis(250));
-                !platform::opaque_windows().iter().any(|w| w.l < r.r && w.r > r.l && w.t < r.b && w.b > r.t)
+                let every = platform::look_every();
+                look = look.min(Instant::now() + every);
+                // Going through all windows is most of what the dock costs, so
+                // only when one of them did something, or it was a while ago.
+                let key = (platform::stirred_at(), r);
+                if clear.as_ref().is_none_or(|c| c.0 != key || c.1.elapsed() >= every) {
+                    let none = !platform::opaque_windows().iter().any(|w| w.l < r.r && w.r > r.l && w.t < r.b && w.b > r.t);
+                    clear = Some((key, Instant::now(), none));
+                }
+                clear.as_ref().is_some_and(|c| c.2)
             };
             let tested = platform::tested() && std::env::var_os("RUSTPAPER_DOCK").is_some();
             let want = !crate::ui::away() && !crate::snip::busy() && (hold || free || tested || d.popup.open || d.more.to > 0.0 || d.calendar.open || d.mixer.open
@@ -2883,7 +2906,7 @@ mod tests {
             let dir = std::path::PathBuf::from(std::env::var("RP_SHOTS").unwrap());
             let (ask, asked) = channel();
             let (send, news) = channel();
-            std::thread::spawn(move || finder(asked, send));
+            crate::load::spawn(move || finder(asked, send));
             ask.send(Ask::Status).unwrap();
             ask.send(Ask::Apps).unwrap();
             let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();

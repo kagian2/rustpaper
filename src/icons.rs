@@ -16,7 +16,7 @@ use windows::Win32::{
 };
 use windows_core::{HSTRING, PWSTR};
 
-use crate::games;
+use crate::{games, pack};
 
 /// Pixels as BGRA, already multiplied with their alpha.
 pub struct Icon {
@@ -25,11 +25,28 @@ pub struct Icon {
     pub h: u32,
 }
 
-/// The icon of a file, or of `shell:AppsFolder\<id>`. Takes a while.
+/// The icon of a file, or of `shell:AppsFolder\<id>`, in the chosen style.
+/// Takes a while.
 pub fn load(of: &str, size: i32) -> Result<Icon> {
     if games::is(of) {
         return games::icon(of, size);
     }
+    pack::dress(of, size, || original(of, size))
+}
+
+/// What Windows calls it.
+pub fn title(of: &str) -> Option<String> {
+    unsafe {
+        let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(of), None).ok()?;
+        let name = item.GetDisplayName(SIGDN_NORMALDISPLAY).ok()?;
+        let text = name.to_string().ok();
+        CoTaskMemFree(Some(name.0 as _));
+        text
+    }
+}
+
+/// The icon a program comes with.
+pub fn original(of: &str, size: i32) -> Result<Icon> {
     let icon = read(of, size)?;
     // Better a little soft than tiny in a box.
     if size > 48 && framed(&icon) { read(of, 48) } else { Ok(icon) }
@@ -46,18 +63,19 @@ fn read(of: &str, size: i32) -> Result<Icon> {
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(of), None)?;
         // Without scaling up, Windows puts small icons into a frame.
         let bitmap = item.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK | SIIGBF_SCALEUP)?;
-        let icon = pixels(bitmap);
+        let icon = pixels(bitmap, 512);
         let _ = DeleteObject(bitmap.into());
         icon
     }
 }
 
-unsafe fn pixels(bitmap: HBITMAP) -> Result<Icon> {
+/// `most`: how wide or high it may be.
+pub unsafe fn pixels(bitmap: HBITMAP, most: u32) -> Result<Icon> {
     unsafe {
         let mut b = BITMAP::default();
         ensure!(GetObjectW(bitmap.into(), size_of::<BITMAP>() as i32, Some(&mut b as *mut _ as _)) != 0, "no bitmap");
         let (w, h) = (b.bmWidth, b.bmHeight.abs());
-        ensure!((1..=512).contains(&w) && (1..=512).contains(&h), "odd size");
+        ensure!((1..=most as i32).contains(&w) && (1..=most as i32).contains(&h), "odd size");
         let mut info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
                 biSize: size_of::<BITMAPINFOHEADER>() as u32, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default()
@@ -109,10 +127,10 @@ pub fn of_window(window: HWND) -> Option<Icon> {
         }
         let mut info = ICONINFO::default();
         GetIconInfo(HICON(icon as _), &mut info).ok()?;
-        let icon = pixels(info.hbmColor).ok();
+        let icon = pixels(info.hbmColor, 512).ok();
         let _ = DeleteObject(info.hbmColor.into());
         let _ = DeleteObject(info.hbmMask.into());
-        icon
+        icon.map(pack::treat)
     }
 }
 
@@ -254,7 +272,7 @@ pub fn start(what: &str, with: &str, how: windows_core::PCWSTR) {
     let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
     let (id, how) = (what.to_string(), how.0 as usize);
     let (what, with) = games::command(what).unwrap_or_else(|| (what.to_string(), with.to_string()));
-    std::thread::spawn(move || unsafe {
+    crate::load::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let (file, args) = (HSTRING::from(&what), HSTRING::from(&with));
         // Many programs look for their files where they were started.
@@ -351,7 +369,7 @@ pub fn end(window: isize) {
 /// Show the file in its folder.
 pub fn reveal(file: &str) {
     let file = file.to_string();
-    std::thread::spawn(move || unsafe {
+    crate::load::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let item = ILCreateFromPathW(&HSTRING::from(&file));
         if !item.is_null() {

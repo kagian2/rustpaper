@@ -57,6 +57,8 @@ static ASKED: AtomicBool = AtomicBool::new(false);
 static BUSY: AtomicBool = AtomicBool::new(false);
 static THREAD: AtomicU32 = AtomicU32::new(0);
 /// Counts the small pictures in the corner: a new one sends the last away.
+/// Asked for a color, not for a picture.
+static COLOR: AtomicBool = AtomicBool::new(false);
 static CORNER: AtomicU32 = AtomicU32::new(0);
 /// One to draw on, from the corner.
 static AGAIN: Mutex<Option<(Arc<Shot>, Rect)>> = Mutex::new(None);
@@ -82,6 +84,12 @@ pub fn open() {
     // The menu of the window in use would open for Alt alone.
     tap::nothing();
     begin();
+}
+
+/// Only the color under the mouse, with a click.
+pub fn pick_color() {
+    COLOR.store(true, SeqCst);
+    open();
 }
 
 fn begin() {
@@ -148,7 +156,8 @@ impl Shot {
     }
 }
 
-fn copy(at: Rect) -> Result<Vec<u8>> {
+/// What is on the screen there, as BGRA from the top.
+pub fn copy(at: Rect) -> Result<Vec<u8>> {
     unsafe {
         let screen = GetDC(None);
         let dc = CreateCompatibleDC(Some(screen));
@@ -404,6 +413,8 @@ enum End {
 }
 
 struct Session {
+    /// Only a color is wanted.
+    dropper: bool,
     shot: Arc<Shot>,
     mouse: P,
     /// Where the button went down, and what was chosen then.
@@ -460,7 +471,7 @@ enum In {
 impl Session {
     fn new(shot: Arc<Shot>, mouse: P) -> Self {
         let k = shot.scale(mouse);
-        Self { shot, mouse, from: None, area: None, edit: false, tool: None, color: 0, marks: Vec::new(), draft: None, over: None, k }
+        Self { shot, mouse, from: None, area: None, edit: false, tool: None, dropper: false, color: 0, marks: Vec::new(), draft: None, over: None, k }
     }
 
     /// What would be taken now.
@@ -518,6 +529,9 @@ impl Session {
     }
 
     fn feed(&mut self, what: In, ctrl: bool) -> Option<End> {
+        if self.dropper && matches!(what, In::Down(_)) {
+            return self.key(VK_C, false);
+        }
         match what {
             In::Gone => return Some(End::Nothing),
             In::Move(p) => {
@@ -616,6 +630,7 @@ impl Session {
         let writes = self.draft.as_ref().is_some_and(|m| m.tool == Tool::Text);
         match k {
             VK_ESCAPE if writes => self.draft = None,
+            VK_RETURN | VK_SPACE if self.dropper => return self.key(VK_C, false),
             VK_RETURN if writes => self.keep_draft(),
             _ if writes && !ctrl => {}
             VK_ESCAPE if self.edit && self.tool.is_some() => self.tool = None,
@@ -641,8 +656,12 @@ impl Session {
     }
 
     fn draw(&self, c: &Canvas, all: &ID2D1Bitmap, skin: &Skin) -> Result<()> {
-        let (target, k) = (self.target(), self.k);
+        let k = self.k;
+        let target = if self.dropper { self.shot.monitor(self.mouse) } else { self.target() };
         c.show(all, frame(self.shot.all()), 1.0);
+        if self.dropper {
+            return self.draw_lens(c, all, skin, target);
+        }
         // Darker around what is chosen.
         let (s, t) = (frame(self.shot.all()), frame(target));
         let dark = D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.46 };
@@ -718,6 +737,9 @@ impl Session {
         c.pill(rect(x + 10.0 * k, row + 4.0 * k, 12.0 * k, 12.0 * k), 6.0 * k, now)?;
         c.outline(rect(x + 10.0 * k, row + 4.0 * k, 12.0 * k, 12.0 * k), 6.0 * k, k, skin.mark(0.25))?;
         c.line(&format!("#{r:02X}{g:02X}{b:02X}"), 12.0 * k, 600, Align::Left, rect(x + 28.0 * k, row, w - 34.0 * k, 20.0 * k), skin.text)?;
+        if self.dropper {
+            return c.line("Click copies it", 11.0 * k, 400, Align::Left, rect(x + 10.0 * k, row + 18.0 * k, w - 16.0 * k, 20.0 * k), skin.ink(0.7));
+        }
         c.line(&format!("{} \u{D7} {}", target.w(), target.h()), 12.0 * k, 400, Align::Left, rect(x + 10.0 * k, row + 18.0 * k, w - 16.0 * k, 20.0 * k), skin.ink(0.7))
     }
 
@@ -890,6 +912,7 @@ fn session(hwnd: HWND, again: Option<(Arc<Shot>, Rect)>, device: &mut Option<ID3
     let (at, size) = (shot.at, (shot.at.w() as u32, shot.at.h() as u32));
     let mouse = platform::cursor().map_or((0.0, 0.0), |p| ((p.0 - at.l) as f32, (p.1 - at.t) as f32));
     let mut s = Session::new(shot.clone(), mouse);
+    s.dropper = COLOR.swap(false, SeqCst) && area.is_none();
     if let Some(r) = area {
         (s.area, s.edit) = (Some(r), true);
         s.k = shot.scale(((r.l + r.r) as f32 / 2.0, (r.t + r.b) as f32 / 2.0));
@@ -959,7 +982,7 @@ fn pointer(s: &Session) -> PCWSTR {
 /// Do what was asked for, without anybody waiting for it.
 fn hand_out(shot: &Arc<Shot>, end: End, marks: &[Mark]) {
     let (shot, marks) = (shot.clone(), marks.to_vec());
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let done = (|| match end {
             End::Nothing => Ok(()),
@@ -1116,7 +1139,7 @@ fn draw_corner(c: &Canvas, skin: &Skin, picture: &ID2D1Bitmap, p: P, seen: f32, 
 /// Show it in the corner for a while, for whoever wants more than a copy.
 fn corner(shot: Arc<Shot>, area: Rect, p: RgbaImage, file: Option<PathBuf>) {
     let turn = CORNER.fetch_add(1, SeqCst) + 1;
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         if let Err(e) = stay(turn, shot, area, p, file) {
             log::warn!("screenshot in the corner: {e:#}");
         }
@@ -1187,7 +1210,7 @@ fn stay(turn: u32, shot: Arc<Shot>, area: Rect, p: RgbaImage, file: Option<PathB
             begin();
         }
         Some(1) => {
-            std::thread::spawn(move || {
+            crate::load::spawn(move || {
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
                 if let Err(e) = read_out(&p) {
                     toast::say(format!("{e:#}"));
@@ -1221,7 +1244,7 @@ fn inside(r: D2D_RECT_F, p: P) -> bool {
 /// Leave it above everything, where it was taken. Dragging moves it, the
 /// wheel makes it larger or smaller, a right click closes it.
 fn pin(p: RgbaImage, at: (i32, i32)) {
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         if let Err(e) = pinned(p, at) {
             log::warn!("pinned screenshot: {e:#}");
         }

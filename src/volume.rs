@@ -87,7 +87,7 @@ enum Ask {
 /// All of it happens on one thread, which sleeps until it is needed.
 static ASK: LazyLock<Mutex<Sender<Ask>>> = LazyLock::new(|| {
     let (send, asks) = channel();
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }

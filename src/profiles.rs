@@ -11,7 +11,7 @@ pub const MOST: usize = 30;
 
 /// The parts of the settings that belong to a look. Without names of keys it
 /// is the whole part; with `-` in front all but that one.
-const PARTS: [(&str, &[&str]); 12] = [
+const PARTS: [(&str, &[&str]); 17] = [
     ("wallpaper", &["default", "monitors", "span", "fit", "playing", "shuffle", "rotate_minutes", "parallax"]),
     // How the library is shown has nothing to do with the desktop.
     ("look", &["-tile", "-names"]),
@@ -25,6 +25,11 @@ const PARTS: [(&str, &[&str]); 12] = [
     ("glass", &[]),
     ("widgets", &[]),
     ("overview", &[]),
+    ("spaces", &[]),
+    ("notes", &[]),
+    ("menu", &["-items"]),
+    ("icons", &["-own"]),
+    ("curtain", &["-on", "-minutes"]),
 ];
 
 fn belongs(section: &str, key: &str) -> bool {
@@ -69,7 +74,7 @@ fn ready(name: &str) -> Option<Value> {
                 "borders": false, "titles": "off", "corners": "default", "fade": 100, "explorer": 100, "animate": false, "dim": 0,
                 "accent": false, "lock": false,
             },
-            "widgets": { "clock": off, "bars": off, "stats": off, "song": off, "games": off, "lyrics": off },
+            "widgets": { "clock": off, "bars": off, "stats": off, "song": off, "games": off, "lyrics": off, "more": [] },
         }),
         1 => json!({
             "island": { "on": true, "show": "free" }, "switcher": { "on": true }, "overview": { "on": true }, "tiling": off,
@@ -192,8 +197,8 @@ mod tests {
         let p = take(&odd());
         let mut parts: Vec<&str> = p.as_object().unwrap().keys().map(String::as_str).collect();
         parts.sort();
-        assert_eq!(parts, ["dock", "glass", "island", "look", "overview", "picker", "switcher", "taskbar", "tiling", "wallpaper", "widgets", "windows"]);
-        assert!(p["dock"].get("pins").is_none() && p["look"].get("tile").is_none() && p["dock"]["size"] == 70);
+        assert_eq!(parts, ["curtain", "dock", "glass", "icons", "island", "look", "menu", "notes", "overview", "picker", "spaces", "switcher", "taskbar", "tiling", "wallpaper", "widgets", "windows"]);
+        assert!(p["dock"].get("pins").is_none() && p["menu"].get("items").is_none() && p["look"].get("tile").is_none() && p["dock"]["size"] == 70);
         for key in ["library", "favorites", "playlists", "volume", "schedule", "clicks", "props", "started"] {
             assert!(p["wallpaper"].get(key).is_none(), "{key}");
         }

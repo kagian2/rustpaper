@@ -50,7 +50,7 @@ pub fn start(long: Duration) {
     unsafe {
         let _ = SetEvent(HANDLE(*STOP as _));
     }
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         if wait(end, turn) {
             finish(turn);
         }
@@ -245,7 +245,7 @@ mod tests {
         assert!(wait(SystemTime::now() + Duration::from_millis(300), turn));
         assert!((250..2000).contains(&began.elapsed().as_millis()), "{:?}", began.elapsed());
         let far = SystemTime::now() + Duration::from_secs(600);
-        let waiting = std::thread::spawn(move || wait(far, turn));
+        let waiting = crate::load::spawn(move || wait(far, turn));
         std::thread::sleep(Duration::from_millis(50));
         stop();
         assert!(!waiting.join().unwrap());

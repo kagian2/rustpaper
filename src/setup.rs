@@ -56,6 +56,10 @@ fn general(look: &mut Value) {
         w.insert("playing".into(), "".into());
         w.remove("default");
     }
+    if let Some(w) = look.get_mut("widgets").and_then(Value::as_object_mut) {
+        // Those belong to monitors that only this PC has.
+        w.insert("more".into(), serde_json::json!([]));
+    }
     for w in look.get_mut("widgets").and_then(Value::as_object_mut).into_iter().flat_map(|w| w.values_mut()) {
         if let Some(w) = w.as_object_mut() {
             w.insert("monitor".into(), "".into());
@@ -188,6 +192,7 @@ mod tests {
         c.dock.pins = vec![r"C:\Users\me\secret.exe".into()];
         c.wallpaper.monitors.insert("SERIAL123".into(), "C:/Users/me/x.mp4".into());
         c.widgets.clock.monitor = "SERIAL123".into();
+        c.widgets.more = vec![crate::config::More { what: "song".into(), at: crate::config::Widget { monitor: "SERIAL123".into(), ..Default::default() } }];
         c.look.colors = "file:mine".into();
         let (look, to) = (profiles::take(&c), d.join("a.rustpaper"));
         assert_eq!(export(&c, "Mine", &look, &wall.to_string_lossy(), &to).unwrap(), "");

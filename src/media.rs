@@ -88,7 +88,7 @@ pub fn watch(who: u8, on: bool) {
     let (sender, buttons) = channel();
     let news = sender.clone();
     *BUTTONS.lock().unwrap() = Some(sender);
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         }

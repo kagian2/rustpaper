@@ -51,7 +51,7 @@ pub fn configure(on: bool) {
     ON.store(on, SeqCst);
     if on {
         START.call_once(|| {
-            std::thread::spawn(|| {
+            crate::load::spawn(|| {
                 if let Err(e) = run() {
                     log::warn!("overview: {e:#}");
                     ON.store(false, SeqCst);
@@ -478,7 +478,7 @@ fn run() -> Result<()> {
     }
     let (ask, asked) = channel();
     let (send, icons) = channel();
-    std::thread::spawn(move || load_icons(asked, send));
+    crate::load::spawn(move || load_icons(asked, send));
     let mut known: HashMap<isize, Icon> = HashMap::new();
     let mut device = None;
     paint::warm(&mut device)?;

@@ -50,7 +50,7 @@ const PATIENCE: Duration = Duration::from_millis(2500);
 pub fn now() -> Option<Reading> {
     *ASKED.lock().unwrap() = Some(Instant::now());
     if !RUNNING.swap(true, SeqCst) {
-        std::thread::spawn(|| {
+        crate::load::spawn(|| {
             let mut meter = Meter::new();
             // The first numbers should not take a whole second.
             let mut wait = Duration::from_millis(300);

@@ -50,4 +50,15 @@ mod tests {
             assert_eq!(parse(bad), None, "{bad}");
         }
     }
+
+    #[test]
+    fn ours_do_not_get_in_each_others_way() {
+        let all = serde_json::to_value(crate::config::Keys::default()).unwrap();
+        let mut seen = std::collections::HashMap::new();
+        for (name, keys) in all.as_object().unwrap().iter().filter(|k| k.1 != "") {
+            let keys = keys.as_str().unwrap();
+            assert!(parse(keys).is_some(), "{name}: {keys}");
+            assert_eq!(seen.insert(keys, name), None, "{keys}");
+        }
+    }
 }

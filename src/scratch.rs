@@ -76,7 +76,7 @@ pub fn toggle() {
         return;
     }
     // Other programs are asked, and one may have to start.
-    std::thread::spawn(|| {
+    crate::load::spawn(|| {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }

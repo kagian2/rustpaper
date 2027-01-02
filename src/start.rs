@@ -36,7 +36,7 @@ use crate::{
     games, hours,
     icons::{self, Icon},
     island::{DAYS, MONTHS, Spring, clock_text},
-    paint::{self, Align, Canvas, Layer, WHITE, rect},
+    pack, paint::{self, Align, Canvas, Layer, WHITE, rect},
     platform,
     popup::{self, Popup, inside, row},
     sums, tap,
@@ -386,7 +386,7 @@ enum Do {
 
 fn power(p: Power) {
     let system = |args: &'static str| {
-        std::thread::spawn(move || {
+        crate::load::spawn(move || {
             let exe = crate::admin::system("shutdown.exe").to_string_lossy().into_owned();
             use std::os::windows::process::CommandExt;
             // Without force: programs with unsaved work may still object.
@@ -404,7 +404,7 @@ fn power(p: Power) {
         match p {
             Power::Lock => drop(LockWorkStation()),
             // Only returns when the PC is awake again.
-            Power::Sleep => drop(std::thread::spawn(|| SetSuspendState(false, false, false))),
+            Power::Sleep => drop(crate::load::spawn(|| SetSuspendState(false, false, false))),
             Power::Restart => system("/r /t 0"),
             // The blue page with repair tools, as with Shift in Windows.
             Power::Recovery => system("/r /o /t 0"),
@@ -1721,11 +1721,12 @@ fn run() -> Result<()> {
         let (seek, sought) = channel();
         let mut looked = (String::new(), false);
         let more = send.clone();
-        std::thread::spawn(move || seeker(sought, more));
-        std::thread::spawn(move || reader(asked, send));
+        crate::load::spawn(move || seeker(sought, more));
+        crate::load::spawn(move || reader(asked, send));
         // As big as they are drawn, so they stay sharp.
         let pixels = |k: f32| (ICON * k).round() as i32;
         let mut size = pixels(place().k);
+        let mut dressed = pack::turn();
         let mut known: HashSet<String> = HashSet::new();
         let _ = ask.send(None);
         games::look();
@@ -1814,7 +1815,8 @@ fn run() -> Result<()> {
                         return Ok(());
                     }
                     let p = place();
-                    if pixels(p.k) != size {
+                    let turned = std::mem::replace(&mut dressed, pack::turn()) != pack::turn();
+                    if pixels(p.k) != size || turned {
                         size = pixels(p.k);
                         menu.icons.clear();
                         known.clear();

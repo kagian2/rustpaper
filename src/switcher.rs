@@ -119,6 +119,11 @@ fn wake() {
     }
 }
 
+/// Icons look different now.
+pub fn fresh() {
+    ICONS.lock().unwrap().1.clear();
+}
+
 pub fn configure(c: &config::Switcher) {
     static START: Once = Once::new();
     *CONFIG.lock().unwrap() = Some(c.clone());
@@ -306,6 +311,7 @@ pub fn shown() -> Vec<HWND> {
             let mut cloaked = 0u32;
             let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, &mut cloaked as *mut _ as _, 4);
             let wanted = cloaked == 0
+                && !crate::spaces::away(hwnd)
                 && !ex.contains(WS_EX_TOOLWINDOW)
                 && (ex.contains(WS_EX_APPWINDOW) || !owned && !ex.contains(WS_EX_NOACTIVATE))
                 && !matches!(class_name(hwnd).as_str(), "Progman" | "WorkerW" | "Shell_TrayWnd");
@@ -730,10 +736,10 @@ fn run() -> Result<()> {
         // Others are up to 16 ms late.
         let timer = CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0)?;
         let (ask, asked) = channel::<Ask>();
-        std::thread::spawn(move || reader(asked));
+        crate::load::spawn(move || reader(asked));
         let (send, taps) = channel();
         *HAND.lock().unwrap() = Some(send);
-        std::thread::spawn(move || hand(taps));
+        crate::load::spawn(move || hand(taps));
         // From now on it is known what is used when; until now only what
         // lies above what.
         let e = EVENT_SYSTEM_FOREGROUND;
@@ -1073,7 +1079,7 @@ mod tests {
         round("alone");
         let others: Vec<_> = (0..3)
             .map(|_| {
-                std::thread::spawn(|| {
+                crate::load::spawn(|| {
                     let c = paint::Canvas::bare(paint::device().unwrap(), (1920, 400), 1.0).unwrap();
                     while !STOP.load(SeqCst) {
                         c.frame(|| {
@@ -1181,7 +1187,7 @@ mod tests {
             let m = platform::monitors().into_iter().find(|m| !m.primary).expect("a second monitor").rect;
             let (send, made) = channel();
             let (close, closing) = channel::<isize>();
-            std::thread::spawn(move || {
+            crate::load::spawn(move || {
                 let ex = WS_EX_NOACTIVATE | WS_EX_APPWINDOW;
                 let (x, y) = (m.l + 200, m.t + 200);
                 let make = |ex, name: PCWSTR, style, x, y, w, h| CreateWindowExW(ex, w!("STATIC"), name, style, x, y, w, h, None, None, None, None).unwrap().0 as isize;
@@ -1224,7 +1230,7 @@ mod tests {
             THREAD.store(GetCurrentThreadId(), SeqCst);
             let timer = CreateWaitableTimerExW(None, PCWSTR::null(), CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS.0).unwrap();
             let (ask, asked) = channel::<Ask>();
-            std::thread::spawn(move || reader(asked));
+            crate::load::spawn(move || reader(asked));
             let mut device = None;
             let _ = Shown::new(paint::warm(&mut device).unwrap(), hwnd, &windows()[..1], screen(HWND::default()), 0, &Default::default(), None)
                 .and_then(|mut s| s.draw());

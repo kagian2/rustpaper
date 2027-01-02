@@ -20,11 +20,13 @@ use windows::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-use crate::{clips, config::Config, genie, grab, guard, overview, platform, shell, snip, start, switcher, tile::{self, Way, Word}};
+use crate::{clips, config::Config, genie, grab, guard, handy, overview, platform, shell, snip, spaces::{self, Hop}, start, switcher, tile::{self, Way, Word}};
 
 static TAB: AtomicBool = AtomicBool::new(false);
 static START: AtomicBool = AtomicBool::new(false);
 /// Anything at all needs the keys.
+/// Keys that stay on until they are pressed again.
+const LOCKS: [VIRTUAL_KEY; 3] = [VK_CAPITAL, VK_NUMLOCK, VK_SCROLL];
 static WANTED: AtomicBool = AtomicBool::new(false);
 /// A game was in front when the Windows key went down: its keys are its own.
 static GAME: AtomicBool = AtomicBool::new(false);
@@ -64,6 +66,10 @@ pub enum Say {
     Overview,
     Clips,
     Snip,
+    /// To another workspace, or with the window in use.
+    Space(Hop),
+    /// Caps Lock, Num Lock or Scroll Lock changed.
+    Locks(u16),
     /// The Windows key went down.
     Key,
 }
@@ -95,6 +101,8 @@ impl Say {
             Say::Key => 8,
             Say::Snip => 9,
             Say::Tell(w) => 10 + TELLS.iter().position(|t| *t == w).unwrap_or(0),
+            Say::Space(h) => 40 + h.number(),
+            Say::Locks(vk) => 80 + LOCKS.iter().position(|k| k.0 == vk).unwrap_or(0),
             Say::Tile(w) => 20 + TILES.iter().position(|t| *t == w).unwrap_or(0),
         }
     }
@@ -110,12 +118,14 @@ impl Say {
             8 => Say::Key,
             9 => Say::Snip,
             10..20 => Say::Tell(*TELLS.get(number - 10)?),
+            40..80 => Say::Space(Hop::from(number - 40)?),
+            80.. => Say::Locks(LOCKS.get(number - 80)?.0),
             _ => Say::Tile(*TILES.get(number.checked_sub(20)?)?),
         })
     }
 
     pub fn act(self) {
-        if !matches!(self, Say::Tell(_) | Say::Tile(_) | Say::Key | Say::Ready) {
+        if !matches!(self, Say::Tell(_) | Say::Tile(_) | Say::Key | Say::Ready | Say::Locks(_)) {
             platform::hurry();
         }
         match self {
@@ -133,6 +143,8 @@ impl Say {
             Say::Overview => overview::toggle(),
             Say::Clips => clips::open(),
             Say::Snip => snip::open(),
+            Say::Space(h) => spaces::hop(h),
+            Say::Locks(vk) => handy::lock_changed(VIRTUAL_KEY(vk)),
             Say::Key => shell::key_down(),
         }
     }
@@ -159,6 +171,8 @@ pub enum Part {
     Overview = 8,
     Clips = 16,
     Snip = 32,
+    Spaces = 64,
+    Locks = 128,
 }
 
 fn has(part: Part) -> bool {
@@ -171,7 +185,7 @@ pub fn parts() -> usize {
     }
     let all = [
         (TAB.load(SeqCst), Part::Tab), (START.load(SeqCst), Part::Start), (tile::on(), Part::Tile), (overview::on(), Part::Overview),
-        (clips::on(), Part::Clips), (snip::on(), Part::Snip),
+        (clips::on(), Part::Clips), (snip::on(), Part::Snip), (spaces::on(), Part::Spaces), (handy::tells_locks(), Part::Locks),
     ];
     // What cannot open leaves its keys to Windows.
     let off = (Part::Tab as usize | Part::Start as usize) & !(ALIVE.load(SeqCst) as usize);
@@ -232,7 +246,7 @@ pub fn fronted(window: HWND) {
     if MEANT.load(SeqCst) || BUSY.swap(true, SeqCst) {
         return;
     }
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         let began = Instant::now();
         MISSED.store(true, SeqCst);
         // Escape would be for somebody else once it is gone.
@@ -264,16 +278,16 @@ pub fn configure(c: &Config) {
     static BEGIN: Once = Once::new();
     TAB.store(c.switcher.on, SeqCst);
     START.store(c.start.on, SeqCst);
-    let any = c.switcher.on || c.start.on || c.tiling.on || c.overview.on || c.clipboard.on || c.snip.on || grab::on();
+    let any = c.switcher.on || c.start.on || c.tiling.on || c.overview.on || c.clipboard.on || c.snip.on || c.spaces.on || c.handy.caps || c.handy.peek || c.handy.paste || c.handy.again || grab::on();
     WANTED.store(any, SeqCst);
     if any {
         BEGIN.call_once(|| {
-            let looker = std::thread::spawn(|| loop {
+            let looker = crate::load::spawn(|| loop {
                 std::thread::park();
                 EXCLUSIVE.store(platform::exclusive_game(), SeqCst);
             });
             let _ = LOOKER.set(looker.thread().clone());
-            std::thread::spawn(run);
+            crate::load::spawn(run);
         });
     }
     guard::configure();
@@ -378,7 +392,9 @@ pub fn escape() {
 /// Press these together, for whoever listens.
 pub fn press(keys: &[u16]) {
     let key = |vk: u16, flags| {
-        let key = KEYBDINPUT { wVk: VIRTUAL_KEY(vk), dwFlags: flags, dwExtraInfo: OURS, ..Default::default() };
+        // Otherwise those of the number pad are meant.
+        let apart = if (0x21..=0x2E).contains(&vk) { KEYEVENTF_EXTENDEDKEY } else { KEYBD_EVENT_FLAGS(0) };
+        let key = KEYBDINPUT { wVk: VIRTUAL_KEY(vk), dwFlags: flags | apart, dwExtraInfo: OURS, ..Default::default() };
         INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: key } }
     };
     let down = keys.iter().map(|k| key(*k, KEYBD_EVENT_FLAGS(0)));
@@ -492,6 +508,25 @@ unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             }
         }
 
+        if !guard::helping() && handy::in_folders() {
+            if down {
+                let (shift, ctrl, other) = (held(VK_SHIFT), held(VK_CONTROL), held(VK_MENU) || held(VK_LWIN) || held(VK_RWIN));
+                let first = KEPT.load(SeqCst) != info.vkCode;
+                if handy::folder_key(vk, shift, ctrl, other, first) {
+                    KEPT.store(info.vkCode, SeqCst);
+                    return swallow;
+                }
+            } else if KEPT.load(SeqCst) == info.vkCode && matches!(vk, VK_SPACE | VK_V | VK_T | VK_ESCAPE) {
+                KEPT.store(0, SeqCst);
+                return swallow;
+            }
+        }
+        if !down && LOCKS.contains(&vk) && has(Part::Locks) {
+            say(Say::Locks(vk.0));
+        }
+        if down && vk == VK_F4 && info.flags.contains(LLKHF_ALTDOWN) && !guard::helping() && !held(vk) {
+            shell::closing();
+        }
         if !down && KEPT.load(SeqCst) == info.vkCode {
             KEPT.store(0, SeqCst);
         }
@@ -519,6 +554,11 @@ unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
             let ours = if let Some(w) = word.filter(|_| has(Part::Tile) && !platform::game_in_front()) {
                 if first || matches!(w, Word::Push(_)) {
                     say(Say::Tile(w));
+                }
+                true
+            } else if let Some(h) = Hop::keys(vk.0, shift, ctrl, alt).filter(|_| has(Part::Spaces) && !platform::game_in_front()) {
+                if first {
+                    say(Say::Space(h));
                 }
                 true
             } else if vk == VK_TAB && !ctrl && !alt && has(Part::Overview) {
@@ -589,6 +629,8 @@ mod tests {
         let mut all = vec![Say::Begin(false), Say::Begin(true), Say::Ready, Say::Menu, Say::MenuSoon, Say::Overview, Say::Clips, Say::Key, Say::Snip];
         all.extend(TELLS.map(Say::Tell));
         all.extend(TILES.map(Say::Tile));
+        all.extend((0..40).filter_map(Hop::from).map(Say::Space));
+        all.extend(LOCKS.map(|k| Say::Locks(k.0)));
         for s in &all {
             assert_eq!(Say::from(s.number()), Some(*s));
         }

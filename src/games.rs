@@ -174,7 +174,7 @@ pub fn look() {
     if !ON.load(SeqCst) || BUSY.swap(true, SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
+    crate::load::spawn(|| {
         let _ = unsafe { SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL) };
         let began = std::time::Instant::now();
         let steam = platform::steam_path();
@@ -365,6 +365,11 @@ fn vdf(text: &str) -> Option<Vec<(String, String)>> {
         }
     }
     (around.is_empty() && name.is_none()).then_some(out)
+}
+
+/// The folders with what Steam installed, and what it is loading.
+pub fn steam_folders() -> Vec<PathBuf> {
+    platform::steam_path().map(|s| libraries(&s)).unwrap_or_default().into_iter().map(|l| l.join("steamapps")).collect()
 }
 
 /// Every folder Steam keeps games in.

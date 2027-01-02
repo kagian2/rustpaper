@@ -74,7 +74,7 @@ pub fn configure(on: bool) {
     static START: std::sync::Once = std::sync::Once::new();
     if on {
         START.call_once(|| {
-            std::thread::spawn(run);
+            crate::load::spawn(run);
         });
     }
 }

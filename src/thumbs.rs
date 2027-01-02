@@ -78,7 +78,7 @@ pub fn generate(missing: Vec<Missing>) {
     if missing.is_empty() || BUSY.swap(true, SeqCst) {
         return;
     }
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         unsafe {
             let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         }

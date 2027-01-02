@@ -83,7 +83,7 @@ pub fn of(t: &Track) -> Option<Verse> {
         if !BUSY.swap(true, SeqCst) {
             *kept = Kept { song: Some(song), ..Default::default() };
             let t = t.clone();
-            std::thread::spawn(move || {
+            crate::load::spawn(move || {
                 fetch(&t);
                 BUSY.store(false, SeqCst);
                 widgets::poke();

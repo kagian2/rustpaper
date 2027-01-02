@@ -27,7 +27,7 @@ use crate::{
     geom::Rect,
     hint::Hint,
     platform::{self, class_name},
-    rules, scratch, shell, switcher, tap,
+    rules, scratch, shell, spaces, switcher, tap,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -90,7 +90,7 @@ pub fn configure(c: &config::Tiling, speed: u32) {
     *CONFIG.lock().unwrap() = Some((c.clone(), speed));
     ON.store(c.on, SeqCst);
     if c.on {
-        START.call_once(|| drop(std::thread::spawn(run)));
+        START.call_once(|| drop(crate::load::spawn(run)));
     }
     tell(Word::Look);
 }
@@ -426,6 +426,8 @@ impl Tiler {
                 }
                 let w = info.rcWork;
                 let edge = c.edge.min(200) as i32;
+                // Each workspace is like a desktop of its own.
+                let desktop = desktop ^ spaces::mark(&m.id);
                 Screen { place: (m.id, desktop), room: Rect::new(w.left + edge, w.top + edge, w.right - edge, w.bottom - edge), whole: m.rect }
             })
             .collect()
@@ -521,7 +523,7 @@ impl Tiler {
                 let stays = match at {
                     Some(i) => here.contains(&(w, i)),
                     // On another desktop it waits there; an unknown monitor was turned off.
-                    None => place.1 != desktop && unsafe { IsWindow(Some(HWND(w as _))) }.as_bool() && !here.iter().any(|x| x.0 == w),
+                    None => place.1 != desktop ^ spaces::mark(&place.0) && unsafe { IsWindow(Some(HWND(w as _))) }.as_bool() && !here.iter().any(|x| x.0 == w),
                 };
                 if !stays {
                     self.take_out(&place, w);
@@ -835,7 +837,8 @@ impl Tiler {
             let (_, all) = frame(h)?;
             let sent = self.told.get(&w)?.0;
             let at = platform::cursor()?;
-            let screens = self.screens(self.of(w)?.1);
+            let place = self.of(w)?;
+            let screens = self.screens(place.1 ^ spaces::mark(&place.0));
             let home = screens.iter().find(|s| Some(&s.place) == self.of(w).as_ref())?;
             // Pulled at its edge; on another monitor it may change by itself.
             let same = (all.right - all.left - sent.right + sent.left).abs() <= 4 && (all.bottom - all.top - sent.bottom + sent.top).abs() <= 4;

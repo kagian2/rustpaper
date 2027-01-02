@@ -42,7 +42,7 @@ pub fn hurry() {
         let _ = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
     }
     let back = BACK.get_or_init(|| {
-        let t = std::thread::spawn(|| loop {
+        let t = crate::load::spawn(|| loop {
             let left = UNTIL.load(SeqCst).saturating_sub(unsafe { GetTickCount64() });
             if left > 0 || HOLDS.load(SeqCst) > 0 {
                 std::thread::sleep(Duration::from_millis(left.max(50)));
@@ -86,12 +86,14 @@ impl Drop for Rush {
 /// Run something for good on threads of its own. When the graphics driver
 /// starts anew it may fail, and is begun again; its windows go with its thread.
 pub fn keep(name: &'static str, run: fn() -> anyhow::Result<()>, failed: fn()) {
-    std::thread::spawn(move || {
+    // Found under its own name when the load is measured.
+    let begin = move |f: Box<dyn FnOnce() -> anyhow::Result<()> + Send>| std::thread::Builder::new().name(name.into()).spawn(f).expect("starting a thread");
+    begin(Box::new(move || {
         let mut wait = 1;
         loop {
             let began = std::time::Instant::now();
-            match std::thread::spawn(run).join() {
-                Ok(Ok(())) => return,
+            match begin(Box::new(run)).join() {
+                Ok(Ok(())) => return Ok(()),
                 Ok(Err(e)) => log::error!("{name}: {e:#}"),
                 // The logger has told already.
                 Err(_) => {}
@@ -103,7 +105,7 @@ pub fn keep(name: &'static str, run: fn() -> anyhow::Result<()>, failed: fn()) {
             std::thread::sleep(Duration::from_secs(wait));
             wait = (wait * 2).min(60);
         }
-    });
+    }));
 }
 
 /// Sleep until this thread gets a message, an event of a hook, or `ms` pass.
@@ -168,6 +170,11 @@ pub fn held(window: HWND) -> bool {
 /// notices the smallest delay.
 pub fn moving() -> bool {
     HELD.load(Relaxed) != 0 || STIRRED.load(Relaxed) == u64::MAX && (tested() || unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) } < 0)
+}
+
+/// Changes whenever a window did something.
+pub fn stirred_at() -> u64 {
+    STIRRED.load(Relaxed)
 }
 
 /// How often to look at what is where: often while things happen, seldom once

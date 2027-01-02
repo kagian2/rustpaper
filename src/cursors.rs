@@ -56,7 +56,7 @@ pub fn configure(c: &config::Cursors) {
     let mut now = PACK.lock().unwrap();
     if *now != pack {
         *now = pack.clone();
-        std::thread::spawn(move || {
+        crate::load::spawn(move || {
             // One after the other, and only what is still wanted.
             static TURN: Mutex<()> = Mutex::new(());
             let _turn = TURN.lock().unwrap();

@@ -41,7 +41,7 @@ fn name(id: &str, px: u32) -> String {
 /// The library wrote down what it lacks. `done` is called if some of it is
 /// there now.
 pub fn wanted(done: fn()) {
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         let mut none = NONE.lock().unwrap();
         let none = none.get_or_insert_with(|| {
             tidy(&dir());
@@ -83,8 +83,8 @@ fn tidy(dir: &Path) {
 
 fn make(id: &str, px: u32, to: &Path) -> Result<()> {
     let load = |size| {
-        icons::load(&format!("shell:AppsFolder\\{id}"), size).or_else(|e| match program(id) {
-            Some(file) => icons::load(&file, size),
+        icons::original(&format!("shell:AppsFolder\\{id}"), size).or_else(|e| match program(id) {
+            Some(file) => icons::original(&file, size),
             None => Err(e),
         })
     };

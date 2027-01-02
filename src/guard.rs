@@ -170,7 +170,7 @@ pub fn help() -> Result<()> {
         PROCESS.store(id as usize, SeqCst);
         MASTER.store(window.0 as isize, SeqCst);
         HELPING.store(true, SeqCst);
-        std::thread::spawn(tap::listen);
+        crate::load::spawn(tap::listen);
         WaitForSingleObject(HANDLE(process as _), INFINITE);
     }
     Ok(())
@@ -235,7 +235,7 @@ fn begin() {
     if level(unsafe { GetCurrentProcess() }).is_some_and(|l| l >= 0x3000) {
         return;
     }
-    std::thread::spawn(|| match tasks(&["/run", "/tn", TASK]) {
+    crate::load::spawn(|| match tasks(&["/run", "/tn", TASK]) {
         Ok(()) => log::debug!("keys: the helper was started"),
         Err(e) => log::warn!("keys: the helper did not start: {e:#}"),
     });

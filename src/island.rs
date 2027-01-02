@@ -23,13 +23,13 @@ use windows::Win32::{
     UI::{Controls::WM_MOUSELEAVE, HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 use windows_core::{HSTRING, w};
-use windows_numerics::Matrix3x2;
+use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::{
     audio,
     config::{self, Show},
     geom::Rect,
-    lyrics,
+    live, lyrics,
     media::{self, Button, Track},
     paint::{Align, Canvas, faded, rect},
     platform,
@@ -41,7 +41,7 @@ use crate::{
 
 /// The window, in units of 1/96 inch before scaling. The pill moves inside it.
 const W: f32 = 440.0;
-const H: f32 = 480.0;
+const H: f32 = 580.0;
 const LOOK: Duration = Duration::from_millis(250);
 /// How long a new song stays in sight when windows are in the way.
 const PEEK: Duration = Duration::from_secs(4);
@@ -52,6 +52,9 @@ const STATS: f32 = 56.0;
 /// Of the tabs below it, and what they show.
 const TABS: f32 = 40.0;
 const PAGE: f32 = 122.0;
+/// Of something that goes on, like a download, and how many of them fit.
+const LINE: f32 = 40.0;
+const LINES: usize = 3;
 const ROW: f32 = 28.0;
 /// What fits on a page.
 const ROWS: usize = 4;
@@ -76,6 +79,8 @@ enum Press {
     Tick(usize),
     Clear,
     Copy(String),
+    /// What goes on, by its number.
+    Live(usize),
 }
 
 static CONFIG: Mutex<Option<config::Island>> = Mutex::new(None);
@@ -86,6 +91,7 @@ static WINDOW: AtomicIsize = AtomicIsize::new(0);
 pub fn configure(c: &config::Island) {
     *CONFIG.lock().unwrap() = Some(c.clone());
     volume::follow(c.on && c.volume);
+    live::configure(c.on && c.live);
     if c.on {
         begin();
     }
@@ -100,7 +106,7 @@ pub fn ring() {
 fn begin() {
     static START: Once = Once::new();
     START.call_once(|| {
-        std::thread::spawn(|| {
+        crate::load::spawn(|| {
             if let Err(e) = run() {
                 log::error!("island: {e:#}");
             }
@@ -299,6 +305,10 @@ struct Island {
     at_edge: u32,
     region: (i32, i32, i32, i32),
     tab: Tab,
+    /// What goes on, and what just happened, for which the pill grows.
+    live: Vec<live::Item>,
+    news: Option<live::News>,
+    tell: Spring,
 }
 
 pub fn clock_text(hour: u16, minute: u16, hours24: bool) -> String {
@@ -387,6 +397,11 @@ impl Island {
         }
         let left = timer::left().map(timer::short);
         changed |= left != self.timer || over != self.over;
+        let (live, news) = if c.on && c.live { (live::now(), live::news()) } else { Default::default() };
+        // What it was stays, for the time it takes to fade.
+        changed |= live != self.live || news.is_some() != (self.tell.to > 0.0) || news.is_some() && news != self.news;
+        self.tell.to = news.is_some() as u8 as f32;
+        (self.live, self.news) = (live, news.or(self.news.take()));
         (self.timer, self.over) = (left, over);
         let t = unsafe { GetLocalTime() };
         changed |= std::mem::replace(&mut self.dyed, theme::turn()) != self.dyed;
@@ -422,7 +437,7 @@ impl Island {
             self.peek = Some(Instant::now() - PEEK + Duration::from_millis(900));
         }
         let peeking = self.peek.is_some_and(|p| p.elapsed() < PEEK);
-        let content = c.clock || c.date || self.track.is_some() || self.timer.is_some() || self.sound.mic_off;
+        let content = c.clock || c.date || self.track.is_some() || self.timer.is_some() || self.sound.mic_off || self.running().is_some();
         let level = if self.sound.quiet { 0.0 } else { self.sound.level as f32 / 100.0 };
         if self.shown.at == 0.0 {
             // Nobody sees it change.
@@ -430,7 +445,7 @@ impl Island {
             self.reading = None;
         }
         self.level.to = level;
-        self.shown.to = if !quiet && (loud || content && (free || peeking) || self.over.is_some()) { 1.0 } else { 0.0 };
+        self.shown.to = if !quiet && (loud || content && (free || peeking) || self.over.is_some() || self.tell.to > 0.0) { 1.0 } else { 0.0 };
         // On its way out it stays what it was.
         if loud || over || self.shown.to > 0.0 {
             self.loud.to = (loud && !over && self.over.is_none()) as u8 as f32;
@@ -444,13 +459,19 @@ impl Island {
             timer::hush();
         }
         self.open.to = over as u8 as f32;
+        if over && self.tell.to > 0.0 {
+            live::hush();
+            self.tell.to = 0.0;
+        }
         self.ring.to = self.over.is_some() as u8 as f32;
         let c = &self.config;
         let sign = if self.sound.mic_off { 24.0 } else { 0.0 };
         let (stats, wide) = if c.stats || c.more { (if c.stats { STATS } else { 0.0 }, 400.0) } else { (0.0, 260.0) };
-        let stats = stats + if c.more { TABS + PAGE } else { 0.0 };
+        let stats = stats + if c.more { TABS + PAGE } else { 0.0 } + self.lines();
+        let wide = if self.live.is_empty() { wide } else { 400.0 };
         (self.w.to, self.h.to) = match (over, &self.track) {
             _ if self.over.is_some() => (236.0, 72.0),
+            (false, _) if self.tell.to > 0.0 && self.loud.to == 0.0 => (320.0, 64.0),
             (true, Some(_)) => (400.0, stats + if c.clock || c.date || self.timer.is_some() || self.sound.mic_off { 206.0 } else { 176.0 }),
             (true, None) => (wide, stats + if self.timer.is_some() { 134.0 } else { 112.0 }),
             _ if self.loud.to > 0.0 => (if self.sound.about == About::Speakers { 232.0 } else { 172.0 }, 36.0),
@@ -468,9 +489,31 @@ impl Island {
         };
     }
 
-    /// What the timer takes at the right of the small pill.
+    /// What the timer, and what goes on, take at the right of the small pill.
     fn timer_room(&self) -> f32 {
-        self.timer.as_ref().map_or(0.0, |t| 26.0 + 7.6 * t.len() as f32)
+        self.timer.as_ref().map_or(0.0, |t| 26.0 + 7.6 * t.len() as f32) + self.live_room()
+    }
+
+    fn live_room(&self) -> f32 {
+        self.running().map_or(0.0, |i| 26.0 + 7.8 * i.short().len() as f32)
+    }
+
+    /// What the small pill says of all that goes on. A headset is only worth
+    /// a word when it comes or runs low.
+    fn running(&self) -> Option<&live::Item> {
+        self.live.iter().find(|i| i.kind != live::Kind::Headset)
+    }
+
+    /// The height of what goes on, in the open one.
+    fn lines(&self) -> f32 {
+        self.live.len().min(LINES) as f32 * LINE
+    }
+
+    /// Where the first of them is.
+    fn lines_at(&self) -> (f32, f32) {
+        let (c, r) = (&self.config, self.pill());
+        let below = if c.stats { STATS } else { 0.0 } + if c.more { TABS + PAGE } else { 0.0 };
+        (r.left + 14.0, r.top + self.h.to - below - self.lines() - 4.0)
     }
 
     fn playing(&self) -> bool {
@@ -478,7 +521,7 @@ impl Island {
     }
 
     fn frame(&mut self, seconds: f32) -> Result<()> {
-        for s in [&mut self.w, &mut self.h, &mut self.shown, &mut self.open, &mut self.ring, &mut self.loud, &mut self.level] {
+        for s in [&mut self.w, &mut self.h, &mut self.shown, &mut self.open, &mut self.ring, &mut self.tell, &mut self.loud, &mut self.level] {
             s.step(seconds);
         }
         let bands = audio::bands();
@@ -527,6 +570,15 @@ impl Island {
             Press::Tick(i) => todo::tick(i),
             Press::Clear => todo::clear_done(),
             Press::Copy(id) => clips::take(&id, None),
+            Press::Live(n) => {
+                let Some(what) = self.live.get(n).map(|i| i.open.clone()).filter(|o| !o.is_empty()) else { return };
+                crate::load::spawn(move || {
+                    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+                    if let Err(e) = crate::apps::open(&what, "") {
+                        log::warn!("island: {e:#}");
+                    }
+                });
+            }
         }
     }
 
@@ -539,9 +591,13 @@ impl Island {
 
     /// Everything in the lower half that can be clicked.
     fn presses(&self) -> Vec<(Press, D2D_RECT_F)> {
+        let (x, y) = self.lines_at();
+        let lines = self.live.iter().take(LINES).enumerate().filter(|(_, i)| !i.open.is_empty());
+        let lines = lines.map(|(n, _)| (Press::Live(n), rect(x, y + n as f32 * LINE, self.w.to - 28.0, LINE)));
         if !self.config.more {
-            return Vec::new();
+            return lines.collect();
         }
+        let lines = lines.collect::<Vec<_>>();
         let (x, y) = self.page();
         let wide = self.w.to - 40.0;
         let each = wide / ALL_TABS.len() as f32;
@@ -566,6 +622,7 @@ impl Island {
             }
             Tab::Copied => all.extend(clips::list("").into_iter().take(ROWS).enumerate().map(|(i, c)| (Press::Copy(c.1), rect(x, y + i as f32 * ROW, wide, ROW)))),
         }
+        all.extend(lines);
         all
     }
 
@@ -622,6 +679,7 @@ impl Island {
                     p.pill(r, 13.0, faded(skin.mark(if on { 0.16 } else { 0.09 }), alpha))?;
                     p.line("Clear done", 11.5, 600, Align::Center, r, ink)?;
                 }
+                Press::Live(_) => {}
                 Press::Copy(id) => {
                     if on {
                         p.pill(r, 9.0, faded(skin.mark(0.08), alpha))?;
@@ -700,7 +758,7 @@ impl Island {
             // Nothing sticks out while the pill changes size.
             p.dc.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
-        let small = (1.0 - self.open.at.max(self.ring.at) * 2.5).min(1.0);
+        let small = (1.0 - self.open.at.max(self.ring.at).max(self.tell.at) * 2.5).min(1.0);
         let loud = small.min((self.loud.at - 0.35) / 0.65);
         let small = small.min(1.0 - self.loud.at * 2.5);
         if loud > 0.0 {
@@ -720,6 +778,19 @@ impl Island {
             p.text("Time is up", 16.0, true, Align::Left, rect(x + 62.0, y + h / 2.0 - 22.0, w - 76.0, 24.0), faded(ink, rings))?;
             p.text(&long, 13.0, false, Align::Left, rect(x + 62.0, y + h / 2.0 + 1.0, w - 76.0, 20.0), faded(dim, rings))?;
         }
+        let tells = (self.tell.at - 0.35) / 0.65 * (1.0 - self.open.at.max(self.ring.at).clamp(0.0, 1.0));
+        if tells > 0.0 && let Some(n) = &self.news {
+            self.sign(p, n.kind, 20.0, rect(x + 18.0, y, 28.0, h), faded(ink, tells), tells)?;
+            let room = w - 76.0 - if n.part.is_some() { 40.0 } else { 0.0 };
+            p.line(&n.title, 14.5, 600, Align::Left, rect(x + 58.0, y + h / 2.0 - 21.0, room, 22.0), faded(ink, tells))?;
+            p.line(&n.about, 12.5, 400, Align::Left, rect(x + 58.0, y + h / 2.0 + 1.0, room, 18.0), faded(dim, tells))?;
+            if let Some(part) = n.part {
+                self.circle(p, x + w - 34.0, y + h / 2.0, 13.0, part, if n.kind == live::Kind::Headset && part <= 0.2 { skin.bad } else { ink }, tells)?;
+                if part >= 1.0 {
+                    p.glyph('\u{E73E}', 11.0, rect(x + w - 47.0, y + h / 2.0 - 13.0, 26.0, 26.0), faded(ink, tells))?;
+                }
+            }
+        }
         if small > 0.0 {
             // The timer has the right end for itself.
             let room = self.timer_room();
@@ -727,6 +798,15 @@ impl Island {
             if let Some(t) = &self.timer {
                 p.glyph('\u{E916}', 13.0, rect(x + w - 5.0, y, 16.0, 36.0), faded(dim, small))?;
                 p.text(t, 14.0, true, Align::Left, rect(x + w + 16.0, y, room, 36.0), faded(ink, small))?;
+            }
+            if let Some(i) = self.running() {
+                let x = x + w + room - self.live_room();
+                let box_ = rect(x - 6.0, y, 18.0, 36.0);
+                match i.part {
+                    Some(part) => self.circle(p, x + 3.0, y + 18.0, 6.5, part, ink, small)?,
+                    None => self.sign(p, i.kind, 13.0, box_, faded(dim, small), small)?,
+                }
+                p.text(&i.short(), 14.0, true, Align::Left, rect(x + 16.0, y, self.live_room(), 36.0), faded(ink, small))?;
             }
             let date = format!("{} {} {}", &day[..3], today.wDay, &month[..3]);
             // Time on the left and date on the right, between cover and bars.
@@ -812,6 +892,7 @@ impl Island {
                     p.glyph(MIC_OFF, 15.0, rect(x + 20.0, y + 70.0, 20.0, 22.0), faded(ink, 0.8 * large))?;
                 }
             }
+            self.going_on(p, large.min(1.0))?;
             if c.stats {
                 let below = if c.more { TABS + PAGE } else { 0.0 };
                 self.stats(p, x, y + self.h.to - below - STATS - 2.0, w, large)?;
@@ -821,6 +902,75 @@ impl Island {
             }
         }
         unsafe { p.dc.PopAxisAlignedClip() };
+        Ok(())
+    }
+
+    fn sign(&self, p: &Paint, kind: live::Kind, size: f32, r: D2D_RECT_F, c: D2D1_COLOR_F, alpha: f32) -> Result<()> {
+        let sign = match kind {
+            live::Kind::Call => '\u{E717}',
+            live::Kind::Download => '\u{E896}',
+            live::Kind::Headset => '\u{E7F6}',
+            live::Kind::Recording => {
+                let d = size * 0.72;
+                let round = rect((r.left + r.right - d) / 2.0, (r.top + r.bottom - d) / 2.0, d, d);
+                return p.pill(round, d / 2.0, faded(skin().bad, alpha));
+            }
+        };
+        p.glyph(sign, size, r, c)
+    }
+
+    /// A ring that closes as something gets done.
+    #[allow(clippy::too_many_arguments)]
+    fn circle(&self, p: &Paint, x: f32, y: f32, radius: f32, part: f32, c: D2D1_COLOR_F, alpha: f32) -> Result<()> {
+        let thick = (radius / 4.5).max(2.0);
+        p.outline(rect(x - radius, y - radius, radius * 2.0, radius * 2.0), radius, thick, faded(c, 0.22 * alpha))?;
+        let part = part.clamp(0.0, 1.0);
+        if part <= 0.0 {
+            return Ok(());
+        }
+        // It begins at the top. A whole one would end where it began, and be none.
+        let turn = part.min(0.9995) * std::f32::consts::TAU;
+        let r = radius - thick / 2.0;
+        unsafe {
+            let shape = p.dc.GetFactory()?.CreatePathGeometry()?;
+            let sink = shape.Open()?;
+            sink.BeginFigure(Vector2 { X: x, Y: y - r }, D2D1_FIGURE_BEGIN_HOLLOW);
+            sink.AddArc(&D2D1_ARC_SEGMENT {
+                point: Vector2 { X: x + r * turn.sin(), Y: y - r * turn.cos() },
+                size: D2D_SIZE_F { width: r, height: r },
+                rotationAngle: 0.0,
+                sweepDirection: D2D1_SWEEP_DIRECTION_CLOCKWISE,
+                arcSize: if part > 0.5 { D2D1_ARC_SIZE_LARGE } else { D2D1_ARC_SIZE_SMALL },
+            });
+            sink.EndFigure(D2D1_FIGURE_END_OPEN);
+            sink.Close()?;
+            p.dc.DrawGeometry(&shape, &p.brush(faded(c, alpha))?, thick, None);
+        }
+        Ok(())
+    }
+
+    /// Downloads and the like, each in a line of the open one.
+    fn going_on(&self, p: &Paint, alpha: f32) -> Result<()> {
+        let skin = skin();
+        let mouse = MOUSE.with_borrow(|m| m.at);
+        let (x, y) = self.lines_at();
+        let wide = self.w.to - 28.0;
+        let (ink, dim) = (faded(skin.ink(0.95), alpha), faded(skin.ink(0.6), alpha));
+        for (n, i) in self.live.iter().take(LINES).enumerate() {
+            let r = rect(x, y + n as f32 * LINE, wide, LINE);
+            if !i.open.is_empty() && inside(r, mouse.0, mouse.1) {
+                p.pill(r, 11.0, faded(skin.mark(0.08), alpha))?;
+            }
+            self.sign(p, i.kind, 15.0, rect(r.left + 8.0, r.top, 24.0, LINE), ink, alpha)?;
+            let about = p.line_width(&i.about, 12.5, 400)?.ceil() + 2.0;
+            let end = r.right - 10.0 - if i.part.is_some() { 26.0 } else { 0.0 };
+            p.line(&i.about, 12.5, 400, Align::Right, rect(end - about, r.top, about, LINE), dim)?;
+            p.line(&i.name, 13.0, 600, Align::Left, rect(r.left + 42.0, r.top, (end - about - 12.0 - r.left - 42.0).max(1.0), LINE), ink)?;
+            if let Some(part) = i.part {
+                let low = i.kind == live::Kind::Headset && part <= 0.2;
+                self.circle(p, r.right - 17.0, r.top + LINE / 2.0, 7.5, part, if low { skin.bad } else { skin.text }, alpha)?;
+            }
+        }
         Ok(())
     }
 
@@ -921,6 +1071,7 @@ fn run() -> Result<()> {
             at_edge: 0,
             region: Default::default(),
             tab: Tab::default(),
+            live: Vec::new(), news: None, tell: Spring::new(0.0),
         };
         let (mut look_at, mut last) = (Instant::now(), Instant::now());
         let mut visible = false;
@@ -945,7 +1096,7 @@ fn run() -> Result<()> {
                 look_at = Instant::now() + LOOK;
             }
             i.aim();
-            let moving = ![i.w, i.h, i.shown, i.open, i.ring, i.loud, i.level].iter().all(Spring::still);
+            let moving = ![i.w, i.h, i.shown, i.open, i.ring, i.tell, i.loud, i.level].iter().all(Spring::still);
             let in_sight = i.shown.at > 0.0 || i.shown.to > 0.0;
             if in_sight != visible {
                 visible = in_sight;
@@ -1070,6 +1221,7 @@ mod tests {
                     at_edge: 0,
                     region: Default::default(),
                     tab: Tab::default(),
+            live: Vec::new(), news: None, tell: Spring::new(0.0),
                 };
                 MOUSE.with_borrow_mut(|m| m.over = open);
                 i.shown.to = 1.0;
@@ -1082,6 +1234,54 @@ mod tests {
                 p.snapshot().unwrap().save(dir.join(format!("island_{name}.png"))).unwrap();
             }
         }
+    }
+
+    /// Files `live_*.png` into `RP_SHOTS`. Opens no window.
+    #[test]
+    #[ignore]
+    fn picture_of_what_goes_on() {
+        theme::wear();
+        let dir = std::path::PathBuf::from(std::env::var("RP_SHOTS").unwrap());
+        let d3d = crate::paint::device().unwrap();
+        let item = |kind, name: &str, about: &str, part, open: &str| live::Item { kind, name: name.into(), about: about.into(), part, open: open.into() };
+        let all = vec![
+            item(live::Kind::Call, "In a call on Discord", "12:31", None, "a"), item(live::Kind::Download, "A game with quite a long name that goes on", "34% of 61.2 GB", Some(0.34), "a"),
+            item(live::Kind::Headset, "EDIFIER W820NB", "20%", Some(0.2), ""),
+        ];
+        let news = |kind, title: &str, about: &str, part| live::News { kind, title: title.into(), about: about.into(), part, at: Instant::now() };
+        let song = Track { title: "A song".into(), artist: "Somebody".into(), playing: true, position: 50.0, length: 200.0, seen: Instant::now(), cover_id: 0, cover: None };
+        let call = all[..1].to_vec();
+        for (name, live, news, song, open, more) in [
+            ("call", call.clone(), None, None, false, true), ("load", all[1..].to_vec(), None, Some(song.clone()), false, true),
+            ("recording", vec![item(live::Kind::Recording, "Recording with OBS", "1:04:31", None, "")], None, None, false, true),
+            ("done", Vec::new(), Some(news(live::Kind::Download, "holiday pictures.zip", "Downloaded", Some(1.0))), None, false, true),
+            ("headset", call, Some(news(live::Kind::Headset, "EDIFIER W820NB", "Connected, 80%", Some(0.8))), None, false, true),
+            ("open", all.clone(), None, None, true, true), ("open_song", all.clone(), None, Some(song), true, true), ("open_short", all, None, None, true, false),
+        ] {
+            let mut i = Island {
+                hwnd: HWND::default(), paint: None, area: Rect::default(),
+                config: config::Island { on: true, more, stats: more, ..Default::default() },
+                w: Spring::new(92.0), h: Spring::new(36.0), shown: Spring::new(1.0), open: Spring::new(0.0),
+                timer: None, over: None, ring: Spring::new(0.0), levels: [0.5; 5], track: song, peek: None, verse: None,
+                minute: (13, 45), dyed: 0, loud: Spring::new(0.0), level: Spring::new(0.0), loud_at: None,
+                sound: Sound { level: 40, quiet: false, mic_off: false, news: 0, about: About::Speakers },
+                reading: None, around: None, game: false, free: true, at_edge: 0, region: Default::default(), tab: Tab::Today,
+                tell: Spring::new(news.is_some() as u8 as f32), live, news,
+            };
+            MOUSE.with_borrow_mut(|m| m.over = open);
+            i.shown.to = 1.0;
+            i.aim();
+            for s in [&mut i.w, &mut i.h, &mut i.open, &mut i.ring, &mut i.tell] {
+                *s = Spring::new(s.to);
+            }
+            let p = Paint { canvas: Canvas::bare(d3d.clone(), ((W * 2.0) as u32, (H * 2.0) as u32), 2.0).unwrap(), cover: None };
+            p.frame(|| i.contents(&p, i.pill())).unwrap();
+            let r = i.pill();
+            assert!(r.bottom + 32.0 - i.config.gap as f32 <= H, "{name} is too high");
+            let shot = p.snapshot().unwrap();
+            image::imageops::crop_imm(&shot, 0, 0, (W * 2.0) as u32, (r.bottom * 2.0) as u32 + 16).to_image().save(dir.join(format!("live_{name}.png"))).unwrap();
+        }
+        MOUSE.with_borrow_mut(|m| m.over = false);
     }
 
     #[test]
@@ -1138,7 +1338,7 @@ mod tests {
                 h: Spring::new(0.0), shown: Spring::new(1.0), open: Spring::new(open as u8 as f32), levels: [0.4, 0.9, 0.6, 0.75, 0.3],
                 loud: Spring::new(loud as u8 as f32), level: Spring::new(if sound.quiet { 0.0 } else { sound.level as f32 / 100.0 }), loud_at: None,
                 sound, reading: Some(reading.clone()), track: with.then(|| song.clone()), peek: None, verse: None, minute: (21, 47), around: None, dyed: 0, timer: None, over: None, ring: Spring::new(0.0),
-                game: false, free: true, at_edge: 0, region: Default::default(), tab: [Tab::Today, Tab::Tasks, Tab::Copied][n % 3],
+                game: false, free: true, at_edge: 0, region: Default::default(), tab: [Tab::Today, Tab::Tasks, Tab::Copied][n % 3], live: Vec::new(), news: None, tell: Spring::new(0.0),
             };
             MOUSE.with_borrow_mut(|m| m.over = open);
             i.aim();
@@ -1167,7 +1367,7 @@ mod tests {
                 hwnd: HWND::default(), paint: None, area: Rect::default(), config: config::Island::default(), w: Spring::new(0.0), h: Spring::new(0.0),
                 shown: Spring::new(1.0), open: Spring::new(open as u8 as f32), levels: [0.4, 0.9, 0.6, 0.75, 0.3], loud: Spring::new(0.0), level: Spring::new(0.0),
                 loud_at: None, sound: usual, reading: Some(reading.clone()), track: Some(song.clone()), peek: None, verse: None, minute: (21, 47), around: None, dyed: 0,
-                timer: None, over: None, ring: Spring::new(0.0), game: false, free: true, at_edge: 0, region: Default::default(), tab,
+                timer: None, over: None, ring: Spring::new(0.0), game: false, free: true, at_edge: 0, region: Default::default(), tab, live: Vec::new(), news: None, tell: Spring::new(0.0),
             };
             MOUSE.with_borrow_mut(|m| *m = Mouse { over: open, at: (-9.0, -9.0), ..Default::default() });
             i.aim();

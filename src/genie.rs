@@ -23,7 +23,11 @@ use windows::Win32::{
     UI::WindowsAndMessaging::*,
 };
 use windows_core::{BOOL, Interface, w};
-use crate::{config::{Curve, Flow}, glass::{Dwm, Picture, unseen}};
+use crate::{
+    config::{Appear, Curve, Flow},
+    glass::{Dwm, Picture, unseen},
+    paint::{Canvas, rect},
+};
 
 /// Seconds.
 const LENGTH: f32 = 0.3;
@@ -71,6 +75,8 @@ pub enum Move {
     Rise((i32, i32)),
     /// From where it was to where it is now.
     Glide(Place),
+    /// It was just opened.
+    Open(Appear),
 }
 
 fn smooth(t: f32) -> f32 {
@@ -114,6 +120,94 @@ enum Order {
     Shift(Vec<Shift>, f32),
     /// Have a picture of this part of a window ready behind it, or none.
     Wait(Option<(isize, RECT, RECT)>),
+    /// All windows of a monitor go, and others come. Says when the pictures
+    /// are in place, and again when they have moved.
+    Slide(Slide, f32, Sender<()>),
+    Go,
+    Arrived,
+    /// How a window looks that may close next. It waits behind it.
+    Ghost(Box<Ghost>),
+    /// It has closed.
+    Vanish(isize, Appear, f32),
+}
+
+/// One workspace makes room for another, see `spaces.rs`. The windows in front
+/// come first.
+#[derive(Clone, Debug)]
+pub struct Slide {
+    pub leave: Vec<isize>,
+    pub come: Vec<isize>,
+    pub monitor: RECT,
+    /// Which way everything moves: -1 is to the left.
+    pub way: i32,
+}
+
+/// What a window looked like, as BGRA.
+pub struct Ghost {
+    pub window: isize,
+    pub at: RECT,
+    pub px: Vec<u8>,
+    /// How round its corners are, in pixels.
+    pub round: f32,
+}
+
+/// A slide that has its pictures in place, exactly over the windows.
+pub struct Ready {
+    windows: Vec<isize>,
+    told: Receiver<()>,
+}
+
+/// Get ready to slide the windows of a monitor away and others in. The real
+/// ones may go as soon as this is there.
+pub fn slide(s: Slide, speed: u32) -> Option<Ready> {
+    prepare();
+    let windows: Vec<isize> = s.leave.iter().chain(&s.come).copied().collect();
+    MOVING.lock().unwrap().extend(&windows);
+    let (tell, told) = channel();
+    let ready = Ready { windows, told };
+    let order = Order::Slide(s, speed.clamp(30, 300) as f32 / 100.0, tell);
+    let sent = JOBS.lock().unwrap().as_ref().is_some_and(|j| j.send(order).is_ok());
+    (sent && ready.told.recv_timeout(Duration::from_millis(600)).is_ok()).then_some(ready)
+}
+
+impl Ready {
+    /// Move them, until they are there or `over` says that nobody waits.
+    pub fn go(&self, over: impl Fn() -> bool) {
+        if let Some(j) = JOBS.lock().unwrap().as_ref() {
+            let _ = j.send(Order::Go);
+        }
+        let until = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < until && !over() {
+            match self.told.recv_timeout(Duration::from_millis(4)) {
+                Err(RecvTimeoutError::Timeout) => {}
+                _ => return,
+            }
+        }
+    }
+}
+
+/// The real ones are there by now, and the pictures go.
+impl Drop for Ready {
+    fn drop(&mut self) {
+        self.windows.iter().for_each(|w| done(*w));
+        if let Some(j) = JOBS.lock().unwrap().as_ref() {
+            let _ = j.send(Order::Arrived);
+        }
+    }
+}
+
+/// Have the picture of a window behind it, for when it closes.
+pub fn ghost(g: Ghost) {
+    if let Some(j) = JOBS.lock().unwrap().as_ref() {
+        let _ = j.send(Order::Ghost(Box::new(g)));
+    }
+}
+
+/// That window has closed: its picture goes away softly.
+pub fn vanish(window: isize, how: Appear, speed: u32) {
+    if let Some(j) = JOBS.lock().unwrap().as_ref() {
+        let _ = j.send(Order::Vanish(window, how, speed.clamp(30, 300) as f32 / 100.0));
+    }
 }
 
 static JOBS: Mutex<Option<Sender<Order>>> = Mutex::new(None);
@@ -124,7 +218,7 @@ pub fn prepare() {
     if jobs.is_none() {
         let (send, get) = channel();
         *jobs = Some(send);
-        std::thread::spawn(move || {
+        crate::load::spawn(move || {
             if let Err(e) = run(get) {
                 log::warn!("window animations: {e:#}");
             }
@@ -212,8 +306,10 @@ fn run(jobs: Receiver<Order>) -> Result<()> {
     let mut shop = Shop::new()?;
     // Several can move at once, as when everything is minimized.
     let mut acts: Vec<Act> = Vec::new();
+    let mut ghosts: Vec<Leaving> = Vec::new();
+    let mut sliding: Option<Sliding> = None;
     loop {
-        let next = match acts.iter().map(|a| a.end).min() {
+        let next = match acts.iter().map(|a| a.end).chain(ghosts.iter().map(|s| s.end)).chain(sliding.iter().filter_map(|s| s.end)).min() {
             Some(end) => jobs.recv_timeout(end.saturating_duration_since(Instant::now())),
             None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
@@ -226,6 +322,46 @@ fn run(jobs: Receiver<Order>) -> Result<()> {
                     log::debug!("no picture behind the window: {e:#}");
                 }
             }
+            Ok(Order::Slide(s, speed, tell)) => {
+                shop.away();
+                let ours: Vec<isize> = s.leave.iter().chain(&s.come).copied().collect();
+                while let Some(i) = acts.iter().position(|a| ours.contains(&(a.window.0 as isize))) {
+                    shop.finish(acts.swap_remove(i));
+                }
+                let began = Instant::now();
+                match shop.slide(s, speed, tell) {
+                    Ok(s) => {
+                        log::debug!("a workspace may slide after {:?}", began.elapsed());
+                        if let Some(old) = sliding.replace(s) {
+                            shop.clear_stage(old.stage, Vec::new());
+                        }
+                    }
+                    Err(e) => log::debug!("no slide: {e:#}"),
+                }
+            }
+            Ok(Order::Go) => {
+                if let Some(Err(e)) = sliding.as_mut().map(|s| shop.go(s)) {
+                    log::debug!("no slide: {e:#}");
+                }
+            }
+            Ok(Order::Arrived) => {
+                if let Some(s) = sliding.take() {
+                    // Not before the real ones are seen.
+                    let _ = unsafe { DwmFlush() };
+                    shop.clear_stage(s.stage, Vec::new());
+                }
+            }
+            Ok(Order::Ghost(g)) => {
+                shop.away();
+                if let Err(e) = shop.haunt(*g) {
+                    log::debug!("no picture of a window that may close: {e:#}");
+                }
+            }
+            Ok(Order::Vanish(window, how, speed)) => match shop.vanish(window, how, speed) {
+                Ok(Some(s)) => ghosts.push(s),
+                Ok(None) => {}
+                Err(e) => log::debug!("a window closes: {e:#}"),
+            },
             Ok(Order::Play(job)) => {
                 let window = job.window;
                 let old = acts.iter().position(|a| a.window.0 as isize == window).map(|i| acts.swap_remove(i));
@@ -274,6 +410,10 @@ fn run(jobs: Receiver<Order>) -> Result<()> {
                 for a in acts {
                     shop.finish(a);
                 }
+                ghosts.into_iter().for_each(|s| shop.clear_stage(s.stage, Vec::new()));
+                if let Some(s) = sliding {
+                    shop.clear_stage(s.stage, Vec::new());
+                }
                 shop.away();
                 return Ok(());
             }
@@ -281,6 +421,14 @@ fn run(jobs: Receiver<Order>) -> Result<()> {
         let now = Instant::now();
         while let Some(i) = acts.iter().position(|a| a.end <= now) {
             shop.finish(acts.swap_remove(i));
+        }
+        while let Some(i) = ghosts.iter().position(|s| s.end <= now) {
+            shop.clear_stage(ghosts.swap_remove(i).stage, Vec::new());
+        }
+        // Whoever asked for it shows the real ones now, and tells when.
+        if let Some(s) = sliding.as_mut().filter(|s| s.end.is_some_and(|e| e <= now)) {
+            s.end = None;
+            let _ = s.tell.send(());
         }
         unsafe {
             let mut msg = MSG::default();
@@ -291,6 +439,11 @@ fn run(jobs: Receiver<Order>) -> Result<()> {
             if shop.device.GetDeviceRemovedReason().is_err() {
                 for a in acts.drain(..) {
                     shop.finish(a);
+                }
+                ghosts.drain(..).for_each(|s| shop.clear_stage(s.stage, Vec::new()));
+                if let Some(s) = sliding.take() {
+                    let _ = s.tell.send(());
+                    shop.clear_stage(s.stage, Vec::new());
                 }
                 shop = Shop::new()?;
             }
@@ -470,7 +623,7 @@ pub struct Place {
     pub seen: RECT,
     /// With that border. Up to date at once, while the other one lags.
     pub all: RECT,
-    border: (i32, i32),
+    pub border: (i32, i32),
 }
 
 pub fn place(window: HWND) -> Option<Place> {
@@ -611,6 +764,36 @@ impl Act {
     }
 }
 
+/// Windows that go and come together.
+struct Sliding {
+    stage: Stage,
+    _pictures: Vec<Picture>,
+    going: IDCompositionVisual2,
+    coming: IDCompositionVisual2,
+    far: f32,
+    long: f32,
+    tell: Sender<()>,
+    /// Once it moves, and until it is there.
+    end: Option<Instant>,
+}
+
+/// The picture of a window that has closed.
+struct Leaving {
+    stage: Stage,
+    _canvas: Canvas,
+    end: Instant,
+}
+
+/// What waits behind a window.
+enum Behind {
+    Live { _picture: Picture },
+    /// A still one, on a visual of its own.
+    Still { canvas: Canvas, holder: IDCompositionVisual2, size: (f32, f32) },
+}
+
+/// How much further a stage reaches than the window that closes on it.
+const BELOW: i32 = 48;
+
 /// What all animations share.
 struct Shop {
     device: ID3D11Device,
@@ -619,7 +802,7 @@ struct Shop {
     /// Stages nobody uses now.
     spare: Vec<Stage>,
     /// Waits behind a window that may minimize next, see `wait`.
-    behind: Option<(HWND, Stage, Picture)>,
+    behind: Option<(HWND, Stage, Behind)>,
 }
 
 impl Shop {
@@ -666,7 +849,7 @@ impl Shop {
         };
         match result {
             Ok(p) => {
-                self.behind = Some((window, stage, p));
+                self.behind = Some((window, stage, Behind::Live { _picture: p }));
                 Ok(())
             }
             Err(e) => {
@@ -681,6 +864,118 @@ impl Shop {
             self.clear_stage(stage, Vec::new());
             drop(picture);
         }
+    }
+
+    /// Pictures of all windows move in one piece, so it costs the same for one
+    /// as for twenty.
+    fn slide(&mut self, s: Slide, speed: f32, tell: Sender<()>) -> Result<Sliding> {
+        let stage = self.stage()?;
+        let m = s.monitor;
+        let wide = (m.right - m.left) as f32;
+        let mut pictures = Vec::new();
+        let over = stage.over;
+        let mut group = |windows: &[isize], at: f32| -> Result<IDCompositionVisual2> {
+            unsafe {
+                let group = self.dev.CreateVisual()?;
+                for h in windows.iter().rev().map(|w| HWND(*w as _)) {
+                    // One that waits in the taskbar has nothing to show.
+                    let Some(p) = place(h) else { continue };
+                    let (w, tall, (x, y)) = (p.seen.right - p.seen.left, p.seen.bottom - p.seen.top, p.border);
+                    let Ok(picture) = self.dwm.picture(over, h, RECT { left: x, top: y, right: x + w, bottom: y + tall }, (w, tall), &self.dev) else { continue };
+                    let holder = self.dev.CreateVisual()?;
+                    holder.AddVisual(&picture.visual, true, None)?;
+                    holder.SetOffsetX2((p.seen.left - m.left) as f32)?;
+                    holder.SetOffsetY2((p.seen.top - m.top) as f32)?;
+                    group.AddVisual(&holder, false, None)?;
+                    pictures.push(picture);
+                }
+                group.SetOffsetX2(at)?;
+                stage.root.AddVisual(&group, false, None)?;
+                Ok(group)
+            }
+        };
+        let far = wide * -s.way.signum() as f32;
+        let made = group(&s.leave, 0.0).and_then(|a| Ok((a, group(&s.come, far)?)));
+        let (going, coming) = match made {
+            Ok(g) => g,
+            Err(e) => {
+                self.clear_stage(stage, Vec::new());
+                return Err(e);
+            }
+        };
+        unsafe {
+            self.dev.Commit()?;
+            // Above all windows, but below the dock and what else stays.
+            SetWindowPos(over, Some(HWND_NOTOPMOST), m.left, m.top, m.right - m.left, m.bottom - m.top, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+            let _ = DwmFlush();
+        }
+        let _ = tell.send(());
+        Ok(Sliding { stage, _pictures: pictures, going, coming, far, long: length(speed) * 1.1, tell, end: None })
+    }
+
+    fn go(&mut self, s: &mut Sliding) -> Result<()> {
+        let (far, long) = (s.far, s.long);
+        // Pulled too far, the edge of the next one would show.
+        let how = if curve() == Curve::Bounce { Curve::Smooth } else { curve() };
+        s.end = Some(Instant::now() + Duration::from_secs_f32(long) + Duration::from_millis(8));
+        unsafe {
+            s.going.SetOffsetX(&self.curve(long, |t| -far * arrive(how, t))?)?;
+            s.coming.SetOffsetX(&self.curve(long, |t| far * (1.0 - arrive(how, t)))?)?;
+            Ok(self.dev.Commit()?)
+        }
+    }
+
+    fn haunt(&mut self, g: Ghost) -> Result<()> {
+        let (w, h) = (g.at.right - g.at.left, g.at.bottom - g.at.top);
+        ensure!(w > 40 && h > 40 && g.px.len() == (w * h * 4) as usize, "odd size");
+        let window = HWND(g.window as _);
+        let canvas = Canvas::bare(self.device.clone(), (w as u32, h as u32), 1.0)?;
+        let picture = canvas.picture(&g.px, w as u32, h as u32)?;
+        canvas.frame(|| canvas.fill(rect(0.0, 0.0, w as f32, h as f32), g.round, &picture))?;
+        let stage = self.stage()?;
+        let made = (|| unsafe {
+            let holder = self.dev.CreateVisual()?;
+            holder.SetContent(canvas.swap())?;
+            stage.root.AddVisual(&holder, true, None)?;
+            self.dev.Commit()?;
+            SetWindowPos(stage.over, Some(window), g.at.left, g.at.top, w, h + BELOW, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+            Ok(holder)
+        })();
+        match made {
+            Ok(holder) => {
+                self.behind = Some((window, stage, Behind::Still { canvas, holder, size: (w as f32, h as f32) }));
+                Ok(())
+            }
+            Err(e) => {
+                self.clear_stage(stage, Vec::new());
+                Err(e)
+            }
+        }
+    }
+
+    fn vanish(&mut self, window: isize, how: Appear, speed: f32) -> Result<Option<Leaving>> {
+        if !self.behind.as_ref().is_some_and(|b| b.0.0 as isize == window && matches!(b.2, Behind::Still { .. })) {
+            return Ok(None);
+        }
+        let Some((_, stage, Behind::Still { canvas, holder, size: (w, h) })) = self.behind.take() else { return Ok(None) };
+        let long = length(speed) * 0.7;
+        let animated = unsafe {
+            (|| -> Result<()> {
+                let m = self.dev.CreateMatrixTransform()?;
+                let at = |t: f32| {
+                    let [l, t, r, b] = apart(how, leave(t), [0.0, 0.0, w, h]);
+                    [(r - l) / w, (b - t) / h, l, t]
+                };
+                for (k, (row, column)) in [(0, 0), (1, 1), (2, 0), (2, 1)].into_iter().enumerate() {
+                    m.SetMatrixElement(row, column, &self.curve(long, |t| at(t)[k])?)?;
+                }
+                holder.SetTransform(&m)?;
+                holder.cast::<IDCompositionVisual3>()?.SetOpacity(&self.curve(long, |t| 1.0 - smooth(t))?)?;
+                Ok(self.dev.Commit()?)
+            })()
+        };
+        let end = Instant::now() + if animated.is_ok() { Duration::from_secs_f32(long) } else { Duration::ZERO };
+        animated.map(|()| Some(Leaving { stage, _canvas: canvas, end }))
     }
 
     /// Begin, taking over from `old`, which moved the same window.
@@ -905,6 +1200,10 @@ impl Shop {
                 let r = here(None)?;
                 (r, r, p)
             }
+            Move::Open(_) => {
+                let r = here(None)?;
+                (r, r, (0, 0))
+            }
             Move::Glide(old) => {
                 let r = here(Some(old))?;
                 (old, r, (0, 0))
@@ -919,7 +1218,7 @@ impl Shop {
             let m = info.rcMonitor;
             // The picture is as large as the window is now.
             let (w, h) = (to.right - to.left, to.bottom - to.top);
-            let pours = motion == Flow::Genie && !matches!(what, Move::Glide(_));
+            let pours = motion == Flow::Genie && !matches!(what, Move::Glide(_) | Move::Open(_));
             // More strips are a finer curve, but each is work for the compositor.
             let count = if pours { (h / 36).clamp(12, 30) } else { 1 };
             for i in 0..count {
@@ -960,6 +1259,7 @@ impl Shop {
                 }
                 let [l, top, r, b] = match what {
                     Move::Glide(_) => glide(how, t, from, to),
+                    Move::Open(a) => apart(a, sunk(how, what, motion, t), to),
                     _ => shrink(sunk(how, what, motion, t), from, point),
                 };
                 [(r - l) / w, (b - top) / h, l, top, 0.0, 0.0]
@@ -1082,6 +1382,7 @@ fn leave(t: f32) -> f32 {
 /// How far into the taskbar a window is at time `t` of its way, 0 to 1.
 fn sunk(how: Curve, what: Move, motion: Flow, t: f32) -> f32 {
     match (what, motion) {
+        (Move::Open(_), _) => 1.0 - arrive(how, t),
         (Move::Rise(_), Flow::Genie) => (1.0 - t).powi(2),
         (Move::Rise(_), Flow::Smooth) => 1.0 - arrive(how, t),
         (_, Flow::Genie) => t,
@@ -1094,7 +1395,7 @@ fn resume(how: Curve, what: Move, motion: Flow, far: f32) -> f32 {
     if matches!(what, Move::Glide(_)) {
         return 0.0;
     }
-    let up = matches!(what, Move::Rise(_));
+    let up = matches!(what, Move::Rise(_) | Move::Open(_));
     let (mut a, mut b) = (0.0, 1.0);
     for _ in 0..16 {
         let t = (a + b) / 2.0;
@@ -1112,6 +1413,17 @@ fn shrink(t: f32, from: [f32; 4], to: (f32, f32)) -> [f32; 4] {
     let x = (from[0] + from[2]) / 2.0 * (1.0 - t) + to.0 * t;
     let bottom = from[3] + (to.1 - from[3]) * t;
     [x - w * scale / 2.0, bottom - h * scale, x + w * scale / 2.0, bottom]
+}
+
+/// A window that opens or closes: 0 is in place, 1 is gone.
+fn apart(how: Appear, t: f32, [l, top, r, b]: [f32; 4]) -> [f32; 4] {
+    let (small, down) = match how {
+        Appear::Pop => (0.12, 0.0),
+        Appear::Slide => (0.03, BELOW as f32 * 0.9),
+        Appear::Off | Appear::Fade => (0.0, 0.0),
+    };
+    let (x, y) = ((r - l) * small / 2.0 * t, (b - top) * small / 2.0 * t);
+    [l + x, top + y + down * t, r - x, b - y + down * t]
 }
 
 /// Between two places, quick at first and soft at the end.
@@ -1177,6 +1489,16 @@ mod tests {
     fn what_a_window_was_fits_on_it() {
         for b in [Before::Solid, Before::Layered { key: 0xffeedd, alpha: 200, flags: 3 }] {
             assert_eq!(Before::unpack(b.pack()), b);
+        }
+    }
+
+    #[test]
+    fn opening_ends_in_place_and_closing_stays_on_its_stage() {
+        let at = [100.0, 50.0, 900.0, 650.0];
+        for how in [Appear::Pop, Appear::Slide, Appear::Fade] {
+            assert_eq!(apart(how, sunk(Curve::Smooth, Move::Open(how), Flow::Genie, 1.0), at), at);
+            let [l, t, r, b] = apart(how, 1.0, at);
+            assert!(l >= 100.0 && t >= 50.0 && r <= 900.0 && b <= 650.0 + BELOW as f32, "{how:?}");
         }
     }
 

@@ -51,7 +51,9 @@ const fn set_of([base, raised, text, accent, bad]: [u32; 5]) -> Palette {
 }
 
 /// Id, name, author and colors. See THIRD-PARTY.md.
-const PRESETS: [(&str, &str, &str, Palette); 21] = [
+const PRESETS: [(&str, &str, &str, Palette); 23] = [
+    ("graphite", "Graphite", "RustPaper", set_of([0x1c1d20, 0x303238, 0xf0f1f4, 0xc8ced8, 0xff6b6b])),
+    ("onyx", "Onyx", "RustPaper", set_of([0x0c0c0e, 0x222327, 0xeef0f3, 0xcdd2da, 0xff6b6b])),
     ("catppuccin-mocha", "Catppuccin Mocha", "Catppuccin", set_of([0x1e1e2e, 0x313244, 0xcdd6f4, 0xcba6f7, 0xf38ba8])),
     ("catppuccin-macchiato", "Catppuccin Macchiato", "Catppuccin", set_of([0x24273a, 0x363a4f, 0xcad3f5, 0xc6a0f6, 0xed8796])),
     ("catppuccin-latte", "Catppuccin Latte", "Catppuccin", set_of([0xeff1f5, 0xdce0e8, 0x4c4f69, 0x8839ef, 0xd20f39])),
@@ -121,6 +123,11 @@ fn light(c: Tone) -> f32 {
 fn contrast(a: Tone, b: Tone) -> f32 {
     let (a, b) = (light(a), light(b));
     (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+/// How bright a color looks, from 0 to 1.
+pub fn bright([r, g, b]: Rgb) -> f32 {
+    (r as f32 * 0.299 + g as f32 * 0.587 + b as f32 * 0.114) / 255.0
 }
 
 /// The least of 0 to 1 that is enough, or 1.
@@ -285,6 +292,7 @@ pub fn paint(look: &config::Look, wallpaper: Option<Rgb>) -> bool {
     let wallpaper = {
         let mut last = LAST.lock().unwrap();
         *last = wallpaper.or(*last);
+        *SEEN.lock().unwrap() = *last;
         *last
     };
     let mut wrong = String::new();
@@ -305,6 +313,11 @@ pub fn paint(look: &config::Look, wallpaper: Option<Rgb>) -> bool {
 }
 
 impl Palette {
+    /// The same with another accent.
+    pub fn with(self, accent: Rgb) -> Self {
+        Self { accent, ..self }.mended()
+    }
+
     /// With an accent that can be seen.
     fn mended(self) -> Self {
         let c = readable(tone(self.accent), tone(self.text), &[tone(self.base), tone(self.raised)], SEE);
@@ -533,6 +546,45 @@ pub fn list() -> Value {
     presets().chain(own).map(one).collect()
 }
 
+/// Plain colors for others, also without a theme.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tones {
+    pub base: Rgb,
+    pub raised: Rgb,
+    pub text: Rgb,
+    pub accent: Rgb,
+    pub bad: Rgb,
+    /// Less important text.
+    pub quiet: Rgb,
+    pub on_accent: Rgb,
+    pub light: bool,
+}
+
+pub fn tones() -> Tones {
+    let s = skin(crate::start::SHEET);
+    let [base, raised, text, accent, bad] = [s.base, s.raised, s.text, s.accent, s.bad].map(of);
+    let quiet = mix(base, text, least(text, &[base, raised], READ).max(0.62));
+    let b = bytes;
+    Tones { base: b(base), raised: b(raised), text: b(text), accent: b(accent), bad: b(bad), quiet: b(quiet), on_accent: b(of(s.on(s.accent))), light: light(base) > light(text) }
+}
+
+/// The color the wallpaper had last.
+static SEEN: Mutex<Option<Rgb>> = Mutex::new(None);
+
+/// A theme by its id, `wallpaper`, or empty for the one in use.
+pub fn palette(id: &str) -> Option<Palette> {
+    match id {
+        "" => *NOW.lock().unwrap(),
+        "wallpaper" => SEEN.lock().unwrap().map(from_color),
+        id => find(id).ok().map(|t| t.colors),
+    }
+}
+
+/// Such that one can read it on all surfaces.
+pub fn clear_on(c: Rgb, t: &Tones) -> Rgb {
+    bytes(readable(tone(c), tone(t.text), &[tone(t.base), tone(t.raised)], READ + 0.05))
+}
+
 /// Colors for the page, ready for CSS, or null without a theme.
 pub fn page() -> Value {
     NOW.lock().unwrap().as_ref().map(css).into()
@@ -656,7 +708,7 @@ mod tests {
             }
             assert!(contrast(get("on_accent"), get("accent")) >= 4.5, "{p:?}");
         }
-        let latte = css(&PRESETS[2].3);
+        let latte = css(&palette("catppuccin-latte").unwrap());
         assert_eq!((&latte["light"], &latte["shade"], &latte["page"]), (&json!(true), &json!("239,241,245"), &json!("#eff1f5")));
     }
 
@@ -673,7 +725,7 @@ mod tests {
     #[test]
     fn strangers_files_are_checked() {
         let (name, author, p) = parse(GOOD).unwrap();
-        assert_eq!((name.as_str(), author.as_str(), p), ("My theme", "someone", PRESETS[0].3));
+        assert_eq!((name.as_str(), author.as_str(), p), ("My theme", "someone", palette("catppuccin-mocha").unwrap()));
         assert!(parse(&format!("\u{FEFF}{GOOD}")).is_ok());
         assert!(parse(&GOOD.replace("author = \"someone\"\n", "")).is_ok());
         for (from, to) in [

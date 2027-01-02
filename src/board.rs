@@ -83,7 +83,7 @@ pub fn configure(c: &config::Board) {
     if !c.on {
         stop();
     } else if !c.send.is_empty() && !SENDING.swap(true, SeqCst) {
-        std::thread::spawn(|| {
+        crate::load::spawn(|| {
             let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
             let mut told = String::new();
             loop {
@@ -150,7 +150,7 @@ pub fn play(name: &str) {
         return;
     }
     let Some(s) = c.sounds.iter().find(|s| s.name == name).cloned() else { return };
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let all = match read(&s.file) {
             Ok(a) => a,
@@ -212,7 +212,7 @@ fn listen() {
     if PLAYING.swap(true, SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
+    crate::load::spawn(|| {
         let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
         let done = (|| -> Result<()> {
             let mut out = sound::Out::open(None)?;

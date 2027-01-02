@@ -1,8 +1,11 @@
 //! RustPaper: live wallpapers for Windows that stay off your GPU.
 
+// The settings page gets its state as one large piece of JSON.
+#![recursion_limit = "256"]
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod admin;
+mod again;
 mod apps;
 mod audio;
 mod board;
@@ -17,6 +20,7 @@ mod dim;
 mod dock;
 mod engine;
 mod extras;
+mod files;
 mod find;
 mod games;
 mod genie;
@@ -27,17 +31,26 @@ mod gpu;
 mod grab;
 mod guard;
 mod hint;
+mod handy;
+mod here;
 mod hours;
+mod hud;
 mod icons;
 mod island;
 mod keys;
 mod library;
+mod live;
+mod load;
 mod lights;
 mod logger;
 mod lyrics;
 mod media;
+mod menu;
+mod mini;
 mod mixer;
+mod notes;
 mod overview;
+mod pack;
 mod paint;
 mod parallax;
 mod peek;
@@ -47,10 +60,15 @@ mod plugins;
 mod popup;
 mod quick;
 mod float;
+mod folders;
+mod fix;
+mod fonts;
 mod cursors;
+mod curtain;
 mod deeds;
 mod wheel;
 mod todo;
+mod preview;
 mod profiles;
 mod render;
 mod replay;
@@ -61,8 +79,10 @@ mod sensors;
 mod setup;
 mod shell;
 mod shop;
+mod skins;
 mod snip;
 mod sound;
+mod spaces;
 mod source;
 mod start;
 mod status;
@@ -75,6 +95,7 @@ mod theme;
 mod thumbs;
 mod tile;
 mod timer;
+mod tint;
 mod times;
 mod toast;
 mod top;
@@ -83,6 +104,7 @@ mod ui;
 mod update;
 mod volume;
 mod wallrules;
+mod who;
 mod widgets;
 
 use anyhow::{Context, Result, bail};
@@ -120,6 +142,13 @@ fn main() {
         std::process::exit(done.inspect_err(|e| eprintln!("rustpaper: {e:#}")).is_err() as i32);
     }
     logger::start();
+    // The uninstaller: nothing of ours stays in other programs.
+    if args == ["tidy"] {
+        tint::remove();
+        let folders = folders::restore();
+        let done = fonts::set_system("").and(folders);
+        std::process::exit(done.inspect_err(|e| eprintln!("rustpaper: {e:#}")).is_err() as i32);
+    }
     if let Err(e) = start(&args) {
         log::error!("{e:#}");
         if args.is_empty() {
@@ -161,7 +190,7 @@ fn start(args: &[String]) -> Result<()> {
     let settings = borrowed == ["settings"];
     let pick = matches!(borrowed[..], ["pick"] | ["pick", "next" | "previous" | "take" | "close"]);
     // For other keyboards, scripts and to try things.
-    let menu = matches!(borrowed[..], ["start" | "overview" | "clipboard" | "top" | "scratch" | "quick" | "wheel" | "snip" | "board" | "replay"]) || borrowed.first() == Some(&"tile") && tile::parse(&borrowed[1..]).is_some();
+    let menu = matches!(borrowed[..], ["start" | "overview" | "clipboard" | "top" | "scratch" | "quick" | "wheel" | "snip" | "board" | "replay" | "color" | "mini" | "awake" | "fix" | "reopen" | "explorer"]) || borrowed.first() == Some(&"tile") && tile::parse(&borrowed[1..]).is_some() || borrowed.first() == Some(&"space") && spaces::parse(&borrowed[1..]).is_some();
     if !words.is_empty() && command.is_none() && !settings && !pick && !menu {
         bail!("unknown command\n\n{}", cmd::HELP);
     }

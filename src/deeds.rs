@@ -10,7 +10,7 @@ use serde_json::json;
 use crate::{
     board, clips,
     cmd::{self, Cmd},
-    icons, overview, picker, quick, replay, scratch, shell, snip, start,
+    handy, icons, menu, mini, overview, picker, quick, replay, scratch, shell, snip, spaces, start,
     status::{self, Tune},
     tap, volume,
 };
@@ -28,7 +28,7 @@ const fn deed(id: &'static str, sign: char, name: &'static str) -> Deed {
     Deed { id, sign, name }
 }
 
-pub const ALL: [Deed; 25] = [
+pub const ALL: [Deed; 46] = [
     deed("shot", '\u{E722}', "Screenshot"),
     deed("replay", '\u{E7C8}', "Save the last seconds"),
     deed("board", '\u{E767}', "Soundboard"),
@@ -38,6 +38,7 @@ pub const ALL: [Deed; 25] = [
     deed("mic", '\u{E720}', "Mute microphone"),
     deed("mute", '\u{E74F}', "Mute sound"),
     deed("mixer", '\u{E9E9}', "Volume mixer"),
+    deed("overlay", '\u{E950}', "Game overlay"),
     deed("quick", '\u{E9F5}', "Quick settings"),
     deed("clips", '\u{F0E3}', "Clipboard"),
     deed("windows", '\u{E7C4}', "All windows"),
@@ -54,6 +55,26 @@ pub const ALL: [Deed; 25] = [
     deed("system", '\u{E770}', "Windows settings"),
     deed("lock", '\u{E72E}', "Lock"),
     deed("sleep", '\u{E708}', "Sleep"),
+    deed("curtain", '\u{E72E}', "Lock screen"),
+    deed("color", '\u{EF3C}', "Pick a color"),
+    deed("mini", '\u{E8A7}', "Small live view"),
+    deed("awake", '\u{E7E8}', "Keep awake"),
+    deed("plain", '\u{E77F}', "Paste as plain text"),
+    deed("fix", '\u{E8D2}', "Fix what I typed"),
+    deed("again", '\u{E7A7}', "Reopen what I closed"),
+    deed("who", '\u{E9D9}', "Who is using this file?"),
+    deed("paste-file", '\u{E8E5}', "Paste as a file"),
+    deed("space-next", '\u{E76C}', "Next workspace"),
+    deed("space-previous", '\u{E76B}', "Previous workspace"),
+    deed("folder", '\u{E8F4}', "New folder"),
+    deed("file", '\u{E8A5}', "New text file"),
+    deed("paste", '\u{E77F}', "Paste"),
+    deed("refresh", '\u{E72C}', "Refresh"),
+    deed("icons", '\u{E7B3}', "Show or hide icons"),
+    deed("terminal", '\u{E756}', "Terminal"),
+    deed("display", '\u{E7F4}', "Display settings"),
+    deed("explorer", '\u{E777}', "Restart Explorer"),
+    deed("more", '\u{E712}', "More options"),
 ];
 
 pub fn find(id: &str) -> Option<&'static Deed> {
@@ -79,11 +100,12 @@ pub fn run(id: &str) {
         "next" => tap::press(&[next]),
         "previous" => tap::press(&[previous]),
         "mic" => volume::toggle_mic(),
-        "mute" => drop(std::thread::spawn(|| {
+        "mute" => drop(crate::load::spawn(|| {
             let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
             status::tune(&[String::new()], Tune::Quiet);
         })),
         "mixer" => quick::mixer(),
+        "overlay" => crate::hud::toggle(),
         "quick" => quick::toggle(),
         "clips" if clips::on() => start::clips(),
         "windows" if overview::on() => overview::toggle(),
@@ -100,7 +122,30 @@ pub fn run(id: &str) {
         "settings" => crate::ui::ask_settings(),
         "system" => open("ms-settings:"),
         "lock" => drop(unsafe { windows::Win32::System::Shutdown::LockWorkStation() }),
-        "sleep" => drop(std::thread::spawn(|| unsafe { windows::Win32::System::Power::SetSuspendState(false, false, false) })),
+        "sleep" => drop(crate::load::spawn(|| unsafe { windows::Win32::System::Power::SetSuspendState(false, false, false) })),
+        "curtain" => cmd::send(Cmd::Curtain),
+        "color" => snip::pick_color(),
+        "mini" => mini::toggle(),
+        "awake" => handy::stay_awake(),
+        "explorer" => {
+            if let Err(e) = handy::restart_explorer() {
+                log::warn!("Explorer: {e:#}");
+            }
+        }
+        "plain" => handy::paste_plain(),
+        "fix" => crate::fix::typing(),
+        "again" => crate::again::back(),
+        "who" => crate::who::ask(),
+        "paste-file" => handy::paste_file(),
+        "space-next" | "space-previous" if spaces::on() => spaces::hop(spaces::Hop::Step { back: id.ends_with("previous"), along: false }),
+        "folder" => handy::create(true),
+        "file" => handy::create(false),
+        "paste" => handy::desk(handy::PASTE),
+        "refresh" => handy::desk(handy::REFRESH),
+        "icons" => handy::desk(handy::ICONS),
+        "terminal" => handy::terminal(),
+        "display" => open("ms-settings:display"),
+        "more" => menu::theirs(),
         other => log::warn!("app wheel: {other} is turned off, or unknown"),
     }
 }
@@ -118,14 +163,25 @@ pub fn read_programs() {
     if READING.swap(true, SeqCst) {
         return;
     }
-    std::thread::spawn(|| {
+    crate::load::spawn(|| {
         let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_APARTMENTTHREADED) };
         let mut all = icons::programs().unwrap_or_default();
         all.sort_by_key(|a| a.0.to_lowercase());
-        *PROGRAMS.lock().unwrap() = Some(all.into_iter().map(|(name, id)| json!([id, name])).collect());
+        *PROGRAMS.lock().unwrap() = Some(all.iter().map(|(name, id)| json!([id, name])).collect());
+        cmd::send(Cmd::Report);
+        // The file each of them starts takes a little longer to find out.
+        let files = all.iter().filter_map(|(name, id)| Some(json!([crate::apps::file(id)?, name]))).collect();
+        *FILES.lock().unwrap() = Some(files);
         READING.store(false, SeqCst);
         cmd::send(Cmd::Report);
     });
+}
+
+static FILES: Mutex<Option<serde_json::Value>> = Mutex::new(None);
+
+/// The file name of each program, and its name.
+pub fn files() -> Option<serde_json::Value> {
+    FILES.lock().unwrap().clone()
 }
 
 pub fn programs() -> Option<serde_json::Value> {

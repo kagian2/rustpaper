@@ -36,7 +36,7 @@ pub fn listen(who: u8, on: bool) {
         WANTED.fetch_and(!who, SeqCst);
     }
     if on && !RUNNING.swap(true, SeqCst) {
-        std::thread::spawn(|| {
+        crate::load::spawn(|| {
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }

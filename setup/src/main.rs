@@ -175,7 +175,12 @@ fn install(me: &Path, quiet: bool) -> Result<()> {
         ensure!(!who.contains('"'), "the name of the user is not usable");
         // It knows how to put itself there, and keeps whether it starts with Windows.
         let boots = String::from_utf8_lossy(&quietly(&system("schtasks.exe")?).args(["/query", "/tn", "RustPaper", "/xml"]).output()?.stdout).contains("<LogonTrigger>");
-        open(&exe, &format!("admin on \"{who}\"{}", if boots { " boot" } else { "" }), w!("runas"), true).context("The files are ready, but Windows did not allow the change")?;
+        let done = open(&exe, &format!("admin on \"{who}\"{}", if boots { " boot" } else { "" }), w!("runas"), true);
+        if done.is_err() {
+            // Nobody answered. The one from before goes on.
+            open(&exe, "", w!("open"), false)?;
+        }
+        done.context("The files are ready, but Windows did not allow the change")?;
     }
     open(&exe, "", w!("open"), false)
 }
@@ -214,7 +219,7 @@ fn stop() -> Result<()> {
     unsafe { SendMessageTimeoutW(window, WM_COPYDATA, WPARAM(0), LPARAM(&data as *const _ as isize), SMTO_ABORTIFHUNG, 5000, None) };
     let began = Instant::now();
     while runs().is_some() {
-        ensure!(began.elapsed() < Duration::from_secs(20), "RustPaper is still running. Close it from its icon beside the clock, then try again.");
+        ensure!(began.elapsed() < Duration::from_secs(90), "RustPaper is still running. Close it from its icon beside the clock, then try again.");
         std::thread::sleep(Duration::from_millis(100));
     }
     // Its window is gone a moment before the program is.
@@ -311,6 +316,12 @@ fn remove(dir: &Path, data: bool, quiet: bool) -> Result<()> {
     let high = known(&FOLDERID_ProgramFiles)?.join("RustPaper").join(EXE);
     if high.is_file() {
         bail!("RustPaper runs as administrator. Turn that off in its settings under Shortcuts first, then remove it.");
+    }
+    // Colors in other programs and the font of Windows. Only the font, if it
+    // was changed, needs the question of Windows.
+    let exe = dir.join(EXE);
+    if exe.is_file() && open(&exe, "tidy", w!("open"), true).is_err() {
+        let _ = open(&exe, "tidy", w!("runas"), true);
     }
     let began = Instant::now();
     clear(dir, || {

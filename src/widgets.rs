@@ -90,6 +90,8 @@ impl Kind {
 #[derive(Clone, PartialEq, Debug)]
 struct Spot {
     kind: Kind,
+    /// There can be one on each monitor: which of them this is.
+    copy: usize,
     at: Rect,
     scale: f32,
     seen: bool,
@@ -125,8 +127,10 @@ pub fn poke() {
     }
 }
 
-fn each(c: &config::Widgets) -> [(Kind, &Widget); 6] {
-    [(Kind::Clock, &c.clock), (Kind::Bars, &c.bars), (Kind::Stats, &c.stats), (Kind::Song, &c.song), (Kind::Games, &c.games), (Kind::Lyrics, &c.lyrics)]
+fn each(c: &config::Widgets) -> Vec<(Kind, usize, &Widget)> {
+    let named = [("clock", Kind::Clock, &c.clock), ("bars", Kind::Bars, &c.bars), ("stats", Kind::Stats, &c.stats), ("song", Kind::Song, &c.song), ("games", Kind::Games, &c.games), ("lyrics", Kind::Lyrics, &c.lyrics)];
+    let more = c.more.iter().enumerate().filter_map(|(i, m)| Some((named.iter().find(|n| n.0 == m.what)?.1, i + 1, &m.at)));
+    named.iter().map(|n| (n.1, 0, n.2)).chain(more).collect()
 }
 
 pub fn dpi(m: Rect) -> f32 {
@@ -140,17 +144,21 @@ pub fn dpi(m: Rect) -> f32 {
 
 /// Where each one that is on belongs, and whether something of it is in sight.
 fn spots(c: &config::Widgets, monitors: &[Monitor], covers: &[Rect], away: bool, dpi: impl Fn(Rect) -> f32) -> Vec<Spot> {
-    let on = each(c).into_iter().filter(|(_, w)| w.on);
-    on.filter_map(|(kind, w)| {
-        // One whose monitor is unplugged waits on the main one.
+    let on = each(c).into_iter().filter(|(_, _, w)| w.on);
+    on.filter_map(|(kind, copy, w)| {
+        // One whose monitor is unplugged waits on the main one, and a second
+        // one until it is back.
         let named = monitors.iter().find(|m| m.id == w.monitor);
+        if copy > 0 && named.is_none() {
+            return None;
+        }
         let m = named.or_else(|| monitors.iter().find(|m| m.primary)).or(monitors.first())?.rect;
         let scale = dpi(m) * w.size.clamp(40, 300) as f32 / 100.0;
         let at = kind.place(w, m, scale);
         let edge = (EDGE * scale) as i32;
         let inner = Rect::new(at.l + edge, at.t + edge, at.r - edge, at.b - edge);
         let seen = !away && visible_fraction(inner, covers) > 0.01;
-        Some(Spot { kind, at, scale, seen })
+        Some(Spot { kind, copy, at, scale, seen })
     })
     .collect()
 }
@@ -171,7 +179,7 @@ pub fn look(desktop: Option<Desktop>, monitors: &[Monitor], covers: &[Rect], awa
     // A piece of the desktop behind a window that is being dragged can wait.
     if crate::platform::moving() {
         for s in &mut new.spots {
-            s.seen &= plan.spots.iter().any(|o| o.kind == s.kind && o.seen);
+            s.seen &= plan.spots.iter().any(|o| (o.kind, o.copy) == (s.kind, s.copy) && o.seen);
         }
     }
     // Explorer or a new wallpaper may have changed the order.
@@ -543,7 +551,7 @@ fn run() -> Result<()> {
 
 /// Make the windows match the plan.
 fn arrange(all: &mut Vec<Shown>, tools: &mut Option<Tools>, plan: &Plan) -> Result<()> {
-    let wanted = |a: &Shown| plan.spots.iter().any(|s| s.kind == a.spot.kind);
+    let wanted = |a: &Shown| plan.spots.iter().any(|s| (s.kind, s.copy) == (a.spot.kind, a.spot.copy));
     // Those of an Explorer that has ended are gone already.
     all.retain(|a| wanted(a) && unsafe { IsWindow(Some(a.hwnd)) }.as_bool());
     let stale = STALE.swap(false, SeqCst);
@@ -552,7 +560,7 @@ fn arrange(all: &mut Vec<Shown>, tools: &mut Option<Tools>, plan: &Plan) -> Resu
         return Ok(());
     };
     for spot in &plan.spots {
-        let i = match all.iter().position(|a| a.spot.kind == spot.kind) {
+        let i = match all.iter().position(|a| (a.spot.kind, a.spot.copy) == (spot.kind, spot.copy)) {
             Some(i) => i,
             // No memory for one that nobody sees yet.
             None if !spot.seen => continue,
@@ -610,6 +618,12 @@ mod tests {
         assert_eq!((all[0].at.r, all[0].at.t), (30, -30), "only the shadow reaches over the edge");
         assert_eq!((all[1].at.l + all[1].at.r) / 2, 960, "on the main one, as its own is gone");
         assert!(all.iter().all(|s| s.seen));
+        // The same one again on the other monitor.
+        let more = |what: &str, monitor: &str| config::More { what: what.into(), at: Widget { on: true, monitor: monitor.into(), ..Default::default() } };
+        c.more = vec![more("song", "a"), more("song", "gone"), more("odd", "a")];
+        let all = spots(&c, &monitors(), &[], false, |_| 1.0);
+        assert_eq!(all.iter().map(|s| (s.kind, s.copy)).collect::<Vec<_>>(), [(Kind::Clock, 0), (Kind::Song, 0), (Kind::Song, 1)]);
+        assert_eq!((all[2].at.l + all[2].at.r) / 2, -960);
     }
 
     #[test]
@@ -763,7 +777,7 @@ mod tests {
             let _ = ShowWindow(wall, SW_SHOWNA);
             let _ = ShowWindow(frame, SW_SHOWNA);
             let tools = Tools::new().unwrap();
-            let spot = Spot { kind: Kind::Clock, at: Rect::new(x + 40, y + 20, x + 620, y + 258), scale: 1.0, seen: true };
+            let spot = Spot { kind: Kind::Clock, copy: 0, at: Rect::new(x + 40, y + 20, x + 620, y + 258), scale: 1.0, seen: true };
             let mut shown = Shown::new(&tools, &desktop, spot).unwrap();
             let _ = ShowWindow(shown.hwnd, SW_SHOWNA);
             assert!(desktop.holds(shown.hwnd));

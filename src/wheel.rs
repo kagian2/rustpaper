@@ -25,7 +25,7 @@ use crate::{
     icons::Icon,
     island::Spring,
     keys,
-    paint::{self, Align, Canvas, Layer, faded, rect},
+    pack, paint::{self, Align, Canvas, Layer, faded, rect},
     platform, start, tap, theme,
 };
 
@@ -102,6 +102,11 @@ pub fn open() {
     // Alt alone would go to the menu of the window in use.
     tap::nothing();
     begin();
+    wake();
+}
+
+/// Read names and icons again, if there are new ones.
+pub fn fresh() {
     wake();
 }
 
@@ -184,6 +189,28 @@ fn address(id: &str) -> Option<&str> {
     rest.split('/').next().map(|h| h.trim_start_matches("www."))
 }
 
+/// What a program is called; `all` are the known ones.
+pub fn name(id: &str, all: &[(String, String)]) -> String {
+    let known = all.iter().find(|a| a.1 == id).map(|a| a.0.clone());
+    if let Some(site) = address(id) {
+        return site.into();
+    }
+    known.unwrap_or_else(|| id.trim_end_matches(['\\', '/']).rsplit(['\\', '/', '!']).next().unwrap_or(id).trim_end_matches(".exe").trim_end_matches(".lnk").into())
+}
+
+/// Do what stands for this.
+pub fn choose(id: &str) {
+    if id.starts_with(deeds::MARK) {
+        deeds::run(id);
+    } else if id.starts_with(plugins::MARK) {
+        plugins::act(id);
+    } else if id.starts_with(board::MARK) {
+        board::play(id);
+    } else {
+        icons::launch(id);
+    }
+}
+
 /// Names and icons take a while, so they are read before anybody asks.
 fn reader(asked: Receiver<(Vec<String>, Vec<String>)>, news: Sender<Vec<App>>) {
     let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
@@ -191,13 +218,7 @@ fn reader(asked: Receiver<(Vec<String>, Vec<String>)>, news: Sender<Vec<App>>) {
         let (ids, others) = asked.try_iter().last().unwrap_or(ids);
         let all = icons::programs().unwrap_or_default();
         let ids = if ids.is_empty() { mix(&if others.is_empty() { start::first(&all) } else { others }) } else { ids };
-        let name = |id: &str| {
-            let known = all.iter().find(|a| a.1 == id).map(|a| a.0.clone());
-            if let Some(site) = address(id) {
-                return site.into();
-            }
-            known.unwrap_or_else(|| id.trim_end_matches(['\\', '/']).rsplit(['\\', '/', '!']).next().unwrap_or(id).trim_end_matches(".exe").trim_end_matches(".lnk").into())
-        };
+        let name = |id: &str| name(id, &all);
         let apps: Vec<App> = ids
             .iter()
             .map(|id| match deeds::find(id) {
@@ -227,14 +248,14 @@ fn run() -> Result<()> {
     let hwnd = float::window(w!("RustPaper app wheel"), false)?;
     let (ask, asked) = channel();
     let (send, news) = channel();
-    std::thread::spawn(move || reader(asked, send));
-    let (mut apps, mut read): (Vec<App>, Option<(Vec<String>, Vec<String>)>) = (Vec::new(), None);
+    crate::load::spawn(move || reader(asked, send));
+    let (mut apps, mut read): (Vec<App>, Option<(Vec<String>, Vec<String>, u32)>) = (Vec::new(), None);
     let mut device = None;
     loop {
         let wish = WISH.lock().unwrap().clone();
-        let want = (wish.apps.clone(), wish.others.clone());
+        let want = (wish.apps.clone(), wish.others.clone(), pack::turn());
         if read.as_ref() != Some(&want) {
-            let _ = ask.send(want.clone());
+            let _ = ask.send((want.0.clone(), want.1.clone()));
             read = Some(want);
         }
         if let Some(new) = news.try_iter().last() {
@@ -246,10 +267,7 @@ fn run() -> Result<()> {
                 apps = news.recv_timeout(Duration::from_secs(3)).unwrap_or_default();
             }
             match session(hwnd, &mut apps, &wish, &mut device) {
-                Ok(Some(i)) if apps[i].id.starts_with(deeds::MARK) => deeds::run(&apps[i].id),
-                Ok(Some(i)) if apps[i].id.starts_with(plugins::MARK) => plugins::act(&apps[i].id),
-                Ok(Some(i)) if apps[i].id.starts_with(board::MARK) => board::play(&apps[i].id),
-                Ok(Some(i)) => icons::launch(&apps[i].id),
+                Ok(Some(i)) => choose(&apps[i].id),
                 Ok(None) => {}
                 Err(e) => log::warn!("app wheel: {e:#}"),
             }

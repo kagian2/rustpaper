@@ -99,7 +99,7 @@ pub fn download() {
     }
     STOP.store(false, SeqCst);
     ERROR.lock().unwrap().clear();
-    std::thread::spawn(|| {
+    crate::load::spawn(|| {
         for p in PACKS.iter() {
             if STOP.load(SeqCst) {
                 break;

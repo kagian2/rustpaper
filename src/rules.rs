@@ -113,7 +113,7 @@ fn looks_like_game(path: &str, class: &str) -> bool {
 }
 
 /// The same program, whatever way it is written.
-fn same(rule: &str, name: &str) -> bool {
+pub fn same(rule: &str, name: &str) -> bool {
     !name.is_empty() && rule.rsplit(['\\', '/']).next().is_some_and(|r| r.trim().to_lowercase() == name.to_lowercase())
 }
 
@@ -158,6 +158,11 @@ pub fn path(h: HWND) -> String {
     known(h).map(|k| k.path.clone()).unwrap_or_default()
 }
 
+/// The file name of its program, or nothing.
+pub fn name(h: HWND) -> String {
+    known(h).map(|k| k.name.clone()).unwrap_or_default()
+}
+
 /// What a menu says about a program, and changes.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum What {
@@ -189,6 +194,10 @@ pub fn about(window: Option<HWND>, file: &str) -> Option<About> {
 }
 
 impl About {
+    pub fn app(&self) -> &str {
+        &self.rule.app
+    }
+
     pub fn on(&self, what: What) -> bool {
         match what {
             What::Float => self.rule.float,
@@ -299,7 +308,7 @@ pub fn send(h: HWND, monitor: &str) {
     let Some(m) = platform::monitors().into_iter().find(|m| m.id == monitor).map(|m| m.rect) else { return };
     let (h, monitor) = (h.0 as isize, unsafe { MonitorFromPoint(POINT { x: (m.l + m.r) / 2, y: (m.t + m.b) / 2 }, MONITOR_DEFAULTTONEAREST) }.0 as isize);
     // Not worth holding anybody up for.
-    std::thread::spawn(move || unsafe {
+    crate::load::spawn(move || unsafe {
         let (h, m) = (HWND(h as _), HMONITOR(monitor as _));
         if MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST) == m {
             return;

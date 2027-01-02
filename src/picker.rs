@@ -91,8 +91,8 @@ pub fn configure(hold: Option<Hold>, seen: Option<bool>) {
     *now = new;
     drop(now);
     START.call_once(|| {
-        std::thread::spawn(watch);
-        std::thread::spawn(|| {
+        crate::load::spawn(watch);
+        crate::load::spawn(|| {
             if let Err(e) = run() {
                 log::error!("picker: {e:#}");
             }
@@ -405,7 +405,7 @@ impl Picker {
             (l.wanted, l.ready) = (Vec::new(), Vec::new());
             if !std::mem::replace(&mut l.on, true) {
                 for _ in 0..3 {
-                    std::thread::spawn(load);
+                    crate::load::spawn(load);
                 }
             }
         }

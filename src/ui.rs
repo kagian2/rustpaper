@@ -196,7 +196,8 @@ fn register(hwnd: HWND, k: &All) {
 
 fn list((k, sounds): &All) -> Vec<(usize, String, &str)> {
     let ours = [("next", &k.next), ("previous", &k.previous), ("pause", &k.pause), ("mute", &k.mute), ("favorite", &k.favorite), ("pick", &k.pick),
-        ("top", &k.top), ("scratch", &k.scratch), ("mic", &k.mic), ("quick", &k.quick), ("wheel", &k.wheel), ("board", &k.board), ("replay", &k.replay)];
+        ("top", &k.top), ("scratch", &k.scratch), ("mic", &k.mic), ("quick", &k.quick), ("wheel", &k.wheel), ("board", &k.board), ("replay", &k.replay),
+        ("color", &k.color), ("mini", &k.mini), ("plain", &k.plain), ("awake", &k.awake), ("curtain", &k.curtain), ("fix", &k.fix), ("again", &k.again)];
     let ours = ours.into_iter().enumerate().map(|(i, (name, text))| (i, name.to_string(), text.as_str()));
     ours.chain(sounds.iter().take(200).enumerate().map(|(i, (name, text))| (SOUNDS + i, format!("sound:{name}"), text.as_str()))).collect()
 }
@@ -210,7 +211,7 @@ pub fn show_state(json: String) {
 }
 
 pub fn start(open_settings: bool) {
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         if let Err(e) = run(open_settings) {
             log::error!("tray: {e:#}");
         }
@@ -335,6 +336,11 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     let _ = s.view.PostWebMessageAsJson(&HSTRING::from(state.as_str()));
                     s.shown.clone_from(&state);
                 }
+                if let Some(s) = s.as_ref().filter(|s| !s.shown.is_empty())
+                    && let Some(open) = ASKED.lock().unwrap().take()
+                {
+                    let _ = s.view.PostWebMessageAsJson(&HSTRING::from(serde_json::json!({ "open": open }).to_string()));
+                }
             }),
             WM_SHOP => {
                 let tag = SHOP_TAG.lock().unwrap().clone();
@@ -364,6 +370,13 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 10 => crate::wheel::open(),
                 11 => crate::board::open(),
                 12 => crate::replay::save(),
+                13 => crate::snip::pick_color(),
+                14 => crate::mini::toggle(),
+                15 => crate::handy::paste_plain(),
+                16 => crate::handy::stay_awake(),
+                17 => cmd::send(Cmd::Curtain),
+                18 => crate::fix::typing(),
+                19 => crate::again::back(),
                 i if i >= SOUNDS => {
                     let name = IN_USE.with_borrow(|k| k.as_ref().and_then(|k| k.1.get(i - SOUNDS)).map(|s| s.0.clone()));
                     if let Some(name) = name {
@@ -390,11 +403,21 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     None if words == ["snip"] => crate::snip::open(),
                     None if words == ["board"] => crate::board::open(),
                     None if words == ["replay"] => crate::replay::save(),
+                    None if words == ["color"] => crate::snip::pick_color(),
+                    None if words == ["mini"] => crate::mini::toggle(),
+                    None if words == ["fix"] => crate::fix::typing(),
+                    None if words == ["reopen"] => crate::again::back(),
+                    None if words == ["awake"] => crate::handy::stay_awake(),
+                    None if words == ["explorer"] => crate::deeds::run("do:explorer"),
                     None if words == ["scratch"] => crate::scratch::toggle(),
                     None if words == ["overview"] && crate::overview::on() => crate::overview::toggle(),
                     None if words == ["clipboard"] && crate::clips::on() => crate::start::clips(),
                     None if words[0] == "tile" && crate::tile::on() => match crate::tile::parse(&words[1..]) {
                         Some(w) => crate::tile::tell(w),
+                        None => return LRESULT(0),
+                    },
+                    None if words[0] == "space" && crate::spaces::on() => match crate::spaces::parse(&words[1..]) {
+                        Some(h) => crate::spaces::hop(h),
                         None => return LRESULT(0),
                     },
                     None if words[0] == "pick" => picker::command(words.get(1).unwrap_or(&"open")),
@@ -433,6 +456,25 @@ pub fn ask_settings() {
     }
 }
 
+/// What the page shall open once it is there.
+static ASKED: Mutex<Option<Value>> = Mutex::new(None);
+
+/// The same, on one of its pages.
+pub fn ask_page(page: &str) {
+    ask(serde_json::json!({ "page": page }));
+}
+
+/// With the look of a program, by its file name.
+pub fn ask_look(app: &str) {
+    ask(serde_json::json!({ "page": "looks", "app": app }));
+}
+
+fn ask(what: Value) {
+    remember("page", what["page"].clone());
+    *ASKED.lock().unwrap() = Some(what);
+    ask_settings();
+}
+
 unsafe fn menu(hwnd: HWND) {
     unsafe {
         let Ok(m) = CreatePopupMenu() else { return };
@@ -463,6 +505,9 @@ fn show_settings() {
         if let Some(hwnd) = SETTINGS.with_borrow(|s| s.as_ref().map(|s| s.hwnd)) {
             let _ = ShowWindow(hwnd, SW_RESTORE);
             let _ = SetForegroundWindow(hwnd);
+            if let Ok(w) = FindWindowW(CONTROL_CLASS, None) {
+                let _ = PostMessageW(Some(w), WM_STATE, WPARAM(0), LPARAM(0));
+            }
             return;
         }
         // Opening pumps messages, so a second click can arrive halfway.
@@ -589,6 +634,19 @@ fn from_page(message: &str) -> Result<()> {
         "remove" => Cmd::Remove(text("source")?),
         "import" => Cmd::Import,
         "download" => Cmd::Download(m["on"] == true),
+        "download-more" => Cmd::More,
+        "overlay-get" => {
+            crate::hud::download();
+            Cmd::Report
+        }
+        "overlay-open" => {
+            crate::hud::open();
+            Cmd::Report
+        }
+        "overlay-toggle" => {
+            crate::hud::toggle();
+            Cmd::Report
+        }
         "change" => {
             let (section, key, value) = (text("section")?, text("key").unwrap_or_default(), m["value"].clone());
             if m["save"] == false { Cmd::Slide(section, key, value) } else { Cmd::Change(section, key, value) }
@@ -616,6 +674,7 @@ fn from_page(message: &str) -> Result<()> {
         "profile-use" => Cmd::Profile { name: text("name")?, how: cmd::Keep::Use },
         "profile-drop" => Cmd::Profile { name: text("name")?, how: cmd::Keep::Drop },
         "saver" => Cmd::Saver,
+        "curtain" => Cmd::Curtain,
         "uninstall" => Cmd::Uninstall(text("app")?),
         "update" => Cmd::Update,
         "restart" => Cmd::Restart,
@@ -668,7 +727,7 @@ fn from_page(message: &str) -> Result<()> {
             if ASKING.swap(true, SeqCst) {
                 return Ok(());
             }
-            std::thread::spawn(move || {
+            crate::load::spawn(move || {
                 let done = if admin { crate::admin::set(on) } else { guard::set(on) };
                 ASKING.store(false, SeqCst);
                 // The switch may show what did not happen.
@@ -692,6 +751,60 @@ fn from_page(message: &str) -> Result<()> {
             // Opened from the message loop; a browser cannot start inside another's event.
             *SHOP_TAG.lock().unwrap() = text("tag")?;
             unsafe { PostMessageW(Some(control()), WM_SHOP, WPARAM(0), LPARAM(0))? };
+            return Ok(());
+        }
+        "fonts" => {
+            crate::fonts::read_all();
+            return Ok(());
+        }
+        "system-font" => {
+            let name = text("name")?;
+            Cmd::Notice(match crate::fonts::set_system(&name) {
+                Ok(()) if name.is_empty() => "Windows has its own font again. Sign out and in to see it.".into(),
+                Ok(()) => format!("{name} is the font of Windows now. Sign out and in to see it."),
+                Err(e) => format!("The font was not changed: {e:#}"),
+            })
+        }
+        "classic" => {
+            if let Err(e) = crate::handy::set_classic(m["on"] == true) {
+                return Err(e);
+            }
+            Cmd::Report
+        }
+        "explorer" => {
+            crate::handy::restart_explorer()?;
+            Cmd::Report
+        }
+        "icon" => {
+            let app = text("app")?;
+            pick_file(w!("Pictures"), w!("*.png;*.ico;*.webp;*.jpg;*.jpeg;*.bmp;*.gif"), |file| cmd::send(Cmd::Icon { app, file }));
+            return Ok(());
+        }
+        "own-folder" => {
+            pick_folder(|path| cmd::send(Cmd::Folder { path, look: "auto".into() }));
+            return Ok(());
+        }
+        "folder-picture" => {
+            let path = text("path")?;
+            pick_file(w!("Pictures"), w!("*.png;*.ico;*.webp;*.jpg;*.jpeg;*.bmp;*.gif"), |look| cmd::send(Cmd::Folder { path, look }));
+            return Ok(());
+        }
+        "awake" => {
+            crate::handy::stay_awake();
+            Cmd::Report
+        }
+        "icons-folder" => {
+            let d = crate::pack::dir();
+            std::fs::create_dir_all(&d)?;
+            crate::icons::launch(&d.display().to_string());
+            Cmd::Report
+        }
+        "note" => {
+            crate::notes::example()?;
+            return Ok(());
+        }
+        "spotify" => {
+            crate::tint::apply_spotify()?;
             return Ok(());
         }
         "programs" => {
@@ -720,7 +833,7 @@ fn from_page(message: &str) -> Result<()> {
                 Err(e) => cmd::send(Cmd::Notice(format!("RustPaper cannot use this picture: {e:#}"))),
             };
             match text("source") {
-                Ok(path) => drop(std::thread::spawn(move || make(path))),
+                Ok(path) => drop(crate::load::spawn(move || make(path))),
                 Err(_) => pick_file(w!("Pictures"), w!("*.png;*.jpg;*.jpeg;*.bmp;*.webp"), make),
             }
             return Ok(());
@@ -746,15 +859,23 @@ fn from_page(message: &str) -> Result<()> {
     Ok(())
 }
 
-/// The file dialog gets its own thread; it must not run inside a page event.
 fn pick_file(kind: PCWSTR, ends: PCWSTR, then: impl FnOnce(String) + Send + 'static) {
     let (kind, ends) = unsafe { (HSTRING::from_wide(kind.as_wide()), HSTRING::from_wide(ends.as_wide())) };
+    pick_with(move |d| unsafe { d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kind.as_ptr()), pszSpec: PCWSTR(ends.as_ptr()) }]) }, then);
+}
+
+fn pick_folder(then: impl FnOnce(String) + Send + 'static) {
+    pick_with(|d| unsafe { d.SetOptions(d.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM) }, then);
+}
+
+/// The file dialog gets its own thread; it must not run inside a page event.
+fn pick_with(how: impl FnOnce(&IFileOpenDialog) -> windows_core::Result<()> + Send + 'static, then: impl FnOnce(String) + Send + 'static) {
     let owner = SETTINGS.with_borrow(|s| s.as_ref().map_or(0, |s| s.hwnd.0 as isize));
-    std::thread::spawn(move || unsafe {
+    crate::load::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let picked = (|| -> windows_core::Result<String> {
             let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
-            d.SetFileTypes(&[COMDLG_FILTERSPEC { pszName: PCWSTR(kind.as_ptr()), pszSpec: PCWSTR(ends.as_ptr()) }])?;
+            how(&d)?;
             d.Show(Some(HWND(owner as _)))?;
             let name = d.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?;
             let path = name.to_string().unwrap_or_default();
@@ -779,7 +900,7 @@ fn setup_file(save: Option<Option<String>>) {
         });
     };
     let owner = SETTINGS.with_borrow(|s| s.as_ref().map_or(0, |s| s.hwnd.0 as isize));
-    std::thread::spawn(move || unsafe {
+    crate::load::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let picked = (|| -> windows_core::Result<String> {
             let d: IFileSaveDialog = CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
@@ -804,7 +925,7 @@ fn setup_file(save: Option<Option<String>>) {
 /// id.
 fn theme_file(save: Option<String>) {
     let owner = SETTINGS.with_borrow(|s| s.as_ref().map_or(0, |s| s.hwnd.0 as isize));
-    std::thread::spawn(move || unsafe {
+    crate::load::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let title = save.map(|id| theme::title(&id));
         let picked = (|| -> windows_core::Result<String> {

@@ -25,7 +25,14 @@ Some themes of RustPaper use the colors of these projects. RustPaper is not part
 - **Gruvbox**, <https://github.com/morhetz/gruvbox>
   Its README says MIT/X11, and its `package.json` says MIT and names Pavel Pertsev as the author. The project has no license file, so there is no copyright line to repeat.
 
-The themes Sakura, Azure, Matrix, Ember, Lavender, Black and Neon are RustPaper's own.
+## Discord
+
+The look for Discord loads **Midnight**, <https://github.com/refact0r/midnight-discord>, from its author's page and only sets its options. It is under the MIT License too, whose text is below.
+Copyright (c) 2025 refact0r
+
+## Our own
+
+The themes Graphite, Onyx, Sakura, Azure, Matrix, Ember, Lavender, Black and Neon are RustPaper's own.
 
 ## MIT License
 

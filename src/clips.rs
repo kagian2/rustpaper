@@ -61,7 +61,7 @@ pub fn configure(c: &config::Clipboard) {
     ON.store(c.on, SeqCst);
     if c.on {
         START.call_once(|| {
-            std::thread::spawn(|| {
+            crate::load::spawn(|| {
                 if let Err(e) = run() {
                     log::warn!("clipboard history: {e:#}");
                 }
@@ -171,7 +171,7 @@ pub fn clear() {
 pub fn take(id: &str, window: Option<HWND>) {
     let Some(what) = ALL.lock().unwrap().iter().find(|c| id.strip_prefix(CLIP) == Some(&c.id.to_string())).map(|c| c.what.clone()) else { return };
     let window = window.map(|w| w.0 as isize);
-    std::thread::spawn(move || {
+    crate::load::spawn(move || {
         if let Err(e) = write(&what) {
             log::warn!("clipboard: {e:#}");
             return;
@@ -208,6 +208,67 @@ pub fn put_text(text: &str) {
     if let Err(e) = put(What::Text(text.into()), None) {
         log::warn!("clipboard: {e:#}");
     }
+}
+
+/// For a moment only, and not to be remembered.
+pub fn put_quietly(text: &str) {
+    if let Err(e) = write(&What::Text(text.into())) {
+        log::warn!("clipboard: {e:#}");
+    }
+}
+
+pub fn text_now() -> Option<String> {
+    let data = Board::open().ok()?.get(CF_UNICODETEXT.0 as u32)?;
+    let units: Vec<u16> = data.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).take_while(|c| *c != 0).collect();
+    Some(String::from_utf16_lossy(&units))
+}
+
+/// All that programs usually read, to be put back after using the clipboard.
+pub fn keep() -> Vec<(u32, Vec<u8>)> {
+    let names = [w!("PNG"), w!("HTML Format"), w!("Rich Text Format"), w!("Preferred DropEffect"), w!("ExcludeClipboardContentFromMonitorProcessing"), w!("CanIncludeInClipboardHistory")];
+    let all = [CF_UNICODETEXT, CF_HDROP, CF_DIB].map(|f| f.0 as u32).into_iter().chain(names.map(format));
+    let Ok(b) = Board::open() else { return Vec::new() };
+    all.filter(|f| there(*f)).filter_map(|f| Some((f, b.get(f)?))).collect()
+}
+
+pub fn bring(all: Vec<(u32, Vec<u8>)>) {
+    let Ok(b) = Board::open() else { return };
+    let _ = unsafe { EmptyClipboard() };
+    for (f, data) in all {
+        if let Err(e) = b.set(f, &data) {
+            log::debug!("clipboard: {e:#}");
+        }
+    }
+}
+
+/// A picture or text, and no files: Explorer itself would do nothing with it.
+pub fn not_a_file() -> bool {
+    let files = there(CF_HDROP.0 as u32) || [w!("FileGroupDescriptorW"), w!("FileGroupDescriptor"), w!("Shell IDList Array")].iter().any(|n| there(format(*n)));
+    !files && (there(CF_DIB.0 as u32) || there(CF_UNICODETEXT.0 as u32) || there(format(w!("PNG"))))
+}
+
+/// What is there now as the inside of a file, and how the file ends.
+pub fn as_file() -> Result<Option<(Vec<u8>, &'static str)>> {
+    Ok(match read()? {
+        Some((What::Picture(png, _), _)) => Some((png, ".png")),
+        Some((What::Text(t), _)) => Some((t.into_bytes(), ".txt")),
+        _ => None,
+    })
+}
+
+/// Leave only the words on the clipboard. False when there are none.
+pub fn make_plain() -> bool {
+    let text = match Board::open() {
+        // What a password manager copied is plain already, and stays secret.
+        Ok(b) if secret(&b) => return there(CF_UNICODETEXT.0 as u32),
+        Ok(b) => b.get(CF_UNICODETEXT.0 as u32),
+        Err(_) => None,
+    };
+    let text: Vec<u16> = text.unwrap_or_default().chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).take_while(|c| *c != 0).collect();
+    if !text.is_empty() {
+        put_text(&String::from_utf16_lossy(&text));
+    }
+    !text.is_empty()
 }
 
 pub fn put_picture(p: &RgbaImage) -> Result<()> {

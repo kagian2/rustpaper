@@ -174,6 +174,8 @@ pub struct Show {
     /// The last key or movement that does not count.
     input: u32,
     by_hand: bool,
+    /// Locks however short it was there.
+    pub at_once: bool,
     /// Has asked Windows to lock, and since when.
     locking: Option<u32>,
 }
@@ -185,7 +187,7 @@ impl Show {
         BACK.set(false);
         FRONT.set(None);
         let (now, input) = clock();
-        Self { began: now, input, by_hand, locking: None }
+        Self { began: now, input, by_hand, at_once: false, locking: None }
     }
 
     /// Take the keyboard from the window in use, so the key that ends it does
@@ -219,7 +221,7 @@ impl Show {
     /// everybody would see the desktop for a moment.
     pub fn lock(&mut self, wanted: bool) -> bool {
         let now = clock().0;
-        if !wanted || self.locking.is_none() && now.wrapping_sub(self.began) < GRACE {
+        if !wanted || !self.at_once && self.locking.is_none() && now.wrapping_sub(self.began) < GRACE {
             return true;
         }
         match self.locking {
@@ -269,7 +271,12 @@ pub fn window(area: Rect, black: bool) -> Result<HWND> {
 /// Above what else is above everything, like the dock and the island.
 pub fn raise(window: HWND) {
     unsafe {
-        let _ = SetWindowPos(window, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
+        let front = crate::curtain::window();
+        if let Some(c) = front {
+            let _ = SetWindowPos(c, Some(HWND_TOPMOST), 0, 0, 0, 0, keep);
+        }
+        let _ = SetWindowPos(window, Some(front.unwrap_or(HWND_TOPMOST)), 0, 0, 0, 0, keep | SWP_SHOWWINDOW);
     }
 }
 

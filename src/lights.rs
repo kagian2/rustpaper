@@ -29,7 +29,7 @@ pub fn show(color: Option<Rgb>) {
     drop(now);
     CHANGED.notify_all();
     START.call_once(|| {
-        std::thread::spawn(run);
+        crate::load::spawn(run);
     });
 }
 
@@ -203,7 +203,7 @@ mod tests {
     fn colors_every_light_of_a_pretend_server() {
         let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let at = server.local_addr().unwrap();
-        let seen = std::thread::spawn(move || {
+        let seen = crate::load::spawn(move || {
             let (mut s, _) = server.accept().unwrap();
             let mut seen = Vec::new();
             let mut head = [0; 16];

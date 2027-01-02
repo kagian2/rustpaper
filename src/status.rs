@@ -192,7 +192,8 @@ impl Tune {
     }
 }
 
-fn file_of(process: u32) -> Option<String> {
+/// The file of a program that runs.
+pub fn file_of(process: u32) -> Option<String> {
     unsafe {
         let p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process).ok()?;
         let (mut name, mut n) = ([0u16; 1024], 1024);

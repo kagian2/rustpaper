@@ -32,7 +32,7 @@ pub fn keep(on: bool) {
     WANTED.store(on, SeqCst);
     if on {
         START.call_once(|| {
-            std::thread::spawn(|| {
+            crate::load::spawn(|| {
                 // Starting Windows is busy enough.
                 std::thread::sleep(Duration::from_secs(60));
                 loop {
@@ -47,7 +47,7 @@ pub fn keep(on: bool) {
 }
 
 pub fn check_now() {
-    std::thread::spawn(check);
+    crate::load::spawn(check);
 }
 
 pub fn status() -> (String, String) {

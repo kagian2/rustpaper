@@ -35,6 +35,15 @@ pub struct Config {
     pub start: Start,
     pub windows: Windows,
     pub tiling: Tiling,
+    pub spaces: Spaces,
+    pub notes: Notes,
+    pub menu: Menu,
+    pub curtain: Curtain,
+    pub handy: Handy,
+    pub icons: Icons,
+    pub folders: Folders,
+    pub tint: Tint,
+    pub looks: Looks,
     pub overview: Overview,
     pub grab: Grab,
     pub clipboard: Clipboard,
@@ -143,6 +152,17 @@ pub struct Widgets {
     /// How long games were played this week.
     pub games: Widget,
     pub lyrics: Widget,
+    /// The same ones again, for further monitors.
+    pub more: Vec<More>,
+}
+
+/// A second clock, and so on.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct More {
+    /// Like the names in `Widgets`.
+    pub what: String,
+    pub at: Widget,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -167,7 +187,7 @@ impl Default for Widget {
 impl Default for Widgets {
     fn default() -> Self {
         let at = |x, y| Widget { x, y, ..Default::default() };
-        Self { clock: at(50, 28), bars: at(50, 80), stats: at(86, 20), song: at(14, 84), games: at(86, 60), lyrics: at(50, 90) }
+        Self { clock: at(50, 28), bars: at(50, 80), stats: at(86, 20), song: at(14, 84), games: at(86, 60), lyrics: at(50, 90), more: Vec::new() }
     }
 }
 
@@ -229,12 +249,14 @@ pub struct Look {
     pub colors: String,
     /// Keep `accent` with a theme.
     pub keep: bool,
+    /// The font of everything of ours, or empty for the usual one.
+    pub font: String,
 }
 
 impl Default for Look {
     fn default() -> Self {
         let accent = "#dd7a50".into();
-        Self { theme: Theme::Graphite, accent, frost: 35, tint: 45, bend: 60, tile: 168, names: true, colors: String::new(), keep: false }
+        Self { theme: Theme::Graphite, accent, frost: 35, tint: 45, bend: 60, tile: 168, names: true, colors: String::new(), keep: false, font: String::new() }
     }
 }
 
@@ -692,6 +714,212 @@ pub enum Curve {
     Bounce,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Corner {
+    #[default]
+    TopRight,
+    TopLeft,
+    Top,
+    BottomRight,
+    BottomLeft,
+}
+
+/// Notifications in our own look.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Notes {
+    pub on: bool,
+    pub corner: Corner,
+    /// How long one stays.
+    pub seconds: u32,
+    /// Percent.
+    pub size: u32,
+    /// Also above games that Windows does not notice.
+    pub games: bool,
+}
+
+impl Default for Notes {
+    fn default() -> Self {
+        Self { on: false, corner: Corner::TopRight, seconds: 6, size: 100, games: false }
+    }
+}
+
+/// The menu of the desktop.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Menu {
+    pub on: bool,
+    /// That of files and folders as well.
+    pub files: bool,
+    /// Programs and deeds, from the top. Without any there is a useful mix.
+    pub items: Vec<String>,
+}
+
+/// The lock screen before that of Windows.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Curtain {
+    /// By itself after some minutes, too.
+    pub on: bool,
+    pub minutes: u32,
+    pub hours24: bool,
+    pub date: bool,
+    pub song: bool,
+}
+
+impl Default for Curtain {
+    fn default() -> Self {
+        Self { on: false, minutes: 10, hours24: true, date: true, song: true }
+    }
+}
+
+/// Small things, see `handy.rs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Handy {
+    /// Space shows a file large.
+    pub peek: bool,
+    /// Ctrl+V in a folder makes a file of a copied picture or text.
+    pub paste: bool,
+    /// Remember what was closed, to open it again.
+    pub again: bool,
+    /// Tell when Caps Lock or Num Lock changes.
+    pub caps: bool,
+    /// The window under the mouse gets the keyboard.
+    pub follow: bool,
+}
+
+impl Default for Handy {
+    fn default() -> Self {
+        Self { peek: true, paste: true, again: true, caps: false, follow: false }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Style {
+    #[default]
+    Original,
+    /// All in the same shape.
+    Tiles,
+    /// In shades of the color of text.
+    Mono,
+    /// In shades of the accent.
+    Accent,
+}
+
+/// See `pack.rs`.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Icons {
+    pub style: Style,
+    /// A folder with pictures.
+    pub pack: String,
+    /// Single programs and their picture.
+    pub own: BTreeMap<String, String>,
+}
+
+/// How folders look, in Windows itself. See `folders.rs`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Folders {
+    /// All of them.
+    pub on: bool,
+    pub style: String,
+    /// `auto` for the accent color, or `#rrggbb`.
+    pub color: String,
+    /// Single ones: a color like above, or the path of a picture.
+    pub own: BTreeMap<String, String>,
+    /// Explorer puts its rows closer together.
+    pub compact: bool,
+    /// Left out at the left of Explorer.
+    pub no_home: bool,
+    pub no_gallery: bool,
+}
+
+impl Default for Folders {
+    fn default() -> Self {
+        Self { on: false, style: "soft".into(), color: "auto".into(), own: BTreeMap::new(), compact: false, no_home: false, no_gallery: false }
+    }
+}
+
+/// Programs in the clothes of a theme. See `skins.rs`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Looks {
+    /// The programs that have a look at all, by file name.
+    pub on: Vec<String>,
+    /// For each of them that has none of its own.
+    pub wear: Wear,
+    pub wears: Vec<Wear>,
+}
+
+/// How one of them looks.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Wear {
+    /// File name of the program, and empty for the one of all.
+    pub app: String,
+    /// A theme by its id, `wallpaper`, or empty for the one RustPaper has.
+    pub theme: String,
+    /// `#rrggbb`, or empty for the one of the theme.
+    pub accent: String,
+    /// How round corners are, 0 to 20.
+    pub round: u32,
+    /// How much of what is behind can be seen, in percent.
+    pub clear: u32,
+    /// What only this program has, by name. Others mean nothing.
+    pub extras: Vec<String>,
+}
+
+impl Default for Wear {
+    fn default() -> Self {
+        Self { app: String::new(), theme: "graphite".into(), accent: String::new(), round: 10, clear: 0, extras: Vec::new() }
+    }
+}
+
+/// Other programs that get the colors of the theme.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Tint {
+    pub terminal: bool,
+    pub code: bool,
+    pub discord: bool,
+    pub spotify: bool,
+}
+
+/// How windows open and close.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Appear {
+    /// The way Windows does it.
+    Off,
+    #[default]
+    Pop,
+    Slide,
+    Fade,
+}
+
+/// Several sets of windows on each monitor, one of them in sight.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Spaces {
+    pub on: bool,
+    /// How many each monitor has, 2 to 9.
+    pub count: u32,
+    /// They slide to the side; otherwise they change at once.
+    pub slide: bool,
+    /// Show for a moment which one it is.
+    pub sign: bool,
+}
+
+impl Default for Spaces {
+    fn default() -> Self {
+        Self { on: false, count: 5, slide: true, sign: true }
+    }
+}
+
 /// App windows and the colors of Windows itself.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -710,6 +938,8 @@ pub struct Windows {
     /// Windows move into the taskbar and out of it, and glide when maximized.
     pub animate: bool,
     pub motion: Flow,
+    /// How they open and close, if they are animated at all.
+    pub opens: Appear,
     /// How fast everything of ours moves, in percent.
     pub speed: u32,
     pub curve: Curve,
@@ -731,6 +961,7 @@ impl Default for Windows {
             explorer: 100,
             animate: false,
             motion: Flow::Smooth,
+            opens: Appear::Pop,
             speed: 100,
             curve: Curve::Smooth,
             dim: 0,
@@ -764,6 +995,20 @@ pub struct Keys {
     pub board: String,
     /// See [`Replay`].
     pub replay: String,
+    /// Copy the color under the mouse.
+    pub color: String,
+    /// A small live view of the window in use.
+    pub mini: String,
+    /// Paste text without its looks.
+    pub plain: String,
+    /// Keep the PC awake, or not any more.
+    pub awake: String,
+    /// Put right what was typed with Caps Lock or the wrong keyboard.
+    pub fix: String,
+    /// Open again what was closed last.
+    pub again: String,
+    /// See [`Curtain`].
+    pub curtain: String,
 }
 
 impl Default for Keys {
@@ -782,6 +1027,13 @@ impl Default for Keys {
             wheel: "Alt+Q".into(),
             board: "Ctrl+Alt+B".into(),
             replay: "Alt+F8".into(),
+            color: "Ctrl+Win+Alt+C".into(),
+            mini: "Ctrl+Win+Alt+V".into(),
+            plain: "Ctrl+Win+Alt+X".into(),
+            awake: String::new(),
+            fix: "Ctrl+Win+Alt+G".into(),
+            again: "Ctrl+Win+Alt+Z".into(),
+            curtain: "Ctrl+Win+Alt+L".into(),
         }
     }
 }
@@ -817,6 +1069,8 @@ pub struct Island {
     pub stats: bool,
     /// Timers, the to-do list and what was copied, in the open one.
     pub more: bool,
+    /// Downloads, calls, recordings and headsets.
+    pub live: bool,
 }
 
 impl Default for Island {
@@ -835,6 +1089,7 @@ impl Default for Island {
             volume: true,
             stats: true,
             more: true,
+            live: true,
         }
     }
 }
