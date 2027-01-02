@@ -1025,7 +1025,6 @@ impl Shop {
             to: RECT,
             matrix: IDCompositionMatrixTransform,
             holder: IDCompositionVisual2,
-            before: RECT,
         }
         // The same for all of it, should the setting change meanwhile.
         let how = curve();
@@ -1063,7 +1062,7 @@ impl Shop {
                         window, what: Move::Glide(p), motion: Flow::Smooth, stage, strips: vec![strip], hidden: None,
                         began: now, length: Duration::ZERO, end: now, track: None,
                     };
-                    Ok(Going { act, from, to: s.to, matrix, holder, before: p.all })
+                    Ok(Going { act, from, to: s.to, matrix, holder })
                 }
             })();
             match made {
@@ -1094,10 +1093,13 @@ impl Shop {
         let asked = Instant::now();
         let there = |g: &Going| {
             let mut r = RECT::default();
-            unsafe { GetWindowRect(g.act.window, &mut r) }.is_err() || r == g.to || (r != g.before && asked.elapsed() > Duration::from_millis(30))
+            unsafe { GetWindowRect(g.act.window, &mut r) }.is_err() || r == g.to
         };
-        while asked.elapsed() < Duration::from_millis(90) && !going.iter().all(there) {
+        while asked.elapsed() < Duration::from_millis(150) && !going.iter().all(there) {
             std::thread::sleep(Duration::from_millis(1));
+        }
+        unsafe {
+            let _ = DwmFlush();
         }
         let length = length(speed);
         let mut ready = Vec::new();

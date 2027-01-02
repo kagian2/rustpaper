@@ -645,6 +645,7 @@ const act = (label, text, does, more) => ({ type: 'act', label, text, does, ...m
 
 const HOLD = [['alt', 'Alt'], ['ctrl', 'Ctrl'], ['shift', 'Shift'], ['win', 'Win'], ['off', 'Off']];
 const BAR = { off: 'Windows default', dock: 'Dock', glass: 'Liquid glass', clear: 'Clear', blur: 'Blur', tint: 'Tint' };
+let tileEdge = 0;
 const EVERY = [[0, 'Never'], [5, '5 minutes'], [15, '15 minutes'], [30, '30 minutes'], [60, 'Hour'], [1440, 'Day']];
 const LAYOUTS = { halves: 'Halves', main: 'One large', columns: 'Columns' };
 const onOff = v => v ? 'On' : 'Off';
@@ -770,7 +771,8 @@ const PAGES = [
       custom(layouts, { id: 'layout', label: 'Layout', wide: true, keys: ['tiling.layout'], find: 'halves main stack columns' }),
       flag('tiling.preview', 'Show where a dragged window will go'),
       range('tiling.gap', 'Space between windows', 0, 48, ' px', { step: 2, zero: [0, 'None'], find: 'gap' }),
-      range('tiling.edge', 'Space at the edges', 0, 80, ' px', { step: 2, zero: [0, 'None'], find: 'gap' }),
+      { type: 'flag', id: 'tiling.edgePadding', label: 'Screen-edge padding', hint: 'Turn off so windows sit flush against the screen edges and taskbar.', read: () => get('tiling.edge') > 0, act: on => { if (on) set('tiling.edge', tileEdge || usual('tiling.edge') || 12); else { tileEdge = get('tiling.edge') || 12; set('tiling.edge', 0); } }, find: 'edge margin padding gap flush maximize full area' },
+      range('tiling.edge', 'Space at the edges', 0, 80, ' px', { step: 2, zero: [0, 'None'], needs: c => c.tiling.edge > 0, find: 'gap' }),
       custom(tileMonitors, { id: 'skip', label: 'Monitors', needs: () => state.monitors.length > 1, wide: true, keys: ['tiling.skip'] }),
       { type: 'keys', all: [['Win+Arrows', 'Go to the window there'], ['Win+Shift+Arrows', 'Move the window there, also to the next monitor'], ['Win+Alt+Arrows', 'Make it larger or smaller'], ['Win+T', 'Let the window float, or put it back'], ['Win+Y', 'Turn tiling on or off for this monitor'], ['Drag a window', 'Drop it on another one to split that one']] },
     ] },

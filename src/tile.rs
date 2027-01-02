@@ -562,16 +562,36 @@ impl Tiler {
     fn put_in(&mut self, s: &Screen, w: isize, at: Option<isize>, side: Option<Way>) {
         let h = HWND(w as _);
         let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
-        if unsafe { GetWindowPlacement(h, &mut p) }.is_ok() {
-            self.before.entry(w).or_insert(p);
-            if p.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
-                // Filling the screen it would only cover the others.
-                p.showCmd = SW_SHOWNOACTIVATE.0 as u32;
-                p.flags = WPF_ASYNCWINDOWPLACEMENT;
-                let _ = unsafe { SetWindowPlacement(h, &p) };
+        let existing = self.trees.get(&s.place).cloned();
+        let alone_flush = existing.is_none() && self.config.edge == 0;
+        let unmax = |before: &mut HashMap<isize, WINDOWPLACEMENT>, w: isize| {
+            let h = HWND(w as _);
+            let mut p = WINDOWPLACEMENT { length: size_of::<WINDOWPLACEMENT>() as u32, ..Default::default() };
+            if unsafe { GetWindowPlacement(h, &mut p) }.is_ok() {
+                before.entry(w).or_insert(p);
+                if p.showCmd == SW_SHOWMAXIMIZED.0 as u32 {
+                    // Filling the screen it would only cover the others.
+                    p.showCmd = SW_SHOWNOACTIVATE.0 as u32;
+                    p.flags = WPF_ASYNCWINDOWPLACEMENT;
+                    let _ = unsafe { SetWindowPlacement(h, &p) };
+                }
+            }
+        };
+        if let Some(tree) = &existing {
+            let mut others = Vec::new();
+            tree.windows(&mut others);
+            for other in others {
+                unmax(&mut self.before, other);
             }
         }
-        let new = self.with(s, self.trees.get(&s.place).cloned(), w, at, side);
+        if alone_flush {
+            if unsafe { GetWindowPlacement(h, &mut p) }.is_ok() {
+                self.before.entry(w).or_insert(p);
+            }
+        } else {
+            unmax(&mut self.before, w);
+        }
+        let new = self.with(s, existing, w, at, side);
         let mut order = Vec::new();
         new.windows(&mut order);
         self.shaped.insert(s.place.clone(), (self.config.layout, s.room.w() >= s.room.h(), order.len()));
@@ -605,7 +625,7 @@ impl Tiler {
         let mut go = Vec::new();
         for (w, want) in self.goals(screens) {
             let h = HWND(w as _);
-            if self.held == Some(w) || genie::moving(w) || unsafe { IsZoomed(h) }.as_bool() && self.told.contains_key(&w) {
+            if self.held == Some(w) || genie::moving(w) || unsafe { IsZoomed(h) }.as_bool() {
                 continue;
             }
             let Some((seen, all)) = frame(h) else { continue };
@@ -623,8 +643,12 @@ impl Tiler {
                 // It has its own mind, or was on its way to another monitor
                 // and changed its size for that.
                 Some((old, times)) if *old == to => {
-                    *times += 1;
-                    if *times <= 2 {
+                    let close = (all.left - to.left).abs() <= 4
+                        && (all.top - to.top).abs() <= 4
+                        && (all.right - to.right).abs() <= 4
+                        && (all.bottom - to.bottom).abs() <= 4;
+                    if !close && *times < 2 {
+                        *times += 1;
                         let _ = unsafe { SetWindowPos(h, None, to.left, to.top, to.right - to.left, to.bottom - to.top, genie::QUIET) };
                     }
                 }

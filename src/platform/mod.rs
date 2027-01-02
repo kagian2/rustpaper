@@ -315,6 +315,7 @@ pub fn fullscreen_app(monitors: &[Rect]) -> bool {
         let fg = GetForegroundWindow();
         !fg.is_invalid()
             && !IsZoomed(fg).as_bool()
+            && !crate::tile::fills(fg)
             && opaque_rect(fg).is_some_and(|r| monitors.iter().any(|m| r.contains(*m)))
     }
 }
@@ -372,7 +373,7 @@ pub fn filled(monitor: RECT) -> bool {
             if !(r.l..r.r).contains(&x) || !(r.t..r.b).contains(&y) {
                 return true.into();
             }
-            *found = r.contains(*m) && !IsZoomed(hwnd).as_bool();
+            *found = r.contains(*m) && !IsZoomed(hwnd).as_bool() && !crate::tile::fills(hwnd);
             false.into()
         }
     }
