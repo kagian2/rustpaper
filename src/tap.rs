@@ -20,7 +20,7 @@ use windows::Win32::{
     UI::{Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
 };
 
-use crate::{clips, config::Config, genie, grab, guard, handy, overview, platform, shell, snip, spaces::{self, Hop}, start, switcher, tile::{self, Way, Word}};
+use crate::{clips, config::Config, focus, genie, grab, guard, handy, overview, platform, shell, snip, spaces::{self, Hop}, start, switcher, tile::{self, Way, Word}};
 
 static TAB: AtomicBool = AtomicBool::new(false);
 static START: AtomicBool = AtomicBool::new(false);
@@ -278,7 +278,7 @@ pub fn configure(c: &Config) {
     static BEGIN: Once = Once::new();
     TAB.store(c.switcher.on, SeqCst);
     START.store(c.start.on, SeqCst);
-    let any = c.switcher.on || c.start.on || c.tiling.on || c.overview.on || c.clipboard.on || c.snip.on || c.spaces.on || c.handy.caps || c.handy.peek || c.handy.paste || c.handy.again || grab::on();
+    let any = c.switcher.on || c.start.on || c.tiling.on || c.overview.on || c.clipboard.on || c.snip.on || c.spaces.on || c.handy.caps || c.handy.peek || c.handy.paste || c.handy.again || c.handy.find || c.handy.stay || c.handy.kill || grab::on();
     WANTED.store(any, SeqCst);
     if any {
         BEGIN.call_once(|| {
@@ -415,6 +415,7 @@ pub fn paste() {
 
 /// Put a window in front and give it the keyboard.
 pub fn activate(window: HWND) {
+    focus::ours();
     unsafe {
         nothing();
         if IsIconic(window).as_bool() {
@@ -516,7 +517,7 @@ unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
                     KEPT.store(info.vkCode, SeqCst);
                     return swallow;
                 }
-            } else if KEPT.load(SeqCst) == info.vkCode && matches!(vk, VK_SPACE | VK_V | VK_T | VK_ESCAPE) {
+            } else if KEPT.load(SeqCst) == info.vkCode && matches!(vk, VK_SPACE | VK_V | VK_T | VK_F | VK_E | VK_F3 | VK_ESCAPE) {
                 KEPT.store(0, SeqCst);
                 return swallow;
             }
@@ -524,8 +525,21 @@ unsafe extern "system" fn key(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         if !down && LOCKS.contains(&vk) && has(Part::Locks) {
             say(Say::Locks(vk.0));
         }
-        if down && vk == VK_F4 && info.flags.contains(LLKHF_ALTDOWN) && !guard::helping() && !held(vk) {
-            shell::closing();
+        if down && vk == VK_F4 && info.flags.contains(LLKHF_ALTDOWN) && !guard::helping() {
+            let first = !held(vk) && KEPT.load(SeqCst) != info.vkCode;
+            if first {
+                shell::closing();
+            }
+            if focus::ends() {
+                if first {
+                    KEPT.store(info.vkCode, SeqCst);
+                    focus::end();
+                }
+                return swallow;
+            }
+        }
+        if down && !guard::helping() {
+            focus::key(vk, info.flags.contains(LLKHF_ALTDOWN) || held(VK_CONTROL) || held(VK_LWIN) || held(VK_RWIN));
         }
         if !down && KEPT.load(SeqCst) == info.vkCode {
             KEPT.store(0, SeqCst);

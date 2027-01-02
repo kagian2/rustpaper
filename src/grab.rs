@@ -344,6 +344,9 @@ fn pull(h: HWND, from: (i32, i32), sizing: bool) {
         let (mut asked, mut when) = (r, Instant::now());
         let lines = lines(h);
         // It is another one on a monitor with another scale.
+        if !sizing {
+            crate::wobble::held(h);
+        }
         let (mut edge, mut large) = (border(h), (r.right - r.left, r.bottom - r.top));
         while BUSY.load(SeqCst) && IsWindow(Some(h)).as_bool() {
             if let Some((x, y)) = platform::cursor() {

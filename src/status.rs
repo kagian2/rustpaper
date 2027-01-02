@@ -1,5 +1,7 @@
 //! Sound, network and battery, as the dock shows them.
 
+use std::ffi::c_void;
+
 use windows::{
     Networking::Connectivity::NetworkInformation,
     Win32::{
@@ -70,9 +72,11 @@ pub struct Voice {
     /// Percent.
     pub volume: u32,
     pub quiet: bool,
+    /// The device it was sent to, empty for the one that all use.
+    pub out: String,
 }
 
-const SYSTEM: &str = "system";
+pub const SYSTEM: &str = "system";
 
 /// A device for sound, and whether it is the one in use.
 #[derive(Clone, PartialEq, Debug)]
@@ -205,24 +209,101 @@ pub fn file_of(process: u32) -> Option<String> {
 }
 
 /// Every stream of sound there is, with the file of its program.
-fn streams() -> windows_core::Result<Vec<(String, ISimpleAudioVolume)>> {
+fn streams() -> windows_core::Result<Vec<Stream>> {
     let mut all = Vec::new();
     unsafe {
         let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
-        let manager: IAudioSessionManager2 = devices.GetDefaultAudioEndpoint(eRender, eConsole)?.Activate(CLSCTX_ALL, None)?;
-        let sessions = manager.GetSessionEnumerator()?;
-        for i in 0..sessions.GetCount()? {
-            let Ok(s) = sessions.GetSession(i).and_then(|s| s.cast::<IAudioSessionControl2>()) else { continue };
-            if s.GetState().is_ok_and(|s| s == AudioSessionStateExpired) {
-                continue;
+        let first = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+        // Programs may have been sent to another device.
+        let list = devices.EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE)?;
+        let others = (0..list.GetCount()?).filter_map(|i| list.Item(i).ok()).filter(|d| same(d, &first) != Some(true));
+        for (n, d) in std::iter::once(first.clone()).chain(others).enumerate() {
+            let Ok(sessions) = d.Activate::<IAudioSessionManager2>(CLSCTX_ALL, None).and_then(|m| m.GetSessionEnumerator()) else { continue };
+            for i in 0..sessions.GetCount()? {
+                let Ok(s) = sessions.GetSession(i).and_then(|s| s.cast::<IAudioSessionControl2>()) else { continue };
+                if s.GetState().is_ok_and(|s| s == AudioSessionStateExpired) {
+                    continue;
+                }
+                let system = s.IsSystemSoundsSession().0 == 0;
+                if system && n > 0 {
+                    continue;
+                }
+                let process = s.GetProcessId().unwrap_or(0);
+                let file = if system { Some(SYSTEM.to_string()) } else { file_of(process) };
+                let (Some(file), Ok(volume)) = (file, s.cast()) else { continue };
+                all.push(Stream { file, process, volume });
             }
-            let system = s.IsSystemSoundsSession().0 == 0;
-            let file = if system { Some(SYSTEM.to_string()) } else { s.GetProcessId().ok().and_then(file_of) };
-            let (Some(file), Ok(volume)) = (file, s.cast()) else { continue };
-            all.push((file, volume));
         }
     }
     Ok(all)
+}
+
+struct Stream {
+    file: String,
+    process: u32,
+    volume: ISimpleAudioVolume,
+}
+
+fn same(a: &IMMDevice, b: &IMMDevice) -> Option<bool> {
+    Some(id_of(a).ok()? == id_of(b).ok()?)
+}
+
+fn id_of(d: &IMMDevice) -> windows_core::Result<String> {
+    unsafe {
+        let p = d.GetId()?;
+        let id = p.to_string().unwrap_or_default();
+        CoTaskMemFree(Some(p.0 as _));
+        Ok(id)
+    }
+}
+
+/// What Windows' own page with the sound of each program calls. It remembers
+/// the device for the program, also when it is started again. Nowhere
+/// described either; the first ones are never called here.
+#[windows_core::interface("ab3d4648-e242-459f-b02f-541c70306324")]
+unsafe trait IAudioPolicyConfig: windows_core::IUnknown {
+    // Three that each object of this kind has, and nineteen others.
+    fn a(&self); fn b(&self); fn c(&self); fn d(&self); fn e(&self); fn f(&self); fn g(&self); fn h(&self);
+    fn i(&self); fn j(&self); fn k(&self); fn l(&self); fn m(&self); fn n(&self); fn o(&self); fn p(&self);
+    fn q(&self); fn r(&self); fn s(&self); fn t(&self); fn u(&self); fn v(&self);
+    fn set_persisted_default_audio_endpoint(&self, process: u32, flow: i32, role: i32, id: *mut c_void) -> windows_core::HRESULT;
+    fn get_persisted_default_audio_endpoint(&self, process: u32, flow: i32, role: i32, id: *mut *mut c_void) -> windows_core::HRESULT;
+}
+
+fn policy() -> windows_core::Result<IAudioPolicyConfig> {
+    let name = windows_core::HSTRING::from("Windows.Media.Internal.AudioPolicyConfig");
+    unsafe { windows::Win32::System::WinRT::RoGetActivationFactory(&name) }
+}
+
+const PATH: (&str, &str) = (r"\\?\SWD#MMDEVAPI#", "#{e6327cad-dcec-4949-ae8a-991e976a9ba9}");
+
+/// Where a program was sent, empty for nowhere.
+fn sent(p: &IAudioPolicyConfig, process: u32) -> String {
+    let mut id = windows_core::HSTRING::new();
+    let r = unsafe { p.get_persisted_default_audio_endpoint(process, eRender.0, eMultimedia.0, &mut id as *mut _ as _) };
+    if r.is_err() {
+        return String::new();
+    }
+    let id = id.to_string();
+    id.strip_prefix(PATH.0).and_then(|i| i.strip_suffix(PATH.1)).unwrap_or_default().into()
+}
+
+/// Let all of a program be heard on this device, or for an empty one where
+/// the others are.
+pub fn send(file: &str, device: &str) -> windows_core::Result<()> {
+    let p = policy()?;
+    let mut all: Vec<u32> = streams()?.into_iter().filter(|s| s.file.to_lowercase() == file).map(|s| s.process).collect();
+    all.sort_unstable();
+    all.dedup();
+    all.into_iter().try_for_each(|process| place(&p, process, device))
+}
+
+fn place(p: &IAudioPolicyConfig, process: u32, device: &str) -> windows_core::Result<()> {
+    let id = if device.is_empty() { windows_core::HSTRING::new() } else { windows_core::HSTRING::from(format!("{}{device}{}", PATH.0, PATH.1)) };
+    for role in [eConsole, eMultimedia] {
+        unsafe { p.set_persisted_default_audio_endpoint(process, eRender.0, role.0, std::mem::transmute_copy(&id)).ok()? };
+    }
+    Ok(())
 }
 
 /// Many games and programs run inside one of these, whose name says nothing.
@@ -255,9 +336,10 @@ pub fn voices() -> Vec<Voice> {
         let s = speakers()?;
         unsafe {
             all.push(Voice {
-                name: "Speakers".into(), file: String::new(), icon: String::new(), volume: percent(s.GetMasterVolumeLevelScalar()?), quiet: s.GetMute()?.as_bool(),
+                name: "Speakers".into(), file: String::new(), icon: String::new(), volume: percent(s.GetMasterVolumeLevelScalar()?), quiet: s.GetMute()?.as_bool(), out: String::new(),
             });
-            for (file, v) in streams()? {
+            let policy = policy().ok();
+            for Stream { file, process, volume: v } in streams()? {
                 let low = file.to_lowercase();
                 if all.iter().any(|a| a.file == low) {
                     continue;
@@ -273,7 +355,7 @@ pub fn voices() -> Vec<Voice> {
                 } else {
                     stem.chars().take(1).flat_map(char::to_uppercase).chain(stem.chars().skip(1)).collect()
                 };
-                all.push(Voice { name, file: low, icon: file, volume: percent(v.GetMasterVolume()?), quiet: v.GetMute()?.as_bool() });
+                all.push(Voice { name, file: low, icon: file, volume: percent(v.GetMasterVolume()?), quiet: v.GetMute()?.as_bool(), out: policy.as_ref().map(|p| sent(p, process)).unwrap_or_default() });
             }
         }
         // Always in the same order.
@@ -297,7 +379,7 @@ pub fn tune(files: &[String], how: Tune) -> Option<u32> {
                 return Ok(Some((to * 100.0).round() as u32));
             }
             let mut to = None;
-            for (_, v) in streams()?.into_iter().filter(|s| files.contains(&s.0.to_lowercase())) {
+            for v in streams()?.into_iter().filter(|s| files.contains(&s.file.to_lowercase())).map(|s| s.volume) {
                 // All of them the same as the first.
                 let (volume, quiet) = match to {
                     Some(t) => t,
@@ -365,6 +447,23 @@ impl Status {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Sends this program, which makes no sound, to each device and back.
+    #[test]
+    #[ignore]
+    fn sends_a_program_elsewhere() {
+        let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        let (p, me) = (policy().unwrap(), std::process::id());
+        let all = devices(Way::Out);
+        println!("{} devices", all.len());
+        assert_eq!(sent(&p, me), "");
+        for d in &all {
+            place(&p, me, &d.id).unwrap();
+            assert_eq!(sent(&p, me), d.id);
+        }
+        place(&p, me, "").unwrap();
+        assert_eq!(sent(&p, me), "");
+    }
 
     #[test]
     fn volume_changes_in_whole_steps() {

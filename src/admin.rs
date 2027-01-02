@@ -30,6 +30,7 @@ use crate::{config::local_dir, guard, platform};
 const TASK: &str = "RustPaper";
 const EXE: &str = "rustpaper.exe";
 const DLL: &str = "rustpaper_taskbar.dll";
+pub const FETCH: &str = "rustfetch.exe";
 /// In our folder: where the program was before.
 const FROM: &str = "from.txt";
 
@@ -155,7 +156,11 @@ pub fn install(user: &str, boot: bool) -> Result<()> {
     let _ = guard::remove();
     let (dir, me) = (folder()?, std::env::current_exe()?);
     std::fs::create_dir_all(&dir)?;
-    for (from, to) in [(me.clone(), EXE), (me.with_file_name(DLL), DLL)] {
+    for (from, to) in [(me.clone(), EXE), (me.with_file_name(DLL), DLL), (me.with_file_name(FETCH), FETCH)] {
+        // Only a command for terminals, which copies made by hand may lack.
+        if to == FETCH && !from.is_file() {
+            continue;
+        }
         let to = dir.join(to);
         // One that runs can be renamed, not overwritten.
         let old = to.with_extension("old");
@@ -205,7 +210,7 @@ fn remove() -> Result<()> {
     guard::tasks(&["/delete", "/f", "/tn", TASK])?;
     let dir = folder()?;
     let _ = std::fs::remove_dir_all(dir.join("run"));
-    for name in [EXE, DLL, FROM] {
+    for name in [EXE, DLL, FETCH, FROM] {
         let file = dir.join(name);
         // The one that runs right now is renamed, so it no longer counts as
         // installed, and goes when Windows starts again.

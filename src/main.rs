@@ -9,20 +9,25 @@ mod again;
 mod apps;
 mod audio;
 mod board;
+mod breaks;
 mod calendar;
 mod click;
 mod clips;
 mod cmd;
 mod colors;
 mod config;
+mod convert;
 mod crisp;
 mod dim;
 mod dock;
 mod engine;
 mod extras;
+mod faces;
+mod fall;
 mod files;
 mod find;
 mod games;
+mod gallery;
 mod genie;
 mod geom;
 mod glass;
@@ -36,6 +41,7 @@ mod here;
 mod hours;
 mod hud;
 mod icons;
+mod index;
 mod island;
 mod keys;
 mod library;
@@ -48,12 +54,15 @@ mod media;
 mod menu;
 mod mini;
 mod mixer;
+mod net;
 mod notes;
 mod overview;
 mod pack;
 mod paint;
+mod panel;
 mod parallax;
 mod peek;
+mod phone;
 mod picker;
 mod platform;
 mod plugins;
@@ -62,6 +71,7 @@ mod quick;
 mod float;
 mod folders;
 mod fix;
+mod focus;
 mod fonts;
 mod cursors;
 mod curtain;
@@ -70,19 +80,24 @@ mod wheel;
 mod todo;
 mod preview;
 mod profiles;
+mod rename;
 mod render;
 mod replay;
 mod rules;
 mod saver;
 mod scratch;
 mod sensors;
+mod seek;
 mod setup;
+mod shelf;
 mod shell;
 mod shop;
+mod sizes;
 mod skins;
 mod snip;
 mod sound;
 mod spaces;
+mod sorter;
 mod source;
 mod start;
 mod status;
@@ -104,8 +119,10 @@ mod ui;
 mod update;
 mod volume;
 mod wallrules;
+mod weather;
 mod who;
 mod widgets;
+mod wobble;
 
 use anyhow::{Context, Result, bail};
 use windows::Win32::{
@@ -145,6 +162,7 @@ fn main() {
     // The uninstaller: nothing of ours stays in other programs.
     if args == ["tidy"] {
         tint::remove();
+        let _ = handy::put_fetch(false);
         let folders = folders::restore();
         let done = fonts::set_system("").and(folders);
         std::process::exit(done.inspect_err(|e| eprintln!("rustpaper: {e:#}")).is_err() as i32);
@@ -172,6 +190,8 @@ fn start(args: &[String]) -> Result<()> {
             println!("rustpaper {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
+        // Not for people: with the rights of the user, asked by the one with more.
+        ["fetch", how @ ("on" | "off")] => return handy::put_fetch(how == "on"),
         ["snapshot", source, out] => return snapshot(source, out),
         // Not for people: how copies that fit the screen are made.
         ["fit", ref rest @ ..] => return render::fit::work(rest),
@@ -190,7 +210,7 @@ fn start(args: &[String]) -> Result<()> {
     let settings = borrowed == ["settings"];
     let pick = matches!(borrowed[..], ["pick"] | ["pick", "next" | "previous" | "take" | "close"]);
     // For other keyboards, scripts and to try things.
-    let menu = matches!(borrowed[..], ["start" | "overview" | "clipboard" | "top" | "scratch" | "quick" | "wheel" | "snip" | "board" | "replay" | "color" | "mini" | "awake" | "fix" | "reopen" | "explorer"]) || borrowed.first() == Some(&"tile") && tile::parse(&borrowed[1..]).is_some() || borrowed.first() == Some(&"space") && spaces::parse(&borrowed[1..]).is_some();
+    let menu = matches!(borrowed[..], ["start" | "overview" | "clipboard" | "top" | "scratch" | "quick" | "wheel" | "snip" | "board" | "replay" | "color" | "mini" | "awake" | "fix" | "reopen" | "explorer" | "find" | "phone" | "shelf" | "sort" | "convert" | "rename"]) || borrowed.first() == Some(&"tile") && tile::parse(&borrowed[1..]).is_some() || borrowed.first() == Some(&"space") && spaces::parse(&borrowed[1..]).is_some();
     if !words.is_empty() && command.is_none() && !settings && !pick && !menu {
         bail!("unknown command\n\n{}", cmd::HELP);
     }
@@ -227,6 +247,7 @@ fn start(args: &[String]) -> Result<()> {
         logger::STAYS.store(true, std::sync::atomic::Ordering::SeqCst);
         log::info!("RustPaper {}", env!("CARGO_PKG_VERSION"));
         update::tidy();
+        phone::tidy();
         let config = config::Config::load_or_reset();
         // The first steps are part of the settings window.
         ui::start(!config.general.welcomed || settings);

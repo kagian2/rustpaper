@@ -57,6 +57,7 @@ pub const WALLPAPER: u8 = 2;
 pub const STRIP: u8 = 4;
 pub const WIDGETS: u8 = 8;
 pub const PLUGINS: u8 = 16;
+pub const DOCK: u8 = 32;
 static WANTED: AtomicU8 = AtomicU8::new(0);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 

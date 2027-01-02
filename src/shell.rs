@@ -280,6 +280,9 @@ fn run() {
         s.all();
         let tested = std::env::var_os("RUSTPAPER_FRONT").is_some();
         let mut look = Instant::now() + SURE;
+        // Each movement of the mouse is told too, hundreds of times a second,
+        // and is no news: what depends on it is looked at now and then.
+        let (mut news, mut again, mut hovered, mut was_dragged) = (true, Instant::now(), Instant::now(), false);
         loop {
             // Each step of a window that is dragged would wake us up, a
             // thousand times a second with a fast mouse.
@@ -287,7 +290,12 @@ fn run() {
             if dragged {
                 s.unhover();
             }
-            let process = if (s.wish.windows.animate || s.wish.windows.dim > 0) && !dragged { process(s.front) } else { 0 };
+            news |= std::mem::replace(&mut was_dragged, dragged) != dragged || look <= Instant::now();
+            let process = if !news {
+                follow.map_or(0, |f| f.0)
+            } else if fills(HWND(s.front as _)) {
+                0
+            } else if (s.wish.windows.animate || s.wish.windows.dim > 0) && !dragged { process(s.front) } else { 0 };
             if follow.map_or(0, |f| f.0) != process {
                 if let Some((_, h)) = follow.take() {
                     let _ = UnhookWinEvent(h);
@@ -301,10 +309,19 @@ fn run() {
             let watch = s.wish.taskbar.style != Bar::Off || s.wish.windows.animate || s.wish.windows.dim > 0 || !s.wish.looks.on.is_empty();
             let left = look.saturating_duration_since(Instant::now()).as_millis() as u32 + 1;
             // Should the word of its end get lost.
-            let left = if dragged { left.min(200) } else { s.hover().map_or(left, |ms| left.min(ms)) };
-            let left = if dragged { left } else { s.veils().map_or(left, |ms| left.min(ms)) };
+            if dragged {
+                again = Instant::now() + Duration::from_millis(200);
+            } else if news || again <= Instant::now() || hovered.elapsed() >= Duration::from_millis(40) {
+                hovered = Instant::now();
+                let (a, b) = (s.hover().unwrap_or(u32::MAX), s.veils().unwrap_or(u32::MAX));
+                again = Instant::now() + Duration::from_millis(a.min(b).min(60_000) as u64);
+            }
+            news = false;
+            let left = left.min(again.saturating_duration_since(Instant::now()).as_millis() as u32 + 1);
             platform::rest(if moving { 10 } else if watch { left } else { u32::MAX });
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                // Our own alarm clock says nothing new.
+                news |= msg.message != WM_TIMER;
                 match msg.message {
                     WM_WISH => {
                         if let Some(w) = WISH.lock().unwrap().clone() {
@@ -345,7 +362,7 @@ fn run() {
                     WM_SHUT => {
                         let ready = msg.lParam.0 == 1;
                         let h = if ready { platform::front().0 as isize } else { msg.wParam.0 as isize };
-                        if h == s.front && s.haunt(h) && !ready {
+                        if s.haunt(h) && !ready {
                             // Until it is surely behind the window.
                             std::thread::sleep(Duration::from_millis(20));
                         }
@@ -364,6 +381,10 @@ fn run() {
                     }
                 }
             }
+            // Only the mouse moved: let more of that come together.
+            if !news && !moving && again > Instant::now() && look > Instant::now() {
+                platform::nap(8);
+            }
             if watch && !dragged && look <= Instant::now() {
                 look = Instant::now() + if tested { Duration::from_millis(400) } else { SURE };
                 if tested {
@@ -373,6 +394,8 @@ fn run() {
                 s.taskbar();
                 s.dim.look(s.wish.windows.dim);
                 s.moved(s.front);
+                // Where it is may only be known now.
+                news = true;
                 // Explorer has just started, and its taskbar is not ready.
                 if (1..TRIES).contains(&s.failed.1) {
                     look = look.min(s.failed.2.max(Instant::now()));
@@ -432,9 +455,40 @@ fn minimizes(hwnd: HWND) -> bool {
     }
 }
 
+/// Whether this is a game or film that fills its monitor: it goes nowhere.
+fn fills(hwnd: HWND) -> bool {
+    let mut r = RECT::default();
+    if has_frame(hwnd) || unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+        return false;
+    }
+    let m = platform::monitor_at((r.left + r.right) / 2, (r.top + r.bottom) / 2);
+    r.left <= m.left && r.top <= m.top && r.right >= m.right && r.bottom >= m.bottom
+}
+
+fn inside(r: RECT, (x, y): (i32, i32)) -> bool {
+    (r.left..r.right).contains(&x) && (r.top..r.bottom).contains(&y)
+}
+
 /// Where along a taskbar the cursor is, if it is on one.
 fn on_taskbar() -> Option<i32> {
     let (x, y) = platform::cursor()?;
+    // What lies under the mouse takes long to ask for, where it is does not.
+    let near = |class: PCWSTR| unsafe {
+        let mut h = HWND::default();
+        loop {
+            h = match FindWindowExW(None, Some(h), class, None) {
+                Ok(n) if !n.is_invalid() => n,
+                _ => return false,
+            };
+            let mut r = RECT::default();
+            if GetWindowRect(h, &mut r).is_ok() && inside(r, (x, y)) && IsWindowVisible(h).as_bool() {
+                return true;
+            }
+        }
+    };
+    if !near(w!("Shell_TrayWnd")) && !near(w!("Shell_SecondaryTrayWnd")) {
+        return None;
+    }
     let under = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
     matches!(class_name(under).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd").then_some(x)
 }
@@ -495,6 +549,35 @@ fn on_close(hwnd: HWND, seen: RECT, (x, y): (i32, i32)) -> bool {
     (-scale(8)..scale(48)).contains(&(seen.right - x)) && (-scale(8)..scale(48)).contains(&(y - seen.top))
 }
 
+/// Whether the mouse may be on the cross of one of these. Quick: what lies
+/// under it is not looked at.
+fn any_cross(mut all: impl Iterator<Item = isize>, mouse: (i32, i32)) -> bool {
+    all.any(|h| {
+        let (hwnd, mut r) = (HWND(h as _), RECT::default());
+        unsafe { GetWindowRect(hwnd, &mut r) }.is_ok() && on_close(hwnd, r, mouse)
+    })
+}
+
+/// Whether nothing of another program lies over a window.
+fn uncovered(hwnd: HWND) -> bool {
+    let Some(place) = genie::place(hwnd) else { return false };
+    let mut above = hwnd;
+    // So many windows are never above it, unless they change meanwhile.
+    for _ in 0..500 {
+        above = match unsafe { GetWindow(above, GW_HWNDPREV) } {
+            Ok(a) if !a.is_invalid() => a,
+            _ => return true,
+        };
+        if is_app(above) && !unsafe { IsIconic(above) }.as_bool() && genie::place(above).is_some_and(|p| {
+            let (a, b) = (p.seen, place.seen);
+            a.left < b.right && b.left < a.right && a.top < b.bottom && b.top < a.bottom
+        }) {
+            return false;
+        }
+    }
+    false
+}
+
 /// Whether a window takes orders from us; those of administrators do not.
 fn obeys(hwnd: HWND) -> bool {
     unsafe { PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0)) }.is_ok()
@@ -514,7 +597,7 @@ fn mix(a: Rgb, b: Rgb, t: f32) -> Rgb {
 
 /// Whether any setting does something to windows.
 fn changes(w: &config::Windows) -> bool {
-    w.borders || w.titles != Titles::Off || w.corners != Corners::Default || w.fade < 100 || w.explorer < 100 || w.animate
+    w.borders || w.titles != Titles::Off || w.corners != Corners::Default || w.fade < 100 || w.explorer < 100 || w.animate || w.wobble > 0
 }
 
 /// The border of a window that stays on top: amber or blue, whichever is less
@@ -618,6 +701,17 @@ impl Shell {
         }
     }
 
+    /// The window behind the one in use whose cross the mouse is on.
+    fn about_to_close(&self, (x, y): (i32, i32)) -> Option<isize> {
+        if !any_cross(self.windows.iter().filter(|(h, t)| **h != self.front && t.framed).map(|w| *w.0), (x, y)) {
+            return None;
+        }
+        let under = unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) };
+        let h = under.0 as isize;
+        let known = h != self.front && self.windows.contains_key(&h);
+        (known && genie::place(under).is_some_and(|p| on_close(under, p.seen, (x, y)))).then_some(h)
+    }
+
     /// Have a picture of the window in use behind it, which stays for a moment
     /// when it closes.
     fn haunt(&mut self, h: isize) -> bool {
@@ -627,7 +721,7 @@ impl Shell {
         }
         let w = &self.wish.windows;
         let ours = w.animate && w.opens != Appear::Off && self.windows.get(&h).is_some_and(|t| t.framed && !t.native && !t.plain && t.clear >= 100.0);
-        if !ours || genie::moving(h) || platform::moving() || !may_move() || platform::front() != hwnd {
+        if !ours || genie::moving(h) || platform::moving() || !may_move() || platform::front() != hwnd && !uncovered(hwnd) {
             return false;
         }
         let Some(place) = genie::place(hwnd) else { return false };
@@ -643,6 +737,8 @@ impl Shell {
         };
         let first = self.ghost.is_none_or(|g| g.0 != h);
         if first {
+            log::debug!("may close: its picture is ready");
+            self.calm();
             self.unhover();
         }
         if let Some(t) = self.windows.get_mut(&h) {
@@ -668,6 +764,7 @@ impl Shell {
         self.here.remove(&h);
         if self.ghost.is_some_and(|g| g.0 == h) {
             self.ghost = None;
+            log::debug!("closed: {:?}", self.wish.windows.opens);
             genie::vanish(h, self.wish.windows.opens, self.wish.windows.speed);
             // It may only be hidden, and come back.
             if let Some(t) = self.windows.get_mut(&h) {
@@ -701,7 +798,12 @@ impl Shell {
                 self.moved(h);
                 self.dim.moved(self.wish.windows.dim);
             }
-            EVENT_SYSTEM_MOVESIZESTART => {}
+            EVENT_SYSTEM_MOVESIZESTART => {
+                let hwnd = HWND(h as _);
+                if !genie::moving(h) && !rules::plain(hwnd) && !draws_through(hwnd) && may_move() {
+                    crate::wobble::held(hwnd);
+                }
+            }
             // Where it is now, without an animation from where it was.
             EVENT_SYSTEM_MOVESIZEEND => self.place(h),
             EVENT_SYSTEM_FOREGROUND => {
@@ -939,6 +1041,8 @@ impl Shell {
             let shut = on_close(hwnd, place.seen, mouse);
             if shut {
                 self.haunt(h);
+            } else if let Some(other) = self.about_to_close(mouse) {
+                self.haunt(other);
             } else {
                 self.calm();
             }
@@ -950,9 +1054,9 @@ impl Shell {
             }
         }
         // What the window shows may change while the mouse rests there.
-        if same && self.ghost.is_some_and(|g| g.0 == h && g.1.elapsed() >= GHOST) && since.elapsed() < Duration::from_secs(6) {
-            self.ghost = self.ghost.map(|g| (g.0, g.1 - GHOST));
-            self.haunt(h);
+        if let Some(g) = self.ghost.filter(|g| same && g.1.elapsed() >= GHOST && since.elapsed() < Duration::from_secs(6)) {
+            self.ghost = Some((g.0, g.1 - GHOST));
+            self.haunt(g.0);
         }
         // Nobody gets anywhere and clicks sooner than this.
         Some(if !same || since.elapsed() < Duration::from_secs(1) { 40 } else { 120 })
@@ -1101,7 +1205,7 @@ impl Shell {
             if unsafe { IsIconic(hwnd) }.as_bool() {
                 continue;
             }
-            if genie::moving(*h) || genie::stray(hwnd) {
+            if genie::moving(*h) || genie::stray(hwnd) || crate::wobble::has(hwnd) {
                 moving = true;
                 continue;
             }
@@ -1484,6 +1588,80 @@ fn set_accent(start: u32, accent: u32) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    /// What it takes to be told of 500 moves of the mouse a second, woken by
+    /// each or after a nap.
+    #[test]
+    #[ignore]
+    fn cost_of_being_told() {
+        use std::sync::atomic::AtomicU32;
+        static TOLD: AtomicU32 = AtomicU32::new(0);
+        unsafe extern "system" fn told(_: HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+            TOLD.fetch_add(1, SeqCst);
+        }
+        windows_core::link!("kernel32.dll" "system" fn QueryThreadCycleTime(thread: windows::Win32::Foundation::HANDLE, cycles: *mut u64) -> BOOL);
+        let cycles = || {
+            let mut c = 0;
+            let _ = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut c) };
+            c as f64
+        };
+        let e = EVENT_OBJECT_LOCATIONCHANGE;
+        // How many cycles are a millisecond.
+        let (t, c) = (Instant::now(), cycles());
+        while t.elapsed() < Duration::from_millis(200) {}
+        let per_ms = (cycles() - c) / 200.0;
+        let mine = unsafe { CreateWindowExW(WINDOW_EX_STYLE(0), w!("STATIC"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None) }.unwrap().0 as isize;
+        std::thread::spawn(move || {
+            loop {
+                unsafe { windows::Win32::UI::Accessibility::NotifyWinEvent(e, HWND(mine as _), OBJID_CURSOR.0, 0) };
+                let t = Instant::now();
+                while t.elapsed() < Duration::from_millis(2) {
+                    std::thread::yield_now();
+                }
+            }
+        });
+        let _hook = unsafe { SetWinEventHook(e, e, None, Some(told), std::process::id(), 0, WINEVENT_OUTOFCONTEXT) };
+        for ms in [0, 8, 15, 0, 8, 15] {
+            TOLD.store(0, SeqCst);
+            let (began, before, mut msg, mut looks) = (Instant::now(), cycles(), MSG::default(), 0);
+            while began.elapsed() < Duration::from_secs(4) {
+                platform::rest(50);
+                if ms > 0 {
+                    platform::nap(ms);
+                }
+                while unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) }.as_bool() {}
+                looks += 1;
+            }
+            println!("nap of {ms}: {:.2} ms of a core per second, told {} a second, {} looks", (cycles() - before) / per_ms / 4.0, TOLD.load(SeqCst) / 4, looks / 4);
+        }
+    }
+
+    /// What is asked again and again while the mouse moves.
+    #[test]
+    #[ignore]
+    fn cost_of_hovering() {
+        let time = |name: &str, f: &dyn Fn()| {
+            let began = Instant::now();
+            for _ in 0..200 {
+                f();
+            }
+            println!("{name}: {:.0} us", began.elapsed().as_secs_f64() / 200.0 * 1e6);
+        };
+        let front = platform::front();
+        time("cursor", &|| { let _ = platform::cursor(); });
+        time("front", &|| { let _ = platform::front(); });
+        time("under the mouse", &|| { let (x, y) = platform::cursor().unwrap(); unsafe { let _ = WindowFromPoint(POINT { x, y }); } });
+        time("on the taskbar", &|| { let _ = on_taskbar(); });
+        let all: Vec<isize> = crate::switcher::shown().iter().map(|h| h.0 as isize).collect();
+        println!("{} windows", all.len());
+        time("any cross", &|| { any_cross(all.iter().copied(), platform::cursor().unwrap()); });
+        time("place", &|| { let _ = genie::place(front); });
+        time("is an app", &|| { let _ = is_app(front); });
+        time("minimize button", &|| { let p = genie::place(front).unwrap(); let _ = on_minimize(front, p.seen, platform::cursor().unwrap()); });
+        time("has a title", &|| { let _ = glass::has_title(front); });
+        time("class", &|| { let _ = class_name(front); });
+        time("rules", &|| { let _ = rules::plain(front); });
+    }
+
     use super::*;
 
     /// Only looks; `cargo test accent_reads -- --ignored --nocapture`

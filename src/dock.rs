@@ -13,7 +13,7 @@ use std::{
     f32::consts::PI,
     sync::{
         Arc, Mutex, Once,
-        atomic::{AtomicBool, AtomicIsize, AtomicI32, AtomicU32, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering::SeqCst},
         mpsc::{Receiver, Sender, channel},
     },
     time::{Duration, Instant},
@@ -32,7 +32,7 @@ use crate::{
     calendar::{self, Calendar, Part},
     cmd::{self, Cmd},
     colors,
-    config::{self, Bar, Hide, Tray},
+    config::{self, Bar, Dates, Edge, Hide, Piece, Tray},
     games, glass,
     icons::{self, Icon},
     island::{DAYS, MONTHS, Spring, clock_text},
@@ -41,11 +41,12 @@ use crate::{
     platform,
     popup::{self, Popup, inside, row},
     rules, sensors, shell, start,
+    media::{self, Track},
     mixer::{self, Mixer},
     status::{self, Status, Tune, Voice},
     switcher, tap,
     theme::{self, Skin},
-    tray,
+    tray, weather,
 };
 
 /// Space around the icons, below the dock, and between icons in parts of one.
@@ -53,8 +54,10 @@ const BELOW: f32 = 8.0;
 /// Between icons, as a part of one: at most, and when room is short.
 const GAP: f32 = 0.13;
 const TIGHT: f32 = 0.06;
-/// The window has room for menus above the dock.
+/// The window has room for menus above the dock, and beside one that stands at
+/// a side.
 const TALL: f32 = 500.0;
+const SIDE: f32 = 900.0;
 /// Over a film or an app that fills the screen, the mouse has to stay at the
 /// edge for this long.
 const PUSH: Duration = Duration::from_millis(250);
@@ -85,13 +88,29 @@ struct Wish {
 }
 
 static WISH: Mutex<Option<Wish>> = Mutex::new(None);
-static THREAD: AtomicU32 = AtomicU32::new(0);
+/// One bar on each monitor that has one; the first is on the main monitor.
+struct Seat {
+    thread: AtomicU32,
+    /// How much of its edge it takes in pixels, 0 without a bar.
+    high: AtomicI32,
+    /// Where each window has its icon.
+    spots: Mutex<Vec<(isize, (i32, i32))>>,
+    /// The window Explorer keeps room for, where, and what was left then.
+    kept: Mutex<Option<(isize, RECT, RECT)>>,
+}
+
+impl Seat {
+    const fn new() -> Self {
+        Self { thread: AtomicU32::new(0), high: AtomicI32::new(0), spots: Mutex::new(Vec::new()), kept: Mutex::new(None) }
+    }
+}
+
+const SEATS: usize = 4;
+static ALL: [Seat; SEATS] = [const { Seat::new() }; SEATS];
 /// The Start menu is open, so the dock is there too.
 static HOLD: AtomicBool = AtomicBool::new(false);
 /// What goes away does so this much faster than it came.
 pub const HASTE: f32 = 1.9;
-/// In pixels, from the edge of the screen; 0 without a dock.
-static HEIGHT: AtomicI32 = AtomicI32::new(0);
 static FITS: AtomicU32 = AtomicU32::new(0);
 /// The color of a bar from edge to edge, and whether it is that and no glass.
 static DYE: Mutex<([u8; 3], bool)> = Mutex::new(([16, 16, 19], false));
@@ -109,8 +128,8 @@ pub struct Band {
     pub free: (i32, i32),
     /// When it last came or went, and which of the two: 1 or 0.
     pub moves: (Instant, f32),
-    /// How far it is from there when it is away.
-    pub deep: f32,
+    /// How far it is from there when it is away: to the right, and down.
+    pub way: (f32, f32),
     pub k: f32,
 }
 
@@ -137,8 +156,51 @@ pub fn dye(color: [u8; 3], solid: bool) {
     }
 }
 static DYED: AtomicBool = AtomicBool::new(false);
-/// Where each window has its icon.
-static SPOTS: Mutex<Vec<(isize, (i32, i32))>> = Mutex::new(Vec::new());
+/// Monitors, the main one first, and where each has its bar.
+fn seats(dock: &config::Dock) -> Vec<(platform::Monitor, Edge)> {
+    let mut all = platform::monitors();
+    all.sort_by_key(|m| (!m.primary, m.id.clone()));
+    let edge = |m: &platform::Monitor| match dock.edges.get(&m.id).copied() {
+        // One is always there, or nobody would find the way back.
+        None | Some(Edge::Off) if m.primary => Edge::Bottom,
+        e => e.unwrap_or(Edge::Off),
+    };
+    all.truncate(SEATS);
+    all.into_iter().map(|m| (edge(&m), m)).map(|(e, m)| (m, e)).collect()
+}
+
+/// Where the one on the main monitor is.
+fn edge() -> Option<Edge> {
+    // Not while holding the lock: looking at monitors takes a moment.
+    let dock = WISH.lock().unwrap().as_ref().filter(|w| w.on)?.dock.clone();
+    if dock.edges.is_empty() {
+        return Some(Edge::Bottom);
+    }
+    seats(&dock).first().map(|s| s.1)
+}
+
+/// Where the one on the main monitor is, and how much it takes there.
+pub fn side() -> Option<(Edge, i32)> {
+    let high = ALL[0].high.load(SeqCst);
+    edge().filter(|_| high > 0).map(|e| (e, high))
+}
+
+/// What a bar that is usually in sight takes from the top of the main monitor.
+pub fn above() -> i32 {
+    let there = WISH.lock().unwrap().as_ref().is_some_and(|w| w.on && (if w.bar.style == Bar::Dock { w.dock.hide } else { w.bar.hide }) != Hide::Edge);
+    side().filter(|s| there && s.0 == Edge::Top).map_or(0, |s| s.1)
+}
+
+fn run_at<const N: usize>() -> Result<()> {
+    run(N)
+}
+
+fn failed<const N: usize>() {
+    ALL[N].high.store(0, SeqCst);
+    if N == 0 {
+        bar_back();
+    }
+}
 
 pub fn configure(bar: &config::Taskbar, dock: &config::Dock, hours24: bool) {
     static START: Once = Once::new();
@@ -146,18 +208,36 @@ pub fn configure(bar: &config::Taskbar, dock: &config::Dock, hours24: bool) {
     *WISH.lock().unwrap() = Some(Wish { on, dock: dock.clone(), bar: bar.clone(), hours24 });
     if on {
         START.call_once(|| {
-            platform::keep("dock", run, || {
-                HEIGHT.store(0, SeqCst);
-                bar_back();
-            });
+            platform::keep("dock", run_at::<0>, failed::<0>);
         });
+        static MORE: [Once; 3] = [const { Once::new() }; 3];
+        let more = if dock.edges.is_empty() { 0 } else { seats(dock).iter().skip(1).rposition(|s| s.1 != Edge::Off).map_or(0, |i| i + 1) };
+        for (i, once) in MORE.iter().enumerate().take(more) {
+            once.call_once(|| match i {
+                0 => platform::keep("dock 2", run_at::<1>, failed::<1>),
+                1 => platform::keep("dock 3", run_at::<2>, failed::<2>),
+                _ => platform::keep("dock 4", run_at::<3>, failed::<3>),
+            });
+        }
     }
     if !on && mark().exists() {
         // Left behind by one that could not say goodbye.
         bar_back();
     }
-    tray::configure(on && dock.tray != Tray::Off && may_host());
+    let has = |p| on && holds(dock, p);
+    tray::configure(has(Piece::Tray) && may_host());
+    media::watch(media::DOCK, has(Piece::Music));
+    weather::configure(has(Piece::Weather));
     wake();
+}
+
+fn holds(dock: &config::Dock, p: Piece) -> bool {
+    dock.tray != Tray::Off && (dock.left.contains(&p) || dock.right.contains(&p))
+}
+
+/// The song is part of the bar, so it needs no place of its own on it.
+pub fn shows_song(dock: &config::Dock) -> bool {
+    holds(dock, Piece::Music)
 }
 
 /// Tests leave the user's taskbar and tray alone, unless told otherwise.
@@ -184,8 +264,10 @@ pub fn has(id: &str) -> bool {
 }
 
 pub fn wake() {
-    unsafe {
-        let _ = PostThreadMessageW(THREAD.load(SeqCst), WM_NULL, WPARAM(0), LPARAM(0));
+    for s in &ALL {
+        if let id @ 1.. = s.thread.load(SeqCst) {
+            let _ = unsafe { PostThreadMessageW(id, WM_NULL, WPARAM(0), LPARAM(0)) };
+        }
     }
 }
 
@@ -206,14 +288,16 @@ pub fn fits() -> Option<u32> {
     Some(FITS.load(SeqCst)).filter(|f| *f > 0)
 }
 
-/// How much of the screen's lower edge it takes, if there is one.
+/// How much of the screen's lower edge it takes, if there is one: nothing if
+/// it is at another edge.
 pub fn height() -> Option<i32> {
-    Some(HEIGHT.load(SeqCst)).filter(|h| *h > 0)
+    side().map(|(e, h)| if e == Edge::Bottom { h } else { 0 })
 }
 
 /// Where a window has its icon.
 pub fn spot(window: isize) -> Option<(i32, i32)> {
-    SPOTS.lock().unwrap().iter().find(|s| s.0 == window).map(|s| s.1)
+    // Those of other monitors only have the windows that are there.
+    ALL.iter().rev().find_map(|a| a.spots.lock().unwrap().iter().find(|s| s.0 == window).map(|s| s.1))
 }
 
 /// RustPaper is closing.
@@ -223,8 +307,9 @@ pub fn leave() {
         // Nobody may be between looking and hiding it.
         drop(BAR.lock());
         set_band(None);
-        let (m, _) = screen();
-        room(0, m, 0);
+        for i in 0..SEATS {
+            room(i, None);
+        }
         bar_back();
     }
 }
@@ -255,9 +340,26 @@ fn bar_out() -> bool {
     if LEFT.load(SeqCst) || !may_host() || !WISH.lock().unwrap().as_ref().is_some_and(|w| w.on) {
         return false;
     }
-    let Some(bar) = platform::taskbar().filter(|b| unsafe { IsWindowVisible(*b) }.as_bool()) else { return false };
-    let _ = unsafe { ShowWindowAsync(bar, SW_HIDE) };
-    true
+    let (ours, _) = bars();
+    let there: Vec<HWND> = ours.into_iter().filter(|b| unsafe { IsWindowVisible(*b) }.as_bool()).collect();
+    for b in &there {
+        let _ = unsafe { ShowWindowAsync(*b, SW_HIDE) };
+    }
+    !there.is_empty()
+}
+
+/// Windows' taskbars where we have one, and the others.
+fn bars() -> (Vec<HWND>, Vec<HWND>) {
+    let dock = WISH.lock().unwrap().as_ref().filter(|w| w.on).map(|w| w.dock.clone());
+    let places: Vec<_> = dock.filter(|d| !d.edges.is_empty()).map_or(vec![], |d| seats(&d)).into_iter().filter(|s| s.1 != Edge::Off).map(|s| s.0.rect).collect();
+    let (mut ours, mut theirs): (Vec<HWND>, Vec<HWND>) = (platform::taskbar().into_iter().collect(), vec![]);
+    let mut last = None;
+    while let Ok(h) = unsafe { FindWindowExW(None, last, w!("Shell_SecondaryTrayWnd"), None) } {
+        last = Some(h);
+        let m = platform::monitor_at_window(h);
+        if places.iter().any(|p| (p.l, p.t) == (m.left, m.top)) { ours.push(h) } else { theirs.push(h) }
+    }
+    (ours, theirs)
 }
 
 /// Out of the way of maximized windows too.
@@ -267,27 +369,34 @@ fn bar_away() {
     if LEFT.load(SeqCst) || !WISH.lock().unwrap().as_ref().is_some_and(|w| w.on) {
         return;
     }
-    let Some(bar) = platform::taskbar().filter(|_| may_host()) else { return };
-    unsafe {
-        static FIRST: Once = Once::new();
-        // After a crash the room may still be taken; this makes Explorer count anew.
-        FIRST.call_once(|| {
-            if mark().exists() {
-                bar_state(Some(bar_state(None) & !ABS_AUTOHIDE));
-            }
-        });
-        let state = bar_state(None);
-        if state & ABS_AUTOHIDE == 0 {
-            let _ = std::fs::write(mark(), "");
-            bar_state(Some(state | ABS_AUTOHIDE));
+    if !may_host() || platform::taskbar().is_none() {
+        return;
+    }
+    static FIRST: Once = Once::new();
+    // After a crash the room may still be taken; this makes Explorer count anew.
+    FIRST.call_once(|| {
+        if mark().exists() {
+            bar_state(Some(bar_state(None) & !ABS_AUTOHIDE));
         }
-        let _ = ShowWindowAsync(bar, SW_HIDE);
+    });
+    let state = bar_state(None);
+    if state & ABS_AUTOHIDE == 0 {
+        let _ = std::fs::write(mark(), "");
+        bar_state(Some(state | ABS_AUTOHIDE));
+    }
+    let (ours, theirs) = bars();
+    for (all, how) in [(ours, SW_HIDE), (theirs, SW_SHOWNOACTIVATE)] {
+        for b in all {
+            if unsafe { IsWindowVisible(b) }.as_bool() == (how == SW_HIDE) {
+                let _ = unsafe { ShowWindowAsync(b, how) };
+            }
+        }
     }
 }
 
 /// Explorer shows its taskbar again when it starts anew, and now and then.
 unsafe extern "system" fn bar_shown(_: HWINEVENTHOOK, _: u32, hwnd: HWND, object: i32, _: i32, _: u32, _: u32) {
-    if object == OBJID_WINDOW.0 && platform::class_name(hwnd) == "Shell_TrayWnd" && bar_out() {
+    if object == OBJID_WINDOW.0 && matches!(platform::class_name(hwnd).as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") && bar_out() {
         log::debug!("dock: Windows' taskbar came back, and is away again");
     }
 }
@@ -299,7 +408,27 @@ fn push() -> Duration {
 
 /// Whether the line at the edge gets the mouse, or lies below something.
 fn reachable(edge: HWND, r: RECT) -> bool {
-    [1, 2, 3].iter().all(|i| unsafe { WindowFromPoint(POINT { x: r.left + (r.right - r.left) * i / 4, y: r.bottom - 1 }) } == edge)
+    [1, 2, 3].iter().all(|i| unsafe { WindowFromPoint(POINT { x: r.left + (r.right - 1 - r.left) * i / 4, y: r.top + (r.bottom - 1 - r.top) * i / 4 }) } == edge)
+}
+
+/// What a bar of this thickness takes of a monitor.
+fn strip_of(m: RECT, edge: Edge, high: i32) -> RECT {
+    match edge {
+        Edge::Top => RECT { bottom: m.top + high, ..m },
+        Edge::Left => RECT { right: m.left + high, ..m },
+        Edge::Right => RECT { left: m.right - high, ..m },
+        _ => RECT { top: m.bottom - high, ..m },
+    }
+}
+
+/// And what it leaves.
+fn left_of(m: RECT, edge: Edge, high: i32) -> RECT {
+    match edge {
+        Edge::Top => RECT { top: m.top + high, ..m },
+        Edge::Left => RECT { left: m.left + high, ..m },
+        Edge::Right => RECT { right: m.right - high, ..m },
+        _ => RECT { bottom: m.bottom - high, ..m },
+    }
 }
 
 fn work_area(m: RECT) -> RECT {
@@ -310,49 +439,51 @@ fn work_area(m: RECT) -> RECT {
     info.rcWork
 }
 
-/// The window Explorer keeps room for, while it does.
-static KEPT: AtomicIsize = AtomicIsize::new(0);
-/// Where that room begins.
-static ENDS: AtomicI32 = AtomicI32::new(0);
-
 /// Maximized windows end where a bar begins that is always there. Waits for
-/// Explorer, which also gives the room back should we disappear.
-fn room(window: isize, m: RECT, high: i32) {
+/// Explorer, which also gives the room back should we disappear. Without a
+/// wish it is given back.
+fn room(seat: usize, want: Option<(isize, RECT, Edge, i32)>) {
     let _alone = BAR.lock();
-    if !may_host() || m.right <= m.left {
+    if !may_host() {
         return;
     }
-    let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, hWnd: HWND(window as _), uEdge: ABE_BOTTOM, ..Default::default() };
+    let mut kept = ALL[seat].kept.lock().unwrap();
+    let mut d = APPBARDATA { cbSize: size_of::<APPBARDATA>() as u32, ..Default::default() };
+    let want = want.filter(|w| w.3 > 0 && w.1.right > w.1.left && !LEFT.load(SeqCst));
     unsafe {
-        if high == 0 || LEFT.load(SeqCst) {
-            let was = KEPT.swap(0, SeqCst);
-            if was != 0 {
+        let Some((window, m, edge, high)) = want else {
+            if let Some((was, m, ends)) = kept.take() {
                 d.hWnd = HWND(was as _);
                 SHAppBarMessage(ABM_REMOVE, &mut d);
                 // Explorer does not take back what was set past it.
-                let mut work = work_area(m);
-                if work.bottom == ENDS.load(SeqCst) && work.bottom < m.bottom {
-                    work.bottom = m.bottom;
+                if work_area(m) == ends && ends != m {
+                    let mut work = m;
                     let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut work as *mut _ as _), SPIF_SENDCHANGE);
                 }
-                log::debug!("dock: room given back, ends at {}", work_area(m).bottom);
+                log::debug!("dock: room given back, {:?}", work_area(m));
                 refit(m);
             }
             return;
-        }
-        if KEPT.swap(window, SeqCst) != window {
+        };
+        d.hWnd = HWND(window as _);
+        d.uEdge = match edge {
+            Edge::Top => ABE_TOP,
+            Edge::Left => ABE_LEFT,
+            Edge::Right => ABE_RIGHT,
+            _ => ABE_BOTTOM,
+        };
+        if kept.as_ref().is_none_or(|k| k.0 != window) {
             d.uCallbackMessage = WM_APP + 41;
             SHAppBarMessage(ABM_NEW, &mut d);
         }
-        ENDS.store(m.bottom - high, SeqCst);
-        d.rc = RECT { top: m.bottom - high, ..m };
+        let mut ends = left_of(m, edge, high);
+        *kept = Some((window, m, ends));
+        d.rc = strip_of(m, edge, high);
         SHAppBarMessage(ABM_SETPOS, &mut d);
-        let mut work = work_area(m);
-        if work.bottom != m.bottom - high {
+        if work_area(m) != ends {
             // It did not listen. Telling everybody would make it undo this.
-            log::debug!("dock: room ends at {} and not {}", work.bottom, m.bottom - high);
-            work.bottom = m.bottom - high;
-            let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut work as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+            log::debug!("dock: room is {:?} and not {ends:?}", work_area(m));
+            let _ = SystemParametersInfoW(SPI_SETWORKAREA, 0, Some(&mut ends as *mut _ as _), SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
         }
         refit(m);
     }
@@ -364,13 +495,17 @@ fn refit(m: RECT) {
         unsafe {
             let m = *(m.0 as *const RECT);
             let mut r = RECT::default();
-            if IsWindowVisible(hwnd).as_bool() && IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && GetWindowRect(hwnd, &mut r).is_ok() {
-                let end = work_area(m).bottom;
+            let here = platform::monitor_at_window(hwnd) == m;
+            if here && IsWindowVisible(hwnd).as_bool() && IsZoomed(hwnd).as_bool() && !IsIconic(hwnd).as_bool() && GetWindowRect(hwnd, &mut r).is_ok() {
+                let work = work_area(m);
                 // They reach over the edges by the width of their frame.
-                let frame = m.left - r.left;
-                if (0..=32).contains(&frame) && r.right - m.right == frame && r.bottom != end + frame {
-                    let flags = SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
-                    let _ = SetWindowPos(hwnd, None, 0, 0, r.right - r.left, end + frame - r.top, flags);
+                let frame = [m.left - r.left, m.top - r.top, r.right - m.right, r.bottom - m.bottom].into_iter().filter(|f| (0..=32).contains(f)).max();
+                if let Some(f) = frame {
+                    let to = RECT { left: work.left - f, top: work.top - f, right: work.right + f, bottom: work.bottom + f };
+                    if to != r {
+                        let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_ASYNCWINDOWPOS;
+                        let _ = SetWindowPos(hwnd, None, to.left, to.top, to.right - to.left, to.bottom - to.top, flags);
+                    }
                 }
             }
         }
@@ -386,7 +521,8 @@ fn bar_back() {
         return;
     }
     let _alone = BAR.lock();
-    if let Some(bar) = platform::taskbar() {
+    let (ours, theirs) = bars();
+    for bar in ours.into_iter().chain(theirs) {
         let _ = unsafe { ShowWindowAsync(bar, SW_SHOWNOACTIVATE) };
     }
     if std::fs::remove_file(mark()).is_ok() {
@@ -422,7 +558,7 @@ enum News {
 enum Ask {
     Apps,
     /// Keep so much of this monitor free, see `room`.
-    Room(isize, RECT, i32),
+    Room(usize, Option<(isize, RECT, Edge, i32)>),
     /// Of a program, in this size, or what this window of it shows.
     Icon(String, i32, isize),
     Status,
@@ -485,8 +621,8 @@ fn finder(asked: Receiver<Ask>, news: Sender<News>) {
                 bar_away();
                 continue;
             }
-            Ask::Room(window, monitor, high) => {
-                room(window, monitor, high);
+            Ask::Room(seat, want) => {
+                room(seat, want);
                 continue;
             }
             Ask::Status => Ok(News::Status(status::read())),
@@ -641,6 +777,9 @@ enum Spot {
     Stats,
     /// The sign for sound, and what is in the panel above it.
     Sound,
+    /// What is playing, and the weather.
+    Music,
+    Weather,
     Voice(mixer::Part),
     Clock,
     Small(usize),
@@ -724,13 +863,16 @@ impl Lens {
 
 struct Dock {
     wish: Wish,
+    /// Which monitor it is on, and at which edge.
+    seat: usize,
+    edge: Edge,
     /// The icons of a bar from edge to edge begin at the left.
     left: bool,
     /// Its color.
     dye: ([u8; 3], bool),
     /// The Start menu was open when the button went down.
     started: bool,
-    /// The screen's width, and pixels in a unit.
+    /// How long its edge of the screen is, and pixels in a unit.
     wide: f32,
     k: f32,
     origin: (i32, i32),
@@ -759,6 +901,8 @@ struct Dock {
     calendar: Calendar,
     mixer: Mixer,
     reading: Option<sensors::Reading>,
+    track: Option<Track>,
+    sky: Option<weather::Sky>,
     /// How loud a program is after one turned the wheel on it, and since when.
     loud: Option<(String, String, Instant)>,
     peek: Peek,
@@ -792,6 +936,10 @@ impl Dock {
     fn new(wish: Wish) -> Self {
         Self {
             wish,
+            seat: 0,
+            edge: Edge::Bottom,
+            track: None,
+            sky: None,
             left: false,
             dye: ([16, 16, 19], false),
             started: false,
@@ -890,6 +1038,78 @@ impl Dock {
         }
     }
 
+    // All below is worked out for a bar at the bottom of a window that is
+    // `wide` and TALL, and turned to the edge it is really at by `out`.
+
+    /// It stands at a side of the screen.
+    fn upright(&self) -> bool {
+        matches!(self.edge, Edge::Left | Edge::Right)
+    }
+
+    /// How large the window is.
+    fn window(&self) -> (f32, f32) {
+        if self.upright() { (SIDE, self.wide) } else { (self.wide, TALL) }
+    }
+
+    /// Where something of the bar really is.
+    fn out(&self, r: D2D_RECT_F) -> D2D_RECT_F {
+        let (near, far) = (TALL - r.bottom, TALL - r.top);
+        match self.edge {
+            Edge::Top => D2D_RECT_F { top: near, bottom: far, ..r },
+            Edge::Left => D2D_RECT_F { left: near, right: far, top: r.left, bottom: r.right },
+            Edge::Right => D2D_RECT_F { left: SIDE - far, right: SIDE - near, top: r.left, bottom: r.right },
+            _ => r,
+        }
+    }
+
+    /// The way back, for the mouse: along the bar, and across.
+    fn along(&self, (x, y): (f32, f32)) -> (f32, f32) {
+        match self.edge {
+            Edge::Top => (x, TALL - y),
+            Edge::Left => (y, TALL - x),
+            Edge::Right => (y, TALL - SIDE + x),
+            _ => (x, y),
+        }
+    }
+
+    /// Where a panel of this size goes: its middle at `u` along the bar, and
+    /// `off` away from the edge.
+    fn beside(&self, u: f32, off: f32, (w, h): (f32, f32)) -> D2D_RECT_F {
+        let mid = |size: f32| (u - size / 2.0).min(self.wide - size - 12.0).max(12.0);
+        match self.edge {
+            Edge::Top => rect(mid(w), off, w, h),
+            Edge::Left => rect(off, mid(h), w, h),
+            Edge::Right => rect(SIDE - off - w, mid(h), w, h),
+            _ => rect(mid(w), TALL - off - h, w, h),
+        }
+    }
+
+    /// A panel and the gap between it and the bar.
+    fn reach(&self, r: D2D_RECT_F, by: f32) -> D2D_RECT_F {
+        match self.edge {
+            Edge::Top => D2D_RECT_F { top: r.top - by, ..r },
+            Edge::Left => D2D_RECT_F { left: r.left - by, ..r },
+            Edge::Right => D2D_RECT_F { right: r.right + by, ..r },
+            _ => D2D_RECT_F { bottom: r.bottom + by, ..r },
+        }
+    }
+
+    /// From there it comes, in pixels.
+    fn way(&self) -> (f32, f32) {
+        let deep = (self.high() + self.below() + 6.0) * self.k;
+        match self.edge {
+            Edge::Top => (0.0, -deep),
+            Edge::Left => (-deep, 0.0),
+            Edge::Right => (deep, 0.0),
+            _ => (0.0, deep),
+        }
+    }
+
+    /// How far panels are from the edge.
+    fn off(&self) -> f32 {
+        self.below() + self.low() + 8.0
+    }
+
     /// A taskbar from edge to edge, instead of the pills of the dock.
     fn full(&self) -> bool {
         !matches!(self.wish.bar.style, Bar::Dock | Bar::Off)
@@ -946,16 +1166,16 @@ impl Dock {
         if self.full() {
             let edge = self.wish.bar.margin.min(40) as f32;
             let right = self.second_width() + edge + 12.0;
-            let room = (self.wide - right - edge - self.start_wide() - 20.0).max(40.0);
+            let room = (self.wide - right - edge - self.lead() - self.start_wide() - 20.0).max(40.0);
             let gap = (room / (n * asked) - 1.0).clamp(TIGHT, (16.0 / asked).max(GAP));
             return Fit { size: asked.min(room / (n * (1.0 + gap))), gap, push: 0.0, right };
         }
-        let right = match self.wish.dock.tray {
-            Tray::Off => 12.0,
-            Tray::Corner => self.second_width() + 24.0,
-            Tray::Beside => self.second_width() + 20.0,
+        let right = match (self.wish.dock.tray, self.second_width()) {
+            (Tray::Off, _) | (_, 0.0) => 12.0,
+            (Tray::Corner, w) => w + 24.0,
+            (Tray::Beside, w) => w + 20.0,
         };
-        let room = (self.wide - 12.0 - right - 2.0 * pad).max(40.0);
+        let room = (self.wide - self.lead() - right - 2.0 * pad).max(40.0);
         let gap = (room / (n * asked) - 1.0).clamp(TIGHT, GAP);
         let size = asked.min(room / (n * (1.0 + gap)));
         // Growing pushes the others away, as far as there is room.
@@ -987,14 +1207,14 @@ impl Dock {
         let f = self.fit();
         if self.full() {
             let (edge, start) = (self.wish.bar.margin.min(40) as f32 + 6.0, self.start_wide() + 2.0);
-            let first = edge + start + all / 2.0;
+            let first = edge + self.lead() + start + all / 2.0;
             // Together with the Start button they are in the middle.
             return if self.left { first } else { ((self.wide + start) / 2.0).min(self.wide - f.right - all / 2.0).max(first) };
         }
         let grows = self.grows().min(f.push) * REACH * f.size * (1.0 + f.gap) / 2.0;
         let half = all / 2.0 + self.pad() + grows;
         let most = self.wide - f.right - half;
-        (self.wide / 2.0).min(most).max((12.0 + half).min(self.wide / 2.0))
+        (self.wide / 2.0).min(most).max((self.lead() + half).min((self.wide / 2.0).max(self.lead() + half)))
     }
 
     /// The middle of each icon at rest, and how wide all of them are.
@@ -1041,16 +1261,37 @@ impl Dock {
         rect(l, TALL - self.below() - h, r - l, h)
     }
 
-    fn second_parts(&self) -> (f32, f32, f32) {
-        let more = if self.small.is_empty() { 0.0 } else { 28.0 };
-        let clock = if self.stacked() { 80.0 } else { 54.0 + self.clock.1.len() as f32 * 6.0 };
-        (more, self.status.symbols().len() as f32 * self.sign() + 12.0, clock)
+    /// What lies at one of its ends, and how long each part is there.
+    fn parts(&self, left: bool) -> Vec<(Piece, f32)> {
+        if self.tray() == Tray::Off {
+            return vec![];
+        }
+        let (stacked, upright) = (self.stacked(), self.upright());
+        let long = |p: Piece| match p {
+            Piece::Stats if self.wish.dock.stats => LOADS as f32 * self.load_one() + 4.0,
+            Piece::Tray if !self.small.is_empty() => 28.0,
+            Piece::Signs => self.status.symbols().len() as f32 * self.sign() + 12.0,
+            Piece::Clock if upright => if self.clock.1.is_empty() { 34.0 } else { 52.0 },
+            Piece::Clock => {
+                let more = if self.wish.dock.seconds { 20.0 } else { 0.0 };
+                match (stacked, self.clock.1.is_empty()) {
+                    (true, false) => 80.0 + more,
+                    (true, true) => 64.0 + more,
+                    _ => 54.0 + more + self.clock.1.len() as f32 * 6.0,
+                }
+            }
+            Piece::Music if self.track.is_some() => if upright { 48.0 } else { 188.0 },
+            Piece::Weather if self.sky.is_some() => if upright { 48.0 } else { 64.0 },
+            _ => 0.0,
+        };
+        let all = if left { &self.wish.dock.left } else { &self.wish.dock.right };
+        all.iter().map(|p| (*p, long(*p))).filter(|p| p.1 > 0.0).collect()
     }
 
     /// With enough height the small pill is as tall as the dock, with the date
     /// below the time.
     fn stacked(&self) -> bool {
-        if self.full() { self.high() >= 44.0 } else { self.asked() + 2.0 * self.pad() >= 58.0 }
+        self.upright() || if self.full() { self.high() >= 44.0 } else { self.asked() + 2.0 * self.pad() >= 58.0 }
     }
 
     /// How tall the small pill is.
@@ -1065,50 +1306,71 @@ impl Dock {
 
     /// The width of one load.
     fn load_one(&self) -> f32 {
-        if self.stacked() { 38.0 } else { LOAD }
+        if self.upright() { 46.0 } else if self.stacked() { 38.0 } else { LOAD }
+    }
+
+    fn group_width(&self, left: bool) -> f32 {
+        let all: f32 = self.parts(left).iter().map(|p| p.1).sum();
+        if all > 0.0 { all + 12.0 } else { 0.0 }
     }
 
     fn second_width(&self) -> f32 {
-        let (more, quick, clock) = self.second_parts();
-        self.load_wide() + more + quick + clock + 12.0
+        self.group_width(false)
     }
 
-    fn load_wide(&self) -> f32 {
-        if self.wish.dock.stats { LOADS as f32 * self.load_one() + 4.0 } else { 0.0 }
-    }
-
-    /// Where the load of the PC is, at the left end of the second pill.
-    fn load(&self) -> Option<D2D_RECT_F> {
-        let [.., all] = self.second().filter(|_| self.wish.dock.stats)?;
-        Some(rect(all.left + 6.0, all.top + 4.0, self.load_wide(), self.low() - 8.0))
-    }
-
-    /// The parts of the second pill: small icons, status, time, and all of it.
-    fn second(&self) -> Option<[D2D_RECT_F; 4]> {
-        if self.tray() == Tray::Off {
-            return None;
+    /// What the group at the left end takes from the icons.
+    fn lead(&self) -> f32 {
+        match (self.group_width(true), self.tray()) {
+            (0.0, _) => if self.full() { 0.0 } else { 12.0 },
+            (w, Tray::Beside) => w + 20.0,
+            (w, _) => w + if self.full() { 6.0 } else { 24.0 },
         }
-        let (more, quick, clock) = self.second_parts();
-        let all = self.second_width();
-        let x = match self.tray() {
-            _ if self.full() => self.wide - all - self.below() - 2.0,
-            Tray::Beside => self.pill().right + 8.0,
+    }
+
+    /// The pill at one of its ends, as at the bottom.
+    fn group(&self, left: bool) -> Option<D2D_RECT_F> {
+        let all = self.group_width(left);
+        let x = match (self.tray(), left) {
+            _ if all == 0.0 => return None,
+            (_, true) if self.full() => self.below() + 2.0,
+            (_, false) if self.full() => self.wide - all - self.below() - 2.0,
+            (Tray::Beside, true) => self.pill().left - 8.0 - all,
+            (Tray::Beside, false) => self.pill().right + 8.0,
+            (_, true) => 12.0,
             _ => self.wide - all - 12.0,
         };
         let low = self.low();
-        let y = TALL - self.below() - low;
-        let from = x + 6.0 + self.load_wide();
-        let part = |at: f32, wide: f32| rect(from + at, y + 4.0, wide, low - 8.0);
-        Some([part(0.0, more), part(more, quick), part(more + quick, clock), rect(x, y, all, low)])
+        Some(rect(x, TALL - self.below() - low, all, low))
+    }
+
+    /// All parts of both, as at the bottom.
+    fn pieces(&self) -> Vec<(Piece, D2D_RECT_F)> {
+        let mut all = vec![];
+        for left in [true, false] {
+            let Some(g) = self.group(left) else { continue };
+            let mut x = g.left + 6.0;
+            for (p, long) in self.parts(left) {
+                all.push((p, rect(x, g.top + 4.0, long, g.bottom - g.top - 8.0)));
+                x += long;
+            }
+        }
+        all
+    }
+
+    fn piece(&self, p: Piece) -> Option<D2D_RECT_F> {
+        self.pieces().into_iter().find(|x| x.0 == p).map(|x| x.1)
+    }
+
+    /// The middle of a part along the bar.
+    fn over(&self, p: Piece) -> f32 {
+        self.piece(p).map_or(self.wide, |r| (r.left + r.right) / 2.0)
     }
 
     /// Where the small icons are when they are open.
     fn shelf(&self) -> D2D_RECT_F {
-        let Some([more, ..]) = self.second() else { return rect(0.0, 0.0, 0.0, 0.0) };
         let n = self.small.len();
         let (w, h) = (n.clamp(1, ACROSS) as f32 * SMALL + 12.0, n.div_ceil(ACROSS) as f32 * SMALL + 12.0);
-        let x = ((more.left + more.right - w) / 2.0).clamp(8.0, self.wide - w - 8.0);
-        rect(x, TALL - self.below() - self.low() - 8.0 - h, w, h)
+        self.beside(self.over(Piece::Tray), self.off(), (w, h))
     }
 
     fn small_at(&self, i: usize) -> D2D_RECT_F {
@@ -1116,29 +1378,22 @@ impl Dock {
         rect(s.left + 6.0 + (i % ACROSS) as f32 * SMALL, s.top + 6.0 + (i / ACROSS) as f32 * SMALL, SMALL, SMALL)
     }
 
-    /// Where the calendar is when it is open: above the clock, at the edge of
-    /// the screen.
+    /// Where the calendar is when it is open: above the clock.
     fn month(&self) -> D2D_RECT_F {
-        let Some([.., clock, all]) = self.second() else { return rect(0.0, 0.0, 0.0, 0.0) };
-        let x = match self.tray() {
-            Tray::Beside => ((clock.left + clock.right - calendar::WIDE) / 2.0).min(self.wide - calendar::WIDE - 12.0),
-            _ => self.wide - calendar::WIDE - 12.0,
-        };
-        rect(x, all.top - 8.0 - calendar::TALL, calendar::WIDE, calendar::TALL)
+        let at = if self.tray() == Tray::Corner && !self.upright() && self.over(Piece::Clock) > self.wide / 2.0 { self.wide } else { self.over(Piece::Clock) };
+        self.beside(at, self.off(), (calendar::WIDE, calendar::TALL))
     }
 
-    /// The sign for sound, and the panel above it.
+    /// The sign for sound, as at the bottom, and the panel above it.
     fn sound(&self) -> Option<D2D_RECT_F> {
-        let [_, quick, ..] = self.second()?;
+        let signs = self.piece(Piece::Signs)?;
         self.status.volume?;
-        Some(rect(quick.left + 6.0 + self.sign(), quick.top, self.sign(), quick.bottom - quick.top))
+        Some(rect(signs.left + 6.0 + self.sign(), signs.top, self.sign(), signs.bottom - signs.top))
     }
 
     fn mixing(&self) -> D2D_RECT_F {
-        let (Some(s), Some([.., all])) = (self.sound(), self.second()) else { return rect(0.0, 0.0, 0.0, 0.0) };
-        let x = ((s.left + s.right - mixer::WIDE) / 2.0).clamp(12.0, self.wide - mixer::WIDE - 12.0);
-        let tall = self.mixer.tall();
-        rect(x, all.top - 8.0 - tall, mixer::WIDE, tall)
+        let Some(s) = self.sound() else { return rect(0.0, 0.0, 0.0, 0.0) };
+        self.beside((s.left + s.right) / 2.0, self.off(), (mixer::WIDE, self.mixer.tall()))
     }
 
     /// The line the hand is on.
@@ -1162,7 +1417,7 @@ impl Dock {
 
     /// The windows above an icon, and the way there.
     fn peeking(&self) -> D2D_RECT_F {
-        D2D_RECT_F { bottom: self.pill().top, ..self.peek.place }
+        self.reach(self.peek.place, 12.0 + self.size() * self.lens().more)
     }
 
     /// Everything the mouse can be on.
@@ -1170,24 +1425,21 @@ impl Dock {
         let p = self.pill();
         // Down to the edge: nobody aims for the gap. Up to where icons grow.
         let up = self.size() * self.lens().more;
-        let mut all = vec![rect(p.left - 4.0, p.top - up, p.right - p.left + 8.0, TALL - p.top + up)];
-        if let Some([.., s]) = self.second().filter(|_| !self.full()) {
-            all.push(rect(s.left, s.top, s.right - s.left, TALL - s.top));
+        let mut all = vec![self.out(rect(p.left - 4.0, p.top - up, p.right - p.left + 8.0, TALL - p.top + up))];
+        for s in [true, false].into_iter().filter(|_| !self.full()).filter_map(|l| self.group(l)) {
+            all.push(self.out(rect(s.left, s.top, s.right - s.left, TALL - s.top)));
         }
         if self.more.to > 0.0 {
-            let s = self.shelf();
-            all.push(D2D_RECT_F { bottom: s.bottom + 8.0, ..s });
+            all.push(self.reach(self.shelf(), 8.0));
         }
         if self.popup.open {
             all.push(self.popup.place);
         }
         if self.calendar.open {
-            let r = self.month();
-            all.push(D2D_RECT_F { bottom: r.bottom + 8.0, ..r });
+            all.push(self.reach(self.month(), 8.0));
         }
         if self.mixer.open {
-            let r = self.mixing();
-            all.push(D2D_RECT_F { bottom: r.bottom + 8.0, ..r });
+            all.push(self.reach(self.mixing(), 8.0));
         }
         if self.peek.open {
             all.push(self.peeking());
@@ -1211,13 +1463,22 @@ impl Dock {
         if self.more.to > 0.0 && inside(self.shelf(), x, y) {
             return (0..self.small.len()).find(|i| inside(self.small_at(*i), x, y)).map(Spot::Small);
         }
-        if let Some([more, quick, clock, all]) = self.second() {
-            let sound = self.sound().unwrap_or(rect(-9.0, 0.0, 0.0, 0.0));
-            let load = self.load().unwrap_or(rect(-9.0, 0.0, 0.0, 0.0));
-            for (r, s) in [(load, Spot::Stats), (sound, Spot::Sound), (more, Spot::More), (quick, Spot::Quick), (clock, Spot::Clock)] {
-                if (r.left..r.right).contains(&x) && y >= all.top {
-                    return Some(s);
-                }
+        let (x, y) = self.along((x, y));
+        for left in [true, false] {
+            let Some(all) = self.group(left).filter(|a| y >= a.top) else { continue };
+            let on = |r: &D2D_RECT_F| (r.left..r.right).contains(&x);
+            if self.sound().is_some_and(|r| on(&r)) {
+                return Some(Spot::Sound);
+            }
+            if let Some((p, _)) = self.pieces().into_iter().find(|p| on(&p.1)) {
+                return Some(match p {
+                    Piece::Stats => Spot::Stats,
+                    Piece::Tray => Spot::More,
+                    Piece::Signs => Spot::Quick,
+                    Piece::Clock => Spot::Clock,
+                    Piece::Music => Spot::Music,
+                    Piece::Weather => Spot::Weather,
+                });
             }
             if inside(all, x, y) {
                 return Some(Spot::Pill);
@@ -1242,8 +1503,19 @@ impl Dock {
 
     fn tick(&mut self) -> bool {
         let t = unsafe { GetLocalTime() };
-        let date = format!("{} {} {}", &DAYS[t.wDayOfWeek as usize % 7][..3], t.wDay, &MONTHS[(t.wMonth as usize + 11) % 12][..3]);
-        let now = (clock_text(t.wHour, t.wMinute, self.wish.hours24), date);
+        let date = match self.wish.dock.date {
+            Dates::Words => format!("{} {} {}", &DAYS[t.wDayOfWeek as usize % 7][..3], t.wDay, &MONTHS[(t.wMonth as usize + 11) % 12][..3]),
+            Dates::Numbers => format!("{:02}.{:02}.{}", t.wDay, t.wMonth, t.wYear),
+            Dates::Iso => format!("{}-{:02}-{:02}", t.wYear, t.wMonth, t.wDay),
+            Dates::Off => String::new(),
+        };
+        let mut time = clock_text(t.wHour, t.wMinute, self.wish.hours24);
+        if self.wish.dock.seconds {
+            // Before what stands behind the time, as in 2:11 PM.
+            let at = time.find(' ').unwrap_or(time.len());
+            time.insert_str(at, &format!(":{:02}", t.wSecond));
+        }
+        let now = (time, date);
         now != std::mem::replace(&mut self.clock, now.clone())
     }
 
@@ -1271,6 +1543,8 @@ impl Dock {
                 let a = match self.wish.bar.style {
                     _ if self.dye.1 => 1.0,
                     Bar::Tint => self.wish.bar.opacity.min(100) as f32 / 100.0,
+                    // There is glass on the main monitor only.
+                    _ if self.seat > 0 => 0.9,
                     // Glass lies behind it.
                     _ => 0.0,
                 };
@@ -1285,10 +1559,10 @@ impl Dock {
                 0 => (self.size() * 0.23 + self.pad()).min(self.high() / 2.0),
                 r => (r as f32).min(self.high() / 2.0),
             };
-            c.pill(p, round, ink)?;
-            c.outline(p, round, 1.0, line)?;
+            c.pill(self.out(p), round, ink)?;
+            c.outline(self.out(p), round, 1.0, line)?;
             let (middles, _) = self.rest();
-            if let Some(r) = self.start() {
+            if let Some(r) = self.start().map(|r| self.out(r)) {
                 if self.spot == Some(Spot::Start) || self.started {
                     c.pill(r, 6.0, skin.mark(if self.pressed == Some(Spot::Start) { 0.14 } else { 0.08 }))?;
                 }
@@ -1305,7 +1579,8 @@ impl Dock {
                 let (item, mut r) = (&self.items[i], self.icon(i, middles[i]));
                 if held == Some(i) {
                     let half = (r.right - r.left) / 2.0;
-                    (r.left, r.right) = (self.mouse.0 - half, self.mouse.0 + half);
+                    let u = self.along(self.mouse).0;
+                    (r.left, r.right) = (u - half, u + half);
                 }
                 if self.pressed == Some(Spot::App(i)) && held.is_none() {
                     let s = (r.right - r.left) * 0.04;
@@ -1317,76 +1592,27 @@ impl Dock {
                     if a > 0.0 {
                         let s = (self.high() - self.size() - 6.0).clamp(4.0, 12.0) / 2.0;
                         let half = (self.size() * self.fit().gap / 2.0 - 1.0).min(s + 2.0);
-                        c.pill(rect(middles[i] - self.size() / 2.0 - half, p.top + 3.0, self.size() + 2.0 * half, self.high() - 6.0), 6.0, skin.mark(a))?;
+                        c.pill(self.out(rect(middles[i] - self.size() / 2.0 - half, p.top + 3.0, self.size() + 2.0 * half, self.high() - 6.0)), 6.0, skin.mark(a))?;
                     }
                 }
                 match art.icons.get(&item.app.id) {
-                    Some(b) => c.show(b, r, 1.0),
-                    None => c.pill(r, (r.right - r.left) * 0.23, skin.mark(0.07))?,
+                    Some(b) => c.show(b, self.out(r), 1.0),
+                    None => c.pill(self.out(r), (r.right - r.left) * 0.23, skin.mark(0.07))?,
                 }
                 if !item.windows.is_empty() || item.calls {
                     let (w, x) = (if front { 14.0 } else { 4.0 }, (r.left + r.right) / 2.0);
                     let color = if item.calls { skin.call(art.accent) } else { skin.mark(if front { 0.95 } else { 0.55 }) };
-                    c.pill(rect(x - w / 2.0, TALL - self.below() - 4.5, w, 3.0), 1.5, color)?;
+                    c.pill(self.out(rect(x - w / 2.0, TALL - self.below() - 4.5, w, 3.0)), 1.5, color)?;
                 }
             }
-            if let Some([more, quick, clock, all]) = self.second() {
-                let tall = self.stacked();
-                let round = if full { 10.0 } else if tall { round } else { LOW / 2.0 };
-                c.pill(all, round, low)?;
-                c.outline(all, round, 1.0, line)?;
-                let bend = |r: &D2D_RECT_F| (round - 4.0).min((r.bottom - r.top) / 2.0).min((r.right - r.left) / 2.0);
-                for (r, s) in [(more, Spot::More), (quick, Spot::Quick), (clock, Spot::Clock)] {
-                    if self.spot == Some(s) && r.right > r.left {
-                        c.pill(r, bend(&r), skin.mark(if self.pressed == Some(s) { 0.14 } else { 0.08 }))?;
-                    }
-                }
-                if let Some(r) = self.sound().filter(|_| self.spot == Some(Spot::Sound) || self.mixer.open) {
-                    c.pill(r, 12.0, skin.mark(if self.pressed == Some(Spot::Sound) { 0.14 } else { 0.08 }))?;
-                }
-                let ink = if skin.own { skin.text } else { skin.ink(0.92) };
-                if let Some(r) = self.load() {
-                    if self.spot == Some(Spot::Stats) {
-                        c.pill(r, bend(&r), skin.mark(if self.pressed == Some(Spot::Stats) { 0.14 } else { 0.08 }))?;
-                    }
-                    for (i, (name, share)) in loads(self.reading.as_ref()).into_iter().enumerate() {
-                        let one = self.load_one();
-                        let at = rect(r.left + 6.0 + i as f32 * one, r.top, one - 8.0, r.bottom - r.top);
-                        let half = (r.bottom - r.top) / 2.0;
-                        let dull = if skin.own { ink } else { skin.ink(0.62) };
-                        let text = share.map_or("–".into(), |s| format!("{:.0}", s * 100.0));
-                        let bar = if tall {
-                            c.line(name, 10.0, 400, Align::Center, rect(at.left - 2.0, r.top + half - 21.0, one - 4.0, 14.0), dull)?;
-                            c.line(&text, 14.0, 600, Align::Center, rect(at.left - 2.0, r.top + half - 7.0, one - 4.0, 18.0), ink)?;
-                            rect(at.left + 2.0, r.top + half + 15.0, one - 12.0, 3.0)
-                        } else {
-                            c.line(name, 10.0, 400, Align::Left, rect(at.left, r.top + half - 13.0, 28.0, 14.0), dull)?;
-                            c.line(&text, 11.0, 600, Align::Right, rect(at.right - 24.0, r.top + half - 13.0, 24.0, 14.0), ink)?;
-                            rect(at.left, r.top + half + 4.0, at.right - at.left, 3.0)
-                        };
-                        c.pill(bar, 1.5, skin.mark(0.16))?;
-                        if let Some(s) = share.filter(|s| *s > 0.01) {
-                            let color = if s > 0.9 { skin.bad } else { skin.accent };
-                            c.pill(D2D_RECT_F { right: bar.left + ((bar.right - bar.left) * s.min(1.0)).max(3.0), ..bar }, 1.5, color)?;
-                        }
-                    }
-                }
-                if more.right > more.left {
-                    c.glyph(if self.more.to > 0.0 { '\u{E70D}' } else { '\u{E70E}' }, 10.0, more, if skin.own { ink } else { skin.ink(0.75) })?;
-                }
-                for (i, s) in self.status.symbols().into_iter().enumerate() {
-                    c.glyph(s, if tall { 18.0 } else { 15.0 }, rect(quick.left + 6.0 + i as f32 * self.sign(), quick.top, self.sign(), quick.bottom - quick.top), ink)?;
-                }
-                let r = rect(clock.left + 8.0, clock.top - 1.0, clock.right - clock.left - 16.0, clock.bottom - clock.top + 2.0);
-                let dull = if skin.own { ink } else { skin.ink(0.62) };
-                if tall {
-                    let half = (r.top + r.bottom) / 2.0;
-                    c.line(&self.clock.0, 17.0, 600, Align::Center, rect(clock.left, half - 21.0, clock.right - clock.left, 24.0), ink)?;
-                    c.line(&self.clock.1, 11.5, 400, Align::Center, rect(clock.left, half + 2.0, clock.right - clock.left, 18.0), dull)?;
-                } else {
-                    c.line(&self.clock.1, 12.0, 400, Align::Left, r, dull)?;
-                    c.line(&self.clock.0, 13.0, 600, Align::Right, r, ink)?;
-                }
+            for all in [true, false].into_iter().filter_map(|l| self.group(l)) {
+                let round = if full { 10.0 } else if self.stacked() { round } else { LOW / 2.0 };
+                c.pill(self.out(all), round, low)?;
+                c.outline(self.out(all), round, 1.0, line)?;
+            }
+            let round = if full { 10.0 } else if self.stacked() { round } else { LOW / 2.0 };
+            for (p, r) in self.pieces() {
+                self.draw_piece(c, p, r, round, art, skin)?;
             }
             if self.more.at > 0.01 {
                 let s = self.shelf();
@@ -1435,11 +1661,16 @@ impl Dock {
             return Ok(());
         }
         let loud = self.loud.as_ref().filter(|l| l.2.elapsed() < LOUD);
+        let sky;
         let (text, over) = match self.named {
             Some(Spot::App(i)) if i < self.items.len() && loud.is_some_and(|l| l.0 == self.items[i].app.id) => {
                 (loud.map_or("", |l| l.1.as_str()), self.icon(i, middles[i]))
             }
             Some(Spot::App(i)) if i < self.items.len() => (self.items[i].app.name.as_str(), self.icon(i, middles[i])),
+            Some(Spot::Weather) if self.sky.is_some() => {
+                sky = self.sky.as_ref().unwrap().text();
+                (sky.as_str(), self.piece(Piece::Weather).unwrap_or(rect(0.0, 0.0, 0.0, 0.0)))
+            }
             Some(Spot::Small(i)) if i < self.small.len() => (self.small[i].tip.lines().next().unwrap_or(""), self.small_at(i)),
             _ => return Ok(()),
         };
@@ -1447,14 +1678,138 @@ impl Dock {
             return Ok(());
         }
         let wide = c.line_width(text, 12.5, 400)?.min(320.0) + 22.0;
-        let x = ((over.left + over.right - wide) / 2.0).clamp(6.0, self.wide - wide - 6.0);
-        let r = rect(x, over.top - 38.0, wide, 28.0);
+        let r = if matches!(self.named, Some(Spot::Small(_))) {
+            rect((over.left + over.right - wide) / 2.0, (over.top - 38.0).max(2.0), wide, 28.0)
+        } else {
+            self.beside((over.left + over.right) / 2.0, TALL - over.top + 10.0, (wide, 28.0))
+        };
         let skin = theme::skin(SHEET);
         c.veil(self.label.at.min(1.0), 0.0, || {
             c.pill(r, 9.0, skin.raised)?;
             c.outline(r, 9.0, 1.0, skin.mark(0.1))?;
             c.line(text, 12.5, 400, Align::Left, rect(r.left + 11.0, r.top - 0.5, wide - 20.0, 28.0), skin.ink(0.94))
         })
+    }
+
+    /// One part beside the apps. `r` is where it is at the bottom.
+    fn draw_piece(&self, c: &Canvas, p: Piece, r: D2D_RECT_F, round: f32, art: &Art, skin: &Skin) -> Result<()> {
+        let at = self.out(r);
+        let (wide, tall) = (at.right - at.left, at.bottom - at.top);
+        let bend = (round - 4.0).min(tall / 2.0).min(wide / 2.0);
+        let ink = if skin.own { skin.text } else { skin.ink(0.92) };
+        let dull = if skin.own { ink } else { skin.ink(0.62) };
+        let spot = match p {
+            Piece::Stats => Spot::Stats,
+            Piece::Tray => Spot::More,
+            Piece::Signs => Spot::Quick,
+            Piece::Clock => Spot::Clock,
+            Piece::Music => Spot::Music,
+            Piece::Weather => Spot::Weather,
+        };
+        let mark = |s: Spot| skin.mark(if self.pressed == Some(s) { 0.14 } else { 0.08 });
+        if self.spot == Some(spot) {
+            c.pill(at, bend, mark(spot))?;
+        }
+        // One of several things in a row: where, and its middle.
+        let cell = |from: f32, long: f32| {
+            let r = self.out(rect(r.left + from, r.top, long, r.bottom - r.top));
+            (r, (r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0)
+        };
+        let (x, y) = ((at.left + at.right) / 2.0, (at.top + at.bottom) / 2.0);
+        match p {
+            Piece::Stats => {
+                for (i, (name, share)) in loads(self.reading.as_ref()).into_iter().enumerate() {
+                    let one = self.load_one();
+                    let (at, x, y) = cell(if self.upright() { 2.0 } else { 6.0 } + i as f32 * one, if self.upright() { one } else { one - 8.0 });
+                    let text = share.map_or("\u{2013}".into(), |s| format!("{:.0}", s * 100.0));
+                    let bar = if self.stacked() {
+                        c.line(name, 10.0, 400, Align::Center, rect(x - 17.0, y - 21.0, 34.0, 14.0), dull)?;
+                        c.line(&text, 14.0, 600, Align::Center, rect(x - 17.0, y - 7.0, 34.0, 18.0), ink)?;
+                        rect(x - 13.0, y + 15.0, 26.0, 3.0)
+                    } else {
+                        c.line(name, 10.0, 400, Align::Left, rect(at.left, y - 13.0, 28.0, 14.0), dull)?;
+                        c.line(&text, 11.0, 600, Align::Right, rect(at.right - 24.0, y - 13.0, 24.0, 14.0), ink)?;
+                        rect(at.left, y + 4.0, at.right - at.left, 3.0)
+                    };
+                    c.pill(bar, 1.5, skin.mark(0.16))?;
+                    if let Some(s) = share.filter(|s| *s > 0.01) {
+                        let color = if s > 0.9 { skin.bad } else { skin.accent };
+                        c.pill(D2D_RECT_F { right: bar.left + ((bar.right - bar.left) * s.min(1.0)).max(3.0), ..bar }, 1.5, color)?;
+                    }
+                }
+                Ok(())
+            }
+            Piece::Tray => {
+                // Towards where they open.
+                let signs = match self.edge {
+                    Edge::Top => ['\u{E70E}', '\u{E70D}'],
+                    Edge::Left => ['\u{E76B}', '\u{E76C}'],
+                    Edge::Right => ['\u{E76C}', '\u{E76B}'],
+                    _ => ['\u{E70D}', '\u{E70E}'],
+                };
+                c.glyph(signs[if self.more.to > 0.0 { 0 } else { 1 }], 10.0, at, if skin.own { ink } else { skin.ink(0.75) })
+            }
+            Piece::Signs => {
+                if let Some(r) = self.sound().filter(|_| self.spot == Some(Spot::Sound) || self.mixer.open) {
+                    c.pill(self.out(r), 12.0, mark(Spot::Sound))?;
+                }
+                for (i, s) in self.status.symbols().into_iter().enumerate() {
+                    c.glyph(s, if self.stacked() { 18.0 } else { 15.0 }, cell(6.0 + i as f32 * self.sign(), self.sign()).0, ink)?;
+                }
+                Ok(())
+            }
+            Piece::Clock => {
+                let (time, date) = &self.clock;
+                if !self.stacked() {
+                    let r = rect(at.left + 8.0, at.top - 1.0, wide - 16.0, tall + 2.0);
+                    c.line(date, 12.0, 400, Align::Left, r, dull)?;
+                    return c.line(time, 13.0, 600, if date.is_empty() { Align::Center } else { Align::Right }, r, ink);
+                }
+                // As large as there is room for.
+                let fit = |text: &str, most: f32| ((wide - 4.0) / (text.chars().count().max(1) as f32 * 0.55)).min(most);
+                if date.is_empty() {
+                    return c.line(time, fit(time, 17.0), 600, Align::Center, rect(at.left - 4.0, y - 12.0, wide + 8.0, 24.0), ink);
+                }
+                c.line(time, fit(time, 17.0), 600, Align::Center, rect(at.left - 4.0, y - 21.0, wide + 8.0, 24.0), ink)?;
+                c.line(date, fit(date, 11.5), 400, Align::Center, rect(at.left - 4.0, y + 2.0, wide + 8.0, 18.0), dull)
+            }
+            Piece::Music => {
+                let Some(t) = &self.track else { return Ok(()) };
+                let size = (tall - 8.0).min(wide - 8.0).clamp(16.0, 36.0);
+                let left = if self.upright() { x - size / 2.0 } else { at.left + 6.0 };
+                let r = rect(left, y - size / 2.0, size, size);
+                match &art.cover {
+                    Some((_, b)) => c.show_round(b, r, 7.0, if t.playing { 1.0 } else { 0.55 })?,
+                    None => {
+                        c.pill(r, 7.0, skin.mark(0.1))?;
+                        c.glyph('\u{E8D6}', size * 0.45, r, dull)?;
+                    }
+                }
+                if self.spot == Some(Spot::Music) {
+                    c.pill(r, 7.0, D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 0.5 })?;
+                    c.glyph(if t.playing { '\u{E769}' } else { '\u{E768}' }, 14.0, r, paint::WHITE)?;
+                }
+                if self.upright() {
+                    return Ok(());
+                }
+                let (left, room) = (r.right + 9.0, at.right - r.right - 17.0);
+                if tall < 32.0 || t.artist.is_empty() {
+                    return c.line(&t.title, 12.5, 600, Align::Left, rect(left, y - 10.0, room, 20.0), ink);
+                }
+                c.line(&t.title, 12.5, 600, Align::Left, rect(left, y - 17.0, room, 18.0), ink)?;
+                c.line(&t.artist, 11.5, 400, Align::Left, rect(left, y, room, 16.0), dull)
+            }
+            Piece::Weather => {
+                let Some(s) = &self.sky else { return Ok(()) };
+                let text = format!("{}\u{B0}", s.now);
+                if self.upright() {
+                    weather::draw(c, s.kind, rect(x - 11.0, y - 20.0, 22.0, 22.0), ink, skin.accent)?;
+                    return c.line(&text, 12.5, 600, Align::Center, rect(x - 18.0, y + 2.0, 38.0, 18.0), ink);
+                }
+                weather::draw(c, s.kind, rect(at.left + 6.0, y - 11.0, 22.0, 22.0), ink, skin.accent)?;
+                c.line(&text, 13.0, 600, Align::Left, rect(at.left + 33.0, y - 11.0, wide - 34.0, 22.0), ink)
+            }
+        }
     }
 
     /// The menu of an icon, or of the free part of a pill.
@@ -1514,17 +1869,18 @@ impl Dock {
             }
         };
         let (wide, h) = (216.0, popup::tall(rows.len()) + if head.is_some() { popup::HEAD } else { 0.0 });
-        let (x, top) = match of {
+        let (u, off) = match of {
             Spot::App(i) => {
                 let r = self.icon(i, self.rest().0[i]);
-                ((r.left + r.right - wide) / 2.0, r.top)
+                ((r.left + r.right) / 2.0, (TALL - r.top).max(self.below() + self.high()))
             }
-            _ => (self.mouse.0 - wide / 2.0, TALL - self.below() - self.high()),
+            _ => (self.along(self.mouse).0, self.below() + self.high()),
         };
+        let r = self.beside(u, off + 10.0, (wide, h));
         self.calendar.close();
         self.mixer.close();
         self.peek.close();
-        self.popup.show(head, rows, wide, (x, top - 10.0 - h), rect(8.0, 0.0, self.wide - 16.0, TALL - 80.0));
+        self.popup.show(head, rows, wide, (r.left, r.top), self.room());
         self.more.to = 0.0;
     }
 
@@ -1542,20 +1898,28 @@ impl Dock {
         let rows: Vec<_> = all.into_iter().filter(|a| about.may(a.0)).map(|(w, text)| row(Do::Rule(about.clone(), w), sign(about.on(w)), text)).collect();
         let (head, was) = (self.popup.head.clone(), self.popup.place);
         let h = popup::tall(rows.len()) + if head.is_some() { popup::HEAD } else { 0.0 };
-        self.popup.show(head, rows, was.right - was.left, (was.left, was.bottom - h), rect(8.0, 0.0, self.wide - 16.0, TALL - 80.0));
+        let top = if self.edge == Edge::Bottom { was.bottom - h } else { was.top };
+        self.popup.show(head, rows, was.right - was.left, (was.left, top), self.room());
+    }
+
+    /// Where menus may be.
+    fn room(&self) -> D2D_RECT_F {
+        let (w, h) = self.window();
+        if self.edge == Edge::Bottom { rect(8.0, 0.0, w - 16.0, h - 80.0) } else { rect(8.0, 8.0, w - 16.0, h - 16.0) }
     }
 
     /// Move what is dragged to the place the mouse is at.
     fn pull(&mut self) {
         let Some((i, from, _)) = self.drag else { return };
-        if (self.mouse.0 - from).abs() > 16.0 {
+        let along = self.along(self.mouse).0;
+        if (along - from).abs() > 16.0 {
             self.drag = Some((i, from, true));
         }
         let Some((i, from, true)) = self.drag else { return };
         let (middles, _) = self.rest();
         let lens = self.lens();
         let pins = self.items.iter().filter(|x| x.pinned).count();
-        let near = |j: &usize| (lens.place(middles[*j]) - self.mouse.0).abs() as i32;
+        let near = |j: &usize| (lens.place(middles[*j]) - along).abs() as i32;
         let Some(to) = (0..pins).min_by_key(near).filter(|t| *t != i) else { return };
         let item = self.items.remove(i);
         self.items.insert(to, item);
@@ -1681,11 +2045,9 @@ impl Dock {
             let wait = if self.peek.open { NEXT } else { REST };
             let due = matches!(&self.rests, Some((_, Some(t))) if t.elapsed() >= wait);
             if due && !self.peek.shows(&id, &self.items[i].windows) {
-                let middle = self.rest().0[i];
-                let r = self.icon(i, middle);
-                let up = TALL - self.below() - self.high() - self.size() * self.lens().more - 10.0;
-                let windows = self.items[i].windows.clone();
-                self.peek.show(&id, &windows, ((r.left + r.right) / 2.0, up), self.wide, on, layer)?;
+                let r = self.icon(i, self.rest().0[i]);
+                let off = self.below() + self.high() + self.size() * self.lens().more + 10.0;
+                self.show_windows(i, (r.left + r.right) / 2.0, off, on, layer)?;
             }
         } else if self.peek.open && free && inside(self.peeking(), self.mouse.0, self.mouse.1) {
             self.busy = Instant::now();
@@ -1694,8 +2056,10 @@ impl Dock {
             match self.items.iter().position(|x| x.app.id == of && !x.windows.is_empty()) {
                 None => self.peek.close(),
                 Some(i) if !self.peek.shows(&of, &self.items[i].windows) => {
-                    let (p, windows) = (self.peek.place, self.items[i].windows.clone());
-                    self.peek.show(&of, &windows, ((p.left + p.right) / 2.0, p.bottom), self.wide, on, layer)?;
+                    let p = self.peek.place;
+                    let (u, v) = self.along(((p.left + p.right) / 2.0, (p.top + p.bottom) / 2.0));
+                    let half = if self.upright() { p.right - p.left } else { p.bottom - p.top } / 2.0;
+                    self.show_windows(i, u, TALL - v - half, on, layer)?;
                 }
                 Some(_) => {}
             }
@@ -1717,6 +2081,16 @@ impl Dock {
             self.peek.pose(layer)?;
         }
         Ok(was != (self.peek.open, self.peek.of.clone()))
+    }
+
+    /// The windows of a program: their middle at `u`, and `off` from the edge.
+    fn show_windows(&mut self, i: usize, u: f32, off: f32, on: HWND, layer: &Layer) -> Result<()> {
+        let (id, windows) = (self.items[i].app.id.clone(), self.items[i].windows.clone());
+        let mut peek = std::mem::replace(&mut self.peek, Peek::new());
+        let wide = if self.upright() { SIDE - off - 16.0 } else { self.wide - 16.0 };
+        let shown = peek.show(&id, &windows, |w, h| self.beside(u, off, (w, h)), wide + 16.0, on, layer);
+        self.peek = peek;
+        shown
     }
 
     /// Something was clicked, so the windows need not show again for it.
@@ -1756,7 +2130,7 @@ impl Dock {
                 self.slide(ask);
                 if let Some(Spot::App(i)) = spot {
                     self.held = self.items[i].app.id.clone();
-                    self.drag = self.items[i].pinned.then_some((i, self.mouse.0, false));
+                    self.drag = self.items[i].pinned.then_some((i, self.along(self.mouse).0, false));
                 }
             }
             Input::Click => {
@@ -1801,6 +2175,8 @@ impl Dock {
                     Some(Spot::Quick) if crate::quick::on() => crate::quick::from_dock(self.since),
                     Some(Spot::Quick) => self.quick(Some(self.since)),
                     Some(Spot::Stats) => icons::launch("taskmgr.exe"),
+                    Some(Spot::Music) => media::press(media::Button::Toggle),
+                    Some(Spot::Weather) => weather::open(),
                     Some(Spot::Sound) if self.mixer.open => self.mixer.close(),
                     Some(Spot::Sound) => {
                         let _ = ask.send(Ask::Voices);
@@ -1866,6 +2242,7 @@ impl Dock {
                             let _ = ask.send(Ask::Voices);
                         }
                     }
+                    Some(Spot::Music) => media::press(if by > 0 { media::Button::Previous } else { media::Button::Next }),
                     Some(Spot::Voice(mixer::Part::Line(i) | mixer::Part::Sign(i))) => {
                         if let Some(v) = self.mixer.voices.get(i) {
                             let _ = ask.send(Ask::Tune(None, vec![v.file.clone()], Tune::By(by)));
@@ -1915,13 +2292,13 @@ impl Dock {
         self.mouse = (x, y);
         let on = self.drag.is_some() || self.areas().first().is_some_and(|r| inside(*r, x, y)) && !self.popup.open;
         if on {
-            self.focus = x;
+            self.focus = self.along((x, y)).0;
         }
         // The icon stays large while one looks at its windows.
         self.near.to = if on || self.peek.open && inside(self.peeking(), x, y) { 1.0 } else { 0.0 };
         self.spot = self.at(x, y);
         self.pull();
-        let named = self.spot.filter(|s| matches!(s, Spot::App(_) | Spot::Small(_)) && !self.popup.open && self.drag.is_none_or(|d| !d.2));
+        let named = self.spot.filter(|s| matches!(s, Spot::App(_) | Spot::Small(_) | Spot::Weather) && !self.popup.open && self.drag.is_none_or(|d| !d.2));
         // Its windows say more than its name.
         let named = named.filter(|_| !self.peek.open);
         if named.is_some() {
@@ -1950,14 +2327,47 @@ impl Dock {
         moving
     }
 
+    /// The small icons, without those nobody wants.
+    fn shown_small(&self) -> Vec<tray::Small> {
+        let mut all = tray::all();
+        all.retain(|s| !self.wish.dock.quiet.contains(&s.program()));
+        all
+    }
+
+    /// The song and the weather, if it shows them. True if they changed.
+    fn news(&mut self, layer: &Layer, art: &mut Art) -> bool {
+        let (song, sky) = (holds(&self.wish.dock, Piece::Music), holds(&self.wish.dock, Piece::Weather));
+        let track = if song { media::now() } else { None };
+        let key = |t: &Option<Track>| t.as_ref().map(|t| (t.title.clone(), t.artist.clone(), t.playing, t.cover_id));
+        let mut new = key(&track) != key(&self.track);
+        if track.as_ref().map(|t| t.cover_id) != art.cover.as_ref().map(|c| c.0) {
+            let picture = track.as_ref().and_then(|t| Some((t.cover_id, t.cover.as_ref()?)));
+            art.cover = picture.and_then(|(id, p)| {
+                let px: Vec<u8> = p.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+                Some((id, layer.canvas.bitmap(&px, p.width(), p.height()).ok()?))
+            });
+        }
+        self.track = track;
+        let sky = if sky { weather::now() } else { None };
+        new |= sky != self.sky;
+        self.sky = sky;
+        new
+    }
+
     /// Publish where windows go when they minimize.
     fn tell(&self) {
         let (middles, _) = self.rest();
-        let y = self.origin.1 + ((TALL - self.below() - self.pad() - self.size() * 0.5) * self.k) as i32;
-        let at = |x: f32| self.origin.0 + (x * self.k) as i32;
-        let spots = self.items.iter().zip(middles).flat_map(|(i, x)| i.windows.iter().map(move |h| (*h, (at(x), y))));
-        *SPOTS.lock().unwrap() = spots.collect();
-        HEIGHT.store(((self.high() + self.below()) * self.k) as i32, SeqCst);
+        let y = TALL - self.below() - self.pad() - self.size() * 0.5;
+        let at = |x: f32| {
+            let r = self.out(rect(x, y, 0.0, 0.0));
+            (self.origin.0 + (r.left * self.k) as i32, self.origin.1 + (r.top * self.k) as i32)
+        };
+        let spots = self.items.iter().zip(middles).flat_map(|(i, x)| i.windows.iter().map(move |h| (*h, at(x))));
+        *ALL[self.seat].spots.lock().unwrap() = spots.collect();
+        ALL[self.seat].high.store(((self.high() + self.below()) * self.k) as i32, SeqCst);
+        if self.seat > 0 {
+            return;
+        }
         // For the settings: the largest icons that fit now.
         let full = self.size() < self.asked() - 0.5;
         FITS.store(if full { self.size() as u32 } else { 0 }, SeqCst);
@@ -1966,6 +2376,7 @@ impl Dock {
 
 /// What is drawn with, besides the layer.
 struct Art {
+    cover: Option<(u32, ID2D1Bitmap)>,
     icons: HashMap<String, ID2D1Bitmap>,
     accent: D2D1_COLOR_F,
     front: isize,
@@ -1995,18 +2406,24 @@ fn shut(panel: HWND) {
     tap::escape();
 }
 
-/// The monitor it is on, and pixels in a unit.
-fn screen() -> (RECT, f32) {
+/// The monitor it is on, pixels in a unit, and its edge.
+fn screen(seat: usize, dock: &config::Dock) -> (RECT, f32, Edge) {
     unsafe {
-        let monitor = match platform::tested() {
-            false => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
-            true => MonitorFromWindow(platform::front(), MONITOR_DEFAULTTOPRIMARY),
+        let (rect, edge) = if platform::tested() {
+            // `RUSTPAPER_EDGE` is for tests, which may not change the settings.
+            let edge = match std::env::var("RUSTPAPER_EDGE").as_deref() { Ok("top") => Edge::Top, Ok("left") => Edge::Left, Ok("right") => Edge::Right, _ => Edge::Bottom };
+            (platform::monitor_at_window(platform::front()), edge)
+        } else if seat == 0 && dock.edges.is_empty() {
+            (platform::monitor_at(0, 0), Edge::Bottom)
+        } else {
+            match seats(dock).into_iter().nth(seat) {
+                Some((m, e)) => (RECT { left: m.rect.l, top: m.rect.t, right: m.rect.r, bottom: m.rect.b }, e),
+                None => (RECT::default(), Edge::Off),
+            }
         };
-        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(monitor, &mut info);
         let (mut dpi, mut same) = (96, 96);
-        let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
-        (info.rcMonitor, dpi as f32 / 96.0)
+        let _ = GetDpiForMonitor(MonitorFromRect(&rect, MONITOR_DEFAULTTOPRIMARY), MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
+        (rect, dpi as f32 / 96.0, edge)
     }
 }
 
@@ -2025,17 +2442,12 @@ fn raise(view: HWND) {
     }
 }
 
-/// How far the pill is from fully up when it is away.
-fn deep(d: &Dock) -> f32 {
-    (d.high() + d.below() + 6.0) * d.k
-}
-
-fn run() -> Result<()> {
+fn run(seat: usize) -> Result<()> {
     unsafe {
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
         // Seldom at work, and then before a game that takes all of the CPU.
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        THREAD.store(GetCurrentThreadId(), SeqCst);
+        ALL[seat].thread.store(GetCurrentThreadId(), SeqCst);
         let me = GetModuleHandleW(None)?.into();
         let class = w!("RustPaperDock");
         RegisterClassW(&WNDCLASSW {
@@ -2061,14 +2473,22 @@ fn run() -> Result<()> {
         // Asked for, but not known yet.
         let mut strange: HashSet<isize> = HashSet::new();
 
-        let mut d = Dock::new(WISH.lock().unwrap().clone().unwrap_or_default());
+        // Off at first if it was turned off meanwhile.
+        let wishes = || {
+            let mut w = WISH.lock().unwrap().clone()?;
+            w.on &= screen(seat, &w.dock).2 != Edge::Off;
+            Some(w)
+        };
+        let mut d = Dock::new(wishes().unwrap_or_default());
+        d.seat = seat;
         let mut pixels: HashMap<String, Arc<Icon>> = HashMap::new();
         let mut wanted: HashSet<String> = HashSet::new();
         let mut dressed = pack::turn();
-        let mut art = Art { icons: HashMap::new(), accent: D2D1_COLOR_F { r: 1.0, g: 0.62, b: 0.26, a: 1.0 }, front: 0 };
+        let mut art = Art { cover: None, icons: HashMap::new(), accent: D2D1_COLOR_F { r: 1.0, g: 0.62, b: 0.26, a: 1.0 }, front: 0 };
         let mut device: Option<ID3D11Device> = None;
         let mut layer: Option<Layer> = None;
         let (mut place, mut large) = (RECT::default(), 0);
+        let mut line = RECT::default();
         let mut seen = Spring::new(0.0);
         let (mut since, mut gone) = (Instant::now(), None::<Instant>);
         let mut out = Instant::now();
@@ -2099,6 +2519,7 @@ fn run() -> Result<()> {
         games::look();
         let mut played = 0;
         let mut first_look = true;
+        let (mut heard, mut around) = (d.wish.clone(), Instant::now());
         loop {
             let mut msg = MSG::default();
             let mut time = Instant::now();
@@ -2110,7 +2531,13 @@ fn run() -> Result<()> {
             // Settings.
             // Not held any longer than that: putting the taskbar back asks for it.
             let wish = WISH.lock().unwrap().clone();
-            if let Some(w) = wish.filter(|w| *w != d.wish) {
+            let changed = wish.as_ref().is_some_and(|w| *w != heard) || Instant::now() >= around;
+            if changed {
+                // Monitors come and go too.
+                around = Instant::now() + Duration::from_secs(3);
+                heard = wish.unwrap_or_default();
+            }
+            if let Some(w) = changed.then(wishes).flatten().filter(|w| *w != d.wish) {
                 let was = std::mem::replace(&mut d.wish, w);
                 (stale, redraw) = (true, true);
                 look = Instant::now();
@@ -2120,15 +2547,20 @@ fn run() -> Result<()> {
                     let _ = ShowWindow(view, SW_HIDE);
                     let _ = ShowWindow(edge, SW_HIDE);
                     (seen, gone) = (Spring::new(0.0), None);
-                    HEIGHT.store(0, SeqCst);
-                    SPOTS.lock().unwrap().clear();
-                    set_band(None);
-                    room(0, place, 0);
-                    bar_back();
+                    ALL[seat].high.store(0, SeqCst);
+                    ALL[seat].spots.lock().unwrap().clear();
+                    let _ = ask.send(Ask::Room(seat, None));
+                    if seat == 0 {
+                        set_band(None);
+                        bar_back();
+                    } else {
+                        // Only the one of Windows on this monitor.
+                        let _ = ask.send(Ask::Bar);
+                    }
                 }
             }
             if !d.wish.on {
-                WaitMessage()?;
+                platform::rest(if seat == 0 { u32::MAX } else { 3000 });
                 continue;
             }
             if let Some(all) = games::news(&mut played) {
@@ -2144,7 +2576,7 @@ fn run() -> Result<()> {
             }
             // Before all programs are known, their pins would get lost.
             let ready = d.apps.len() > d.games.len();
-            for id in if ready { std::mem::take(&mut *TOGGLED.lock().unwrap()) } else { Vec::new() } {
+            for id in if ready && seat == 0 { std::mem::take(&mut *TOGGLED.lock().unwrap()) } else { Vec::new() } {
                 d.toggle(&id);
                 (stale, redraw) = (true, true);
             }
@@ -2187,7 +2619,7 @@ fn run() -> Result<()> {
                 d.dye = *DYE.lock().unwrap();
                 redraw = true;
             }
-            let up = seen.to > 0.0;
+            let mut up = seen.to > 0.0;
             if REBORN.take() {
                 look = Instant::now();
             }
@@ -2207,34 +2639,44 @@ fn run() -> Result<()> {
                     watched = (explorer, SetWinEventHook(e, e, None, Some(bar_shown), explorer, 0, WINEVENT_OUTOFCONTEXT));
                     let _ = ask.send(Ask::Bar);
                 }
-                let (r, k) = screen();
-                if (r, k) != (place, d.k) {
-                    (place, d.k, layer) = (r, k, None);
+                let (r, k, e) = screen(seat, &d.wish.dock);
+                if (r, k, e) != (place, d.k, d.edge) && e != Edge::Off {
+                    let _ = ShowWindow(view, SW_HIDE);
+                    (seen, gone) = (Spring::new(0.0), None);
+                    (place, d.k, d.edge, layer) = (r, k, e, None);
                     d.peek = Peek::new();
-                    d.wide = (r.right - r.left) as f32 / k;
-                    let tall = (TALL * k).ceil() as i32;
-                    d.origin = (r.left, r.bottom - tall);
-                    SetWindowPos(edge, Some(HWND_TOPMOST), r.left, r.bottom - 2, r.right - r.left, 2, SWP_NOACTIVATE)?;
+                    d.wide = if d.upright() { r.bottom - r.top } else { r.right - r.left } as f32 / k;
+                    let px = |v: f32| (v * k).ceil() as i32;
+                    d.origin = match e {
+                        Edge::Right => (r.right - px(SIDE), r.top),
+                        Edge::Top | Edge::Left => (r.left, r.top),
+                        _ => (r.left, r.bottom - px(TALL)),
+                    };
+                    line = strip_of(r, e, 2);
+                    SetWindowPos(edge, Some(HWND_TOPMOST), line.left, line.top, line.right - line.left, line.bottom - line.top, SWP_NOACTIVATE)?;
+                    d.tell();
+                    redraw = true;
                 }
                 let left = d.full() && platform::icons_left();
                 redraw |= std::mem::replace(&mut d.left, left) != left;
                 blocked = platform::filled(place);
                 let kept = if d.hide() == Hide::Never { ((d.high() + d.below()) * d.k).ceil() as i32 } else { 0 };
-                let there = KEPT.load(SeqCst) != 0;
-                if there != (kept > 0) || there && work_area(place).bottom != place.bottom - kept {
-                    let _ = ask.send(Ask::Room(edge.0 as isize, place, kept));
+                let was = ALL[seat].kept.try_lock().map_or(true, |k| k.is_some() == (kept > 0) && k.is_none_or(|k| k.1 == place && k.2 == left_of(place, d.edge, kept) && work_area(place) == k.2));
+                if !was {
+                    let _ = ask.send(Ask::Room(seat, (kept > 0).then_some((edge.0 as isize, place, d.edge, kept))));
                 }
+                up = seen.to > 0.0;
                 if blocked == IsWindowVisible(edge).as_bool() {
                     let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | if blocked { SWP_HIDEWINDOW } else { SWP_SHOWWINDOW };
                     let _ = SetWindowPos(edge, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
                 }
                 if !up && gone.is_none() {
                     // Others on top may have come above it.
-                    deaf = blocked || !reachable(edge, r) && (deaf || {
+                    deaf = blocked || !reachable(edge, line) && (deaf || {
                         let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
                         let _ = SetWindowPos(edge, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
                         let _ = SetWindowPos(edge, Some(HWND_TOP), 0, 0, 0, 0, flags);
-                        !reachable(edge, r)
+                        !reachable(edge, line)
                     });
                 }
                 redraw |= d.tick();
@@ -2243,7 +2685,7 @@ fn run() -> Result<()> {
                     if d.mixer.open {
                         let _ = ask.send(Ask::Voices);
                     }
-                    let small = tray::all();
+                    let small = d.shown_small();
                     let same = small.len() == d.small.len()
                         && small.iter().zip(&d.small).all(|(a, b)| a.same(b) && a.tip == b.tip && match (&a.icon, &b.icon) {
                             (Some(a), Some(b)) => Arc::ptr_eq(a, b),
@@ -2279,7 +2721,11 @@ fn run() -> Result<()> {
             let near_edge = EDGE.take();
             if stale && !d.drag.is_some_and(|g| g.2) {
                 stale = false;
-                let all = switcher::shown();
+                let mut all = switcher::shown();
+                if seat > 0 {
+                    // The one on the main monitor has them all.
+                    all.retain(|w| platform::monitor_at_window(*w) == place);
+                }
                 lap(&mut time, "list");
                 d.known.retain(|h, _| all.iter().any(|w| w.0 as isize == *h));
                 let mut now = Vec::new();
@@ -2362,7 +2808,10 @@ fn run() -> Result<()> {
                         if std::env::var("RUSTPAPER_CARD").is_ok_and(|c| c == "cross") { (p.right - 21.0, p.top + 20.0) } else { (p.left + 60.0, (p.top + p.bottom) / 2.0) }
                     }
                     Ok(name) if up => match d.items.iter().position(|i| i.app.name.contains(name)) {
-                        Some(i) => (d.rest().0[i], TALL - d.below() - 20.0),
+                        Some(i) => {
+                            let r = d.out(rect(d.rest().0[i], TALL - d.below() - 20.0, 0.0, 0.0));
+                            (r.left, r.top)
+                        },
                         None => mouse,
                     },
                     _ => mouse,
@@ -2385,12 +2834,13 @@ fn run() -> Result<()> {
                 dismissed = None;
             }
             let touching = near_edge
-                || !platform::tested() && platform::cursor().is_some_and(|(x, y)| (place.left..place.right).contains(&x) && (place.bottom - 2..place.bottom).contains(&y));
+                || !platform::tested() && platform::cursor().is_some_and(|(x, y)| (line.left..line.right).contains(&x) && (line.top..line.bottom).contains(&y));
             pushed = if touching { pushed.or(Some(Instant::now())) } else { None };
             // A game that hides the mouse or holds it means something else.
             let near_edge = dismissed.is_none()
                 && pushed.is_some_and(|p| !blocked || p.elapsed() >= push() && !switcher::mouse_is_held());
-            let over = up && dismissed.is_none() && (d.areas().iter().any(|r| inside(*r, mouse.0, mouse.1)) || mouse.1 >= TALL - 3.0 && mouse.1 < TALL && (0.0..d.wide).contains(&mouse.0));
+            let (u, v) = d.along(mouse);
+            let over = up && dismissed.is_none() && (d.areas().iter().any(|r| inside(*r, mouse.0, mouse.1)) || (TALL - 3.0..TALL).contains(&v) && (0.0..d.wide).contains(&u));
             if over || d.drag.is_some() || d.tuning().is_some() {
                 out = Instant::now();
             } else if buttons && up {
@@ -2403,8 +2853,8 @@ fn run() -> Result<()> {
             let free = d.hide() == Hide::Never && !blocked || d.hide() == Hide::Covered && !blocked && {
                 let p = d.pill();
                 let px = |v: f32| (v * d.k) as i32;
-                let r = crate::geom::Rect::new(
-                    d.origin.0 + px(p.left), d.origin.1 + px(p.top), d.origin.0 + px(p.right), d.origin.1 + px(TALL));
+                let p = d.out(D2D_RECT_F { bottom: TALL, ..p });
+                let r = crate::geom::Rect::new(d.origin.0 + px(p.left), d.origin.1 + px(p.top), d.origin.0 + px(p.right), d.origin.1 + px(p.bottom));
                 let every = platform::look_every();
                 look = look.min(Instant::now() + every);
                 // Going through all windows is most of what the dock costs, so
@@ -2417,21 +2867,22 @@ fn run() -> Result<()> {
                 clear.as_ref().is_some_and(|c| c.2)
             };
             let tested = platform::tested() && std::env::var_os("RUSTPAPER_DOCK").is_some();
-            let want = !crate::ui::away() && !crate::snip::busy() && (hold || free || tested || d.popup.open || d.more.to > 0.0 || d.calendar.open || d.mixer.open
+            let want = !crate::ui::away() && !crate::snip::busy() && (hold && seat == 0 || free || tested || d.popup.open || d.more.to > 0.0 || d.calendar.open || d.mixer.open
                 || near_edge && !buttons || up && out.elapsed() < GRACE);
             if want && !up {
                 platform::hurry();
                 let began = Instant::now();
                 if layer.as_ref().is_none_or(|l| l.canvas.lost()) {
                     art.icons.clear();
-                    let size = ((place.right - place.left) as u32, (TALL * d.k).ceil() as u32);
+                    let (w, h) = d.window();
+                    let size = ((w * d.k).ceil() as u32, (h * d.k).ceil() as u32);
                     SetWindowPos(view, None, d.origin.0, d.origin.1, size.0 as i32, size.1 as i32, SWP_NOACTIVATE | SWP_NOZORDER)?;
                     let made = Layer::new(paint::warm(&mut device)?, view, size, d.k)?;
                     made.pose(1.0, 0.0, 0.0)?;
                     layer = Some(made);
                 }
                 d.tick();
-                d.small = tray::all();
+                d.small = d.shown_small();
                 look = Instant::now();
                 out = Instant::now();
                 redraw = true;
@@ -2480,31 +2931,36 @@ fn run() -> Result<()> {
                 d.peek.clear();
                 true
             });
-            if d.full() && (seen.to > 0.0 || gone.is_some()) {
-                let p = d.pill();
+            if seat > 0 {
+                // Only the main one has glass behind it.
+            } else if d.full() && (seen.to > 0.0 || gone.is_some()) {
+                let b = d.out(d.pill());
                 let px = |v: f32| (v * d.k).round() as i32;
-                let ends = |r: D2D_RECT_F| (d.origin.0 + px(r.left), d.origin.0 + px(r.right));
                 let (_, all) = d.rest();
                 let m = d.middle(all);
-                let free = if d.left { (ends(rect(m + all / 2.0, 0.0, 0.0, 0.0)).0, d.second().map_or(place.right, |s| ends(s[3]).0)) } else { (d.origin.0 + px(p.left), d.start().map_or(place.right, |s| ends(s).0)) };
+                let first = d.group(true).map_or(d.pill().left, |g| g.right);
+                let last = d.group(false).map_or(d.pill().right, |g| g.left);
+                let free = if d.left { (m + all / 2.0, last) } else { (first, d.start().map_or(last, |s| s.left)) };
+                let free = if d.upright() { (0, 0) } else { (d.origin.0 + px(free.0), d.origin.0 + px(free.1)) };
                 set_band(Some(Band {
                     window: view.0 as isize,
-                    at: RECT { left: d.origin.0 + px(p.left), top: d.origin.1 + px(p.top), right: d.origin.0 + px(p.right), bottom: d.origin.1 + px(p.bottom) },
+                    at: RECT { left: d.origin.0 + px(b.left), top: d.origin.1 + px(b.top), right: d.origin.0 + px(b.right), bottom: d.origin.1 + px(b.bottom) },
                     round: (d.below() > 0.0).then(|| (d.wish.bar.radius as f32).min(d.high() / 2.0) * d.k),
                     free,
                     moves: (since, seen.to),
-                    deep: deep(&d),
+                    way: d.way(),
                     k: d.k,
                 }));
             } else {
                 set_band(None);
             }
-            if d.wish.dock.stats && seen.to > 0.0 && metered.elapsed() > Duration::from_millis(if d.reading.is_none() { 150 } else { 1000 }) {
+            if seen.to > 0.0 && d.piece(Piece::Stats).is_some() && metered.elapsed() > Duration::from_millis(if d.reading.is_none() { 150 } else { 1000 }) {
                 metered = Instant::now();
                 let new = sensors::now();
                 redraw |= loads(new.as_ref()) != loads(d.reading.as_ref());
                 d.reading = new;
             }
+            redraw |= d.news(l, &mut art);
             let now = Instant::now();
             let moving = d.step(now.duration_since(last).as_secs_f32().min(0.05));
             last = now;
@@ -2529,7 +2985,9 @@ fn run() -> Result<()> {
                 let mut parts: Vec<[i32; 4]> = d.areas().iter().map(|r| [px(r.left), px(r.top) - 1, px(r.right) + 1, px(r.bottom) + 1]).collect();
                 // Everything drawn has to be in there too.
                 if d.label.at > 0.0 {
-                    parts.push([0, px(TALL - d.below() - d.high() * 2.0 - 110.0), px(d.wide), px(TALL - d.below() - d.high())]);
+                    let deep = d.high() * 2.0 + if d.upright() { 380.0 } else { 110.0 };
+                    let r = d.out(rect(0.0, TALL - d.below() - deep, d.wide, deep - d.high()));
+                    parts.push([px(r.left), px(r.top), px(r.right), px(r.bottom)]);
                 }
                 if d.popup.seen.at > 0.0 {
                     let r = d.popup.place;
@@ -2561,13 +3019,13 @@ fn run() -> Result<()> {
                 }
             }
             if first {
-                l.rise(seen, deep(&d))?;
+                l.slide(seen, d.way(), 1.0)?;
                 raise(view);
                 check = Some(Instant::now() + Duration::from_millis(50));
             }
             if up && check.is_some_and(|c| Instant::now() >= c) {
                 // Others put themselves on top too, just when Start opens.
-                let p = d.pill();
+                let p = d.out(d.pill());
                 let (x, y) = (d.origin.0 + ((p.left + p.right) / 2.0 * d.k) as i32, d.origin.1 + ((p.top + p.bottom) / 2.0 * d.k) as i32);
                 let there = WindowFromPoint(POINT { x, y });
                 let hidden = !IsWindowVisible(view).as_bool();
@@ -2582,13 +3040,15 @@ fn run() -> Result<()> {
                 (seen.to, since) = (0.0, Instant::now());
                 d.near.to = 0.0;
                 d.label.to = 0.0;
-                gone = Some(since + Duration::from_secs_f32(l.rise_at(seen, deep(&d), HASTE)? * 0.85));
+                gone = Some(since + Duration::from_secs_f32(l.slide(seen, d.way(), HASTE)? * 0.85));
                 check = None;
             }
             if gone.is_some_and(|g| Instant::now() >= g) {
                 let _ = ShowWindow(view, SW_HIDE);
                 (seen, gone) = (Spring::new(0.0), None);
-                set_band(None);
+                if seat == 0 {
+                    set_band(None);
+                }
                 d.pressed = None;
                 d.peek.clear();
                 continue;
@@ -2774,7 +3234,7 @@ mod tests {
                 for x in (0..64).map(|i| i as f32 * 30.0) {
                     d.focus = x;
                     let p = d.pill();
-                    let end = d.second().map_or(d.wide, |[.., s]| if s.right > d.wide { 0.0 } else { s.left });
+                    let end = d.group(false).map_or(d.wide, |s| if s.right > d.wide { 0.0 } else { s.left });
                     assert!(p.left > 2.0 && p.right < end, "{size} {tray:?} at {x}: {} to {}, then {end}", p.left, p.right);
                 }
             }
@@ -2786,7 +3246,7 @@ mod tests {
         let mut d = dock(3);
         d.clock = ("12:00".into(), "Fri 25 Dec".into());
         let (ask, _asked) = channel();
-        let [.., clock, _] = d.second().unwrap();
+        let clock = d.piece(Piece::Clock).unwrap();
         d.mouse = ((clock.left + clock.right) / 2.0, clock.top + 5.0);
         let press = |d: &mut Dock| {
             d.input(Input::Down, &ask);
@@ -2822,7 +3282,7 @@ mod tests {
                 for left in [false, true] {
                     d.left = left;
                     let (p, s, (middles, _)) = (d.pill(), d.start().unwrap(), d.rest());
-                    let [.., all] = d.second().unwrap();
+                    let all = d.group(false).unwrap();
                     assert_eq!((p.left, p.right, p.bottom - p.top), (margin as f32, 1920.0 - margin as f32, height as f32));
                     let size = d.icon(0, middles[0]).right - d.icon(0, middles[0]).left;
                     let mut last = s.right;
@@ -2838,6 +3298,131 @@ mod tests {
                     if n == 3 {
                         assert_eq!(size, (icons as f32).min(height as f32 - 8.0), "as large as one asked for");
                     }
+                }
+            }
+        }
+    }
+
+    const EDGES: [(Edge, &str); 4] = [(Edge::Bottom, "bottom"), (Edge::Top, "top"), (Edge::Left, "left"), (Edge::Right, "right")];
+
+    fn full_of_parts(edge: Edge, style: Bar) -> Dock {
+        let mut d = dock(3);
+        (d.edge, d.wide) = (edge, if matches!(edge, Edge::Left | Edge::Right) { 1080.0 } else { 1920.0 });
+        d.wish.bar = config::Taskbar { style, ..Default::default() };
+        d.clock = ("12:00".into(), "Fri 25 Dec".into());
+        d.status = Status { volume: Some(40), net: status::Net::Cable, battery: Some((80, false)) };
+        d.sky = Some(weather::tests::some());
+        d.track = Some(Track { title: "A song with a long name".into(), artist: "Somebody".into(), playing: true, position: 0.0, length: 0.0, seen: Instant::now(), cover_id: 1, cover: None });
+        d.wish.dock.left = vec![Piece::Weather, Piece::Music];
+        d
+    }
+
+    #[test]
+    fn works_at_every_edge() {
+        let (ask, _asked) = channel();
+        for (edge, name) in EDGES {
+            for style in [Bar::Dock, Bar::Tint] {
+                let mut d = full_of_parts(edge, style);
+                let (w, h) = d.window();
+                let whole = |r: D2D_RECT_F| r.left >= 0.0 && r.top >= 0.0 && r.right <= w + 0.01 && r.bottom <= h + 0.01 && r.right > r.left && r.bottom > r.top;
+                let middle = |r: D2D_RECT_F| ((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+                let mut bar: Vec<(Spot, D2D_RECT_F)> = (0..d.items.len()).map(|i| (Spot::App(i), d.out(d.icon(i, d.rest().0[i])))).collect();
+                for (p, r) in d.pieces() {
+                    let spot = match p { Piece::Stats => Spot::Stats, Piece::Tray => Spot::More, Piece::Signs => continue, Piece::Clock => Spot::Clock, Piece::Music => Spot::Music, Piece::Weather => Spot::Weather };
+                    bar.push((spot, d.out(r)));
+                }
+                assert!(bar.len() >= 7, "{name}");
+                for (i, (spot, r)) in bar.iter().enumerate() {
+                    assert!(whole(*r), "{name} {spot:?} {r:?}");
+                    assert_eq!(d.at(middle(*r).0, middle(*r).1), Some(*spot), "{name}");
+                    for (other, b) in &bar[i + 1..] {
+                        assert!(r.right <= b.left || b.right <= r.left || r.bottom <= b.top || b.bottom <= r.top, "{name} {spot:?} lies on {other:?}");
+                    }
+                }
+                // There and back again.
+                let (u, v) = d.along((d.out(rect(300.0, 444.0, 0.0, 0.0)).left, d.out(rect(300.0, 444.0, 0.0, 0.0)).top));
+                assert!((u - 300.0).abs() < 0.01 && (v - 444.0).abs() < 0.01, "{name} {u} {v}");
+                // Panels lie beside the bar, never on it, and in sight.
+                let p = d.out(d.pill());
+                d.calendar.show();
+                d.mouse = middle(bar[0].1);
+                d.input(Input::Right, &ask);
+                assert!(d.popup.open);
+                for r in [d.month(), d.popup.place, d.mixing()] {
+                    assert!(whole(r), "{name} {r:?}");
+                    assert!(r.right <= p.left || p.right <= r.left || r.bottom <= p.top || p.bottom <= r.top, "{name} {r:?} {p:?}");
+                }
+                // Nothing is between the bar and its panels.
+                d.popup.close();
+                let m = d.month();
+                let toward = match edge { Edge::Top => ((m.left + m.right) / 2.0, m.top - 4.0), Edge::Left => (m.left - 4.0, (m.top + m.bottom) / 2.0), Edge::Right => (m.right + 4.0, (m.top + m.bottom) / 2.0), _ => ((m.left + m.right) / 2.0, m.bottom + 4.0) };
+                d.calendar.open = true;
+                assert!(d.areas().iter().any(|a| inside(*a, toward.0, toward.1)), "{name}");
+            }
+        }
+    }
+
+    /// The real bar at `RUSTPAPER_EDGE` of the monitor with the window named in
+    /// `RUSTPAPER_FRONT`, for eight seconds.
+    #[test]
+    #[ignore]
+    fn stands_at_an_edge() {
+        assert!(platform::tested(), "RUSTPAPER_FRONT is missing");
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let _ = windows::Win32::UI::HiDpi::SetProcessDpiAwarenessContext(windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        }
+        let style = if std::env::var("RP_BAR").as_deref() == Ok("bar") { Bar::Tint } else { Bar::Dock };
+        let bar = config::Taskbar { style, ..Default::default() };
+        let dock = config::Dock { left: vec![Piece::Weather, Piece::Music], seconds: true, ..Default::default() };
+        weather::place("52.5, 13.4");
+        configure(&bar, &dock, true);
+        std::thread::sleep(Duration::from_secs(8));
+        println!("high {} side {:?} above {}", ALL[0].high.load(SeqCst), side(), above());
+        assert!(ALL[0].high.load(SeqCst) > 20);
+        configure(&config::Taskbar { style: Bar::Off, ..bar }, &dock, true);
+        std::thread::sleep(Duration::from_secs(1));
+        assert_eq!(ALL[0].high.load(SeqCst), 0);
+    }
+
+    #[test]
+    fn the_rest_of_a_monitor() {
+        let m = RECT { left: 1920, top: 0, right: 4480, bottom: 1440 };
+        for (edge, _) in EDGES {
+            let (a, b) = (strip_of(m, edge, 60), left_of(m, edge, 60));
+            let size = |r: RECT| (r.right - r.left) * (r.bottom - r.top);
+            assert_eq!(size(a) + size(b), size(m));
+        }
+    }
+
+    /// At each edge, as dock and as bar, into `RP_SHOTS`.
+    #[test]
+    #[ignore]
+    fn picture_of_the_edges() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            theme::wear();
+            let dir = std::path::PathBuf::from(std::env::var("RP_SHOTS").unwrap());
+            for (edge, name) in EDGES {
+                for (style, kind) in [(Bar::Dock, "dock"), (Bar::Tint, "bar")] {
+                    let mut d = full_of_parts(edge, style);
+                    let (w, h) = d.window();
+                    let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+                    let layer = Layer::new(paint::device().unwrap(), hwnd, (w as u32, h as u32), 1.0).unwrap();
+                    let mut art = Art { cover: None, icons: HashMap::new(), accent: paint::WHITE, front: 1 };
+                    for i in &d.items {
+                        let id = match i.app.name.as_str() { "Discord" => "discord.exe", "Notepad" => "notepad.exe", "Chrome" => "chrome.exe", _ => "explorer.exe" };
+                        if let Ok(p) = icons::load(id, 88).map(icons::trim) {
+                            art.icons.insert(i.app.id.clone(), layer.canvas.bitmap(&p.px, p.w, p.h).unwrap());
+                        }
+                    }
+                    d.calendar.show();
+                    d.calendar.seen = Spring::new(1.0);
+                    let r = d.out(d.icon(1, d.rest().0[1]));
+                    d.follow((r.left + r.right) / 2.0, (r.top + r.bottom) / 2.0);
+                    (d.near, d.label) = (Spring::new(1.0), Spring::new(1.0));
+                    d.draw(&layer, &art).unwrap();
+                    layer.canvas.snapshot().unwrap().save(dir.join(format!("edge_{name}_{kind}.png"))).unwrap();
                 }
             }
         }
@@ -2923,7 +3508,7 @@ mod tests {
             println!("{:?}", open.iter().map(|w| icons::identity(*w)).collect::<Vec<_>>());
             d.arrange(open.iter().map(|w| (w.0 as isize, icons::identity(*w))).collect());
             d.tick();
-            let mut art = Art { icons: HashMap::new(), accent: paint::WHITE, front: open.first().map_or(0, |w| w.0 as isize) };
+            let mut art = Art { cover: None, icons: HashMap::new(), accent: paint::WHITE, front: open.first().map_or(0, |w| w.0 as isize) };
             for i in &d.items {
                 match icons::load(&i.app.id, 88).map(icons::trim) {
                     Ok(p) => drop(art.icons.insert(i.app.id.clone(), layer.canvas.bitmap(&p.px, p.w, p.h).unwrap())),
@@ -2960,15 +3545,14 @@ mod tests {
             d.calendar.show();
             d.calendar.seen = Spring::new(1.0);
             let i = d.items.iter().position(|i| !i.windows.is_empty()).unwrap();
-            let windows = d.items[i].windows.clone();
-            d.peek.show("x", &windows, (d.rest().0[i], TALL - 80.0), d.wide, hwnd, &layer).unwrap();
+            d.show_windows(i, d.rest().0[i], 80.0, hwnd, &layer).unwrap();
             d.peek.seen = Spring::new(1.0);
             d.spot = Some(Spot::Window(0, true));
             save(&d, "calendar");
             d.peek.close();
             d.peek.clear();
             d.calendar = Calendar::new();
-            let voice = |name: &str, file: &str, icon: &str, volume, quiet| Voice { name: name.into(), file: file.into(), icon: icon.into(), volume, quiet };
+            let voice = |name: &str, file: &str, icon: &str, volume, quiet| Voice { name: name.into(), file: file.into(), icon: icon.into(), volume, quiet, out: String::new() };
             let id = d.items[i].app.id.clone();
             let all = vec![voice("Speakers", "", "", 62, false), voice("A game", "a", &id, 80, false), voice("Discord", "b", "", 35, false), voice("A browser", "c", &id, 40, true)];
             d.mixer.take(all, None);

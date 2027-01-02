@@ -593,7 +593,7 @@ impl Glass {
                 self.moves = Some(b.moves);
                 let on = b.moves.1 > 0.0;
                 let from = Spring { to: b.moves.1, ..Spring::new(1.0 - b.moves.1) };
-                paint::glide(&pane.dev, &pane.root, from, b.deep, if on { 1.0 } else { dock::HASTE })?;
+                paint::glide_from(&pane.dev, &pane.root, from, b.way, if on { 1.0 } else { dock::HASTE })?;
             }
             pane.show(b.at, b.at, info.rcMonitor, b.round, w, vec![b.window, pane.hwnd.0 as isize])?;
             // Directly below the bar, whatever comes to the front.

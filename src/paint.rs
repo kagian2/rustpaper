@@ -92,6 +92,11 @@ impl Layer {
         glide(&self.dev, &self.root, s, down, haste)
     }
 
+    /// Comes from `way` pixels to the right and down, in place of from below.
+    pub fn slide(&self, s: Spring, way: (f32, f32), haste: f32) -> Result<f32> {
+        glide_from(&self.dev, &self.root, s, way, haste)
+    }
+
     pub fn resize(&mut self, (w, h): (u32, u32)) -> Result<()> {
         self.size = (w as f32, h as f32);
         self.canvas.resize((w, h))
@@ -110,7 +115,15 @@ impl Layer {
 }
 
 /// See [`Layer::rise_at`]; for any visual.
-pub fn glide(dev: &IDCompositionDesktopDevice, root: &IDCompositionVisual2, mut s: Spring, down: f32, haste: f32) -> Result<f32> {
+pub fn glide(dev: &IDCompositionDesktopDevice, root: &IDCompositionVisual2, s: Spring, down: f32, haste: f32) -> Result<f32> {
+    glide_from(dev, root, s, (0.0, down), haste)
+}
+
+/// The same from any side.
+pub fn glide_from(dev: &IDCompositionDesktopDevice, root: &IDCompositionVisual2, mut s: Spring, (right, down): (f32, f32), haste: f32) -> Result<f32> {
+    // It moves along one of the two.
+    let across = right != 0.0;
+    let down = if across { right } else { down };
     const STEP: f32 = 1.0 / 120.0;
     // Clear to see long before it stands still.
     const SOON: f32 = 1.8;
@@ -138,7 +151,13 @@ pub fn glide(dev: &IDCompositionDesktopDevice, root: &IDCompositionVisual2, mut 
         }
         slide.End(long as f64, (1.0 - s.to) * down)?;
         fade.End(long as f64, s.to)?;
-        root.SetOffsetY(&slide)?;
+        if across {
+            root.SetOffsetX(&slide)?;
+            root.SetOffsetY2(0.0)?;
+        } else {
+            root.SetOffsetY(&slide)?;
+            root.SetOffsetX2(0.0)?;
+        }
         root.cast::<IDCompositionVisual3>()?.SetOpacity(&fade)?;
         dev.Commit()?;
     }
@@ -241,6 +260,12 @@ impl Canvas {
 
     fn device(&self) -> Result<IDXGIDevice> {
         Ok(self.d3d.cast()?)
+    }
+
+    /// While this runs nobody else draws with the device.
+    pub fn alone<T>(&self, does: impl FnOnce() -> Result<T>) -> Result<T> {
+        let _alone = Alone::new(&self.d2d)?;
+        does()
     }
 
     pub fn swap(&self) -> &IDXGISwapChain1 {
@@ -412,6 +437,18 @@ impl Canvas {
         }
     }
 
+    /// Draw turned and moved by this matrix, row by row.
+    #[cfg(test)]
+    pub fn posed(&self, m: [f32; 6], draw: impl FnOnce()) {
+        unsafe {
+            let (mut before, [a, b, c, d, x, y]) = (Matrix3x2::identity(), m);
+            self.dc.GetTransform(&mut before);
+            self.dc.SetTransform(&(Matrix3x2 { M11: a, M12: b, M21: c, M22: d, M31: x, M32: y } * before));
+            draw();
+            self.dc.SetTransform(&before);
+        }
+    }
+
     pub fn base(&self) -> Matrix3x2 {
         Matrix3x2 { M11: self.scale, M12: 0.0, M21: 0.0, M22: self.scale, M31: 0.0, M32: 0.0 }
     }
@@ -440,6 +477,18 @@ impl Canvas {
         unsafe { self.dc.DrawBitmap(b, Some(&r), alpha, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, None, None) };
     }
 
+    /// The same with round corners.
+    pub fn show_round(&self, b: &ID2D1Bitmap, r: D2D_RECT_F, radius: f32, alpha: f32) -> Result<()> {
+        unsafe {
+            let size = b.GetSize();
+            let to = Matrix3x2 { M11: (r.right - r.left) / size.width, M12: 0.0, M21: 0.0, M22: (r.bottom - r.top) / size.height, M31: r.left, M32: r.top };
+            let more = D2D1_BRUSH_PROPERTIES { opacity: alpha, transform: to };
+            let brush = self.dc.CreateBitmapBrush(b, None, Some(&more))?;
+            self.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: r, radiusX: radius, radiusY: radius }, &brush);
+        }
+        Ok(())
+    }
+
     pub fn brush(&self, c: D2D1_COLOR_F) -> Result<ID2D1SolidColorBrush> {
         Ok(unsafe { self.dc.CreateSolidColorBrush(&c, None)? })
     }
@@ -463,6 +512,17 @@ impl Canvas {
     /// Like [`Canvas::text`], with the cut of the font made for its size.
     pub fn line(&self, text: &str, size: f32, weight: i32, align: Align, r: D2D_RECT_F, c: D2D1_COLOR_F) -> Result<()> {
         self.write_in(&self.face(cut(size), size, DWRITE_FONT_WEIGHT(weight))?, text, align, r, c)
+    }
+
+    /// A line in a font of its own. The usual one is the user's.
+    pub fn letters(&self, font: PCWSTR, text: &str, size: f32, weight: i32, align: Align, r: D2D_RECT_F, c: D2D1_COLOR_F) -> Result<()> {
+        let (usual, weight) = (unsafe { font.as_wide() == cut(99.0).as_wide() }, DWRITE_FONT_WEIGHT(weight));
+        let face = if usual {
+            self.face(font, size, weight)?
+        } else {
+            unsafe { self.write.CreateTextFormat(font, None, weight, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, size, w!(""))? }
+        };
+        self.write_in(&face, text, align, r, c)
     }
 
     /// A line of a file, in letters that are all as wide.

@@ -239,6 +239,13 @@ pub struct Video {
     fps: u32,
     /// Only the media engine will do for this file.
     heavy: bool,
+    /// How often something did not play, and when to try it once more. A game
+    /// that takes all of the graphics card is no reason to stay with the slow
+    /// player, or to throw a good copy away.
+    fails: u32,
+    again: Option<Instant>,
+    /// Do without the copy until then.
+    plain: bool,
     /// Whether the file has sound, once that mattered.
     sound: Option<bool>,
     manager: IMFDXGIDeviceManager,
@@ -265,6 +272,9 @@ impl Video {
             news: None,
             fps: 30,
             heavy: std::env::var_os("RUSTPAPER_ENGINE").is_some(),
+            fails: 0,
+            again: None,
+            plain: false,
             sound: None,
             manager: gpu.video.clone(),
             path: path.into(),
@@ -296,6 +306,7 @@ impl Video {
                 Err(e) => {
                     log::info!("{}: {e:#}; using the media engine", self.path.display());
                     self.heavy = true;
+                    self.failed();
                 }
             }
         }
@@ -313,14 +324,27 @@ impl Video {
         (to(self.surface.size.0, scale[0]), to(self.surface.size.1, scale[1]))
     }
 
+    /// Try again later, and less and less often.
+    fn failed(&mut self) {
+        self.fails += 1;
+        self.again = (self.fails <= 5).then(|| Instant::now() + Duration::from_secs(20 << (2 * self.fails.min(5) - 2)));
+    }
+
     fn best(&self) -> PathBuf {
+        if self.plain {
+            return self.path.clone();
+        }
         fit::copy(&self.path, self.fps, |size| self.full(size)).unwrap_or_else(|| self.path.clone())
     }
 
-    /// A copy that does not play is worth nothing.
+    /// A copy that never plays is worth nothing.
     fn drop_copy(&mut self) {
-        log::warn!("{} does not play", self.file.display());
-        let _ = std::fs::remove_file(&self.file);
+        self.failed();
+        log::warn!("{} does not play, {} times now", self.file.display(), self.fails);
+        if self.fails > 3 {
+            let _ = std::fs::remove_file(&self.file);
+        }
+        self.plain = true;
         self.file = self.path.clone();
     }
 
@@ -457,6 +481,15 @@ impl Wallpaper for Video {
         }
         // Seen with the next picture; a film needs no more of them for that.
         self.drift = frame.drift;
+        if self.again.is_some_and(|t| t <= Instant::now()) {
+            self.again = None;
+            self.plain = false;
+            self.news = None;
+            if std::mem::take(&mut self.heavy) && matches!(self.film, Film::Engine(_)) && (self.volume == 0 || !self.has_sound()) {
+                log::debug!("{}: back to the quick player", self.path.display());
+                self.rest();
+            }
+        }
         if matches!(self.film, Film::Resting) {
             self.wake()?;
         }
@@ -471,6 +504,7 @@ impl Wallpaper for Video {
                 } else {
                     log::info!("{}: {e:#}; using the media engine", self.path.display());
                     self.heavy = true;
+                    self.failed();
                 }
                 return self.wake();
             }

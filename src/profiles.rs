@@ -2,16 +2,16 @@
 //! of the look: never the library, shortcuts, rules, updates, what the user
 //! pinned, or anything about how much the PC may do.
 
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
-use crate::{config::Config, source};
+use crate::{config::Config, gallery, source};
 
 pub const NAME: usize = 40;
 pub const MOST: usize = 30;
 
 /// The parts of the settings that belong to a look. Without names of keys it
 /// is the whole part; with `-` in front all but that one.
-const PARTS: [(&str, &[&str]); 17] = [
+const PARTS: [(&str, &[&str]); 19] = [
     ("wallpaper", &["default", "monitors", "span", "fit", "playing", "shuffle", "rotate_minutes", "parallax"]),
     // How the library is shown has nothing to do with the desktop.
     ("look", &["-tile", "-names"]),
@@ -20,10 +20,12 @@ const PARTS: [(&str, &[&str]); 17] = [
     ("taskbar", &[]),
     ("dock", &["-pins"]),
     ("switcher", &[]),
+    ("start", &["on", "style"]),
     ("windows", &[]),
     ("tiling", &[]),
     ("glass", &[]),
     ("widgets", &[]),
+    ("falling", &[]),
     ("overview", &[]),
     ("spaces", &[]),
     ("notes", &[]),
@@ -60,53 +62,10 @@ pub fn take(config: &Config) -> Value {
     out.into()
 }
 
-/// Ready-made ones. They leave the wallpapers and the colors as they are, and
-/// name everything they need, as another may have been in use before.
-const READY: [&str; 3] = ["Plain Windows", "Dock", "Tiles"];
-
-fn ready(name: &str) -> Option<Value> {
-    let off = json!({ "on": false });
-    Some(match READY.iter().position(|r| r.eq_ignore_ascii_case(name))? {
-        0 => json!({
-            "island": off, "switcher": off, "overview": off, "tiling": off,
-            "taskbar": { "style": "off", "music": false, "margin": 0, "radius": 0, "height": 48, "icons": 24, "quick": false },
-            "windows": {
-                "borders": false, "titles": "off", "corners": "default", "fade": 100, "explorer": 100, "animate": false, "dim": 0,
-                "accent": false, "lock": false,
-            },
-            "widgets": { "clock": off, "bars": off, "stats": off, "song": off, "games": off, "lyrics": off, "more": [] },
-        }),
-        1 => json!({
-            "island": { "on": true, "show": "free" }, "switcher": { "on": true }, "overview": { "on": true }, "tiling": off,
-            "taskbar": { "style": "dock", "music": false },
-            "dock": { "color": "auto", "size": 52, "grow": 145, "hide": "covered", "tray": "corner" },
-            "windows": {
-                "borders": false, "titles": "off", "corners": "round", "fade": 100, "explorer": 100, "animate": true, "motion": "genie",
-                "curve": "smooth", "dim": 0,
-            },
-        }),
-        _ => json!({
-            "island": { "on": true, "show": "free" }, "switcher": { "on": true }, "overview": { "on": true },
-            "tiling": { "on": true, "gap": 10, "edge": 12, "layout": "halves", "preview": true },
-            "taskbar": { "style": "dock", "music": false },
-            "dock": { "color": "auto", "size": 44, "grow": 120, "hide": "edge", "tray": "corner" },
-            "windows": {
-                "borders": true, "titles": "off", "color": "auto", "corners": "round", "fade": 92, "explorer": 100, "animate": true,
-                "motion": "smooth", "curve": "smooth", "dim": 0,
-            },
-        }),
-    })
-}
-
-/// Those that came with RustPaper and that no own one replaces.
-pub fn ready_names(config: &Config) -> Vec<&'static str> {
-    READY.into_iter().filter(|r| !config.profiles.contains_key(*r)).collect()
-}
-
 pub fn find(config: &Config, name: &str) -> Option<Value> {
     let own = config.profiles.get(name);
     let alike = || config.profiles.iter().find(|p| p.0.to_lowercase() == name.to_lowercase()).map(|p| p.1);
-    own.or_else(alike).cloned().or_else(|| ready(name))
+    own.or_else(alike).cloned().or_else(|| gallery::find(name))
 }
 
 /// These settings with a profile in them. It may be from another version or
@@ -171,7 +130,8 @@ pub fn moved(profile: &mut Value, old: &str, new: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{Bar, Corners, Hide};
+    use serde_json::json;
+    use crate::config::{Bar, Corners};
 
     /// Something is different in every part.
     fn odd() -> Config {
@@ -197,7 +157,7 @@ mod tests {
         let p = take(&odd());
         let mut parts: Vec<&str> = p.as_object().unwrap().keys().map(String::as_str).collect();
         parts.sort();
-        assert_eq!(parts, ["curtain", "dock", "glass", "icons", "island", "look", "menu", "notes", "overview", "picker", "spaces", "switcher", "taskbar", "tiling", "wallpaper", "widgets", "windows"]);
+        assert_eq!(parts, ["curtain", "dock", "falling", "glass", "icons", "island", "look", "menu", "notes", "overview", "picker", "spaces", "start", "switcher", "taskbar", "tiling", "wallpaper", "widgets", "windows"]);
         assert!(p["dock"].get("pins").is_none() && p["menu"].get("items").is_none() && p["look"].get("tile").is_none() && p["dock"]["size"] == 70);
         for key in ["library", "favorites", "playlists", "volume", "schedule", "clicks", "props", "started"] {
             assert!(p["wallpaper"].get(key).is_none(), "{key}");
@@ -221,7 +181,7 @@ mod tests {
         c.wallpaper.monitors.insert(r"\\.\DISPLAY1".into(), r"C:\a b\ü.mp4".into());
         let p = take(&c);
         c.profiles.insert("Abends \"spät\" = 1.5 😀".into(), p.clone());
-        c.profiles.insert("a.b".into(), ready("Tiles").unwrap());
+        c.profiles.insert("a.b".into(), gallery::find("Tiles").unwrap());
         let back: Config = toml::from_str(&toml::to_string_pretty(&c).unwrap()).unwrap();
         assert_eq!(back.profiles, c.profiles);
         assert_eq!(take(&back), p);
@@ -249,29 +209,6 @@ mod tests {
     }
 
     #[test]
-    fn the_ready_ones_are_sound() {
-        let c = odd();
-        for r in READY {
-            let p = find(&c, &r.to_lowercase()).unwrap();
-            assert!(p.get("wallpaper").is_none() && p.get("look").is_none());
-            let new = put(&c, &p);
-            assert_eq!(serde_json::to_value(&new.wallpaper).unwrap(), serde_json::to_value(&c.wallpaper).unwrap());
-            // Everything it says is there, and was understood.
-            let all = take(&new);
-            for (section, keys) in p.as_object().unwrap() {
-                for (key, value) in keys.as_object().unwrap() {
-                    match value.as_object() {
-                        Some(o) => o.iter().for_each(|(k, v)| assert_eq!(all[section][key][k], *v)),
-                        None => assert_eq!(all[section][key], *value, "{r}: {section}.{key}"),
-                    }
-                }
-            }
-        }
-        assert_eq!(put(&c, &ready("Dock").unwrap()).dock.hide, Hide::Covered);
-        assert_eq!(put(&c, &ready("Plain Windows").unwrap()).widgets.clock.x, 10);
-    }
-
-    #[test]
     fn names_and_finds() {
         assert_eq!(name("  Work "), Some("Work".into()));
         assert_eq!(name(&"ü".repeat(40)), Some("ü".repeat(40)));
@@ -279,10 +216,10 @@ mod tests {
             assert_eq!(name(bad), None);
         }
         let mut c = Config::default();
-        assert_eq!(ready_names(&c).len(), 3);
         c.profiles.insert("Dock".into(), json!({ "own": true }));
         assert_eq!(find(&c, "dock"), Some(json!({ "own": true })));
-        assert_eq!((ready_names(&c).len(), find(&c, "nothing")), (2, None));
+        assert_eq!(find(&c, "nothing"), None);
+        assert!(find(&c, "plain windows").is_some());
     }
 
     #[test]

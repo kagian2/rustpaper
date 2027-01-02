@@ -1,9 +1,9 @@
 [workspace]
-members = ["taskbar", "setup"]
+members = ["taskbar", "setup", "fetch"]
 
 [package]
 name = "rustpaper"
-version = "0.27.0"
+version = "0.28.0"
 edition = "2024"
 description = "A live wallpaper engine for Windows that stays off your GPU."
 license = "MIT"
@@ -15,11 +15,13 @@ anyhow = "1.0.105"
 image = { version = "0.25.10", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "ico"] }
 log = { version = "0.4.35", features = ["std"] }
 naga = { version = "31.0.1", features = ["glsl-in", "hlsl-out"] }
+qrcodegen = "1.8"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1.0.157"
 toml = "1.2.3"
 webview2-com = "0.39"
 windows-core = "0.62"
+windows-future = "0.3"
 windows-numerics = "0.3"
 
 [dependencies.windows]
@@ -36,9 +38,12 @@ features = [
     "Management_Deployment",
     "Media_Control",
     "Media_Core",
+    "Media_MediaProperties",
     "Media_Ocr",
     "Media_Playback",
+    "Media_Transcoding",
     "Networking_Connectivity",
+    "Storage_FileProperties",
     "Storage_Streams",
     "System_UserProfile",
     "UI_Notifications",
@@ -61,12 +66,17 @@ features = [
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_Media_Audio_Endpoints",
     "Win32_Media_KernelStreaming",
     "Win32_Media_MediaFoundation",
     "Win32_Media_Multimedia",
+    "Win32_NetworkManagement_IpHelper",
+    "Win32_NetworkManagement_Ndis",
+    "Win32_NetworkManagement_WindowsFirewall",
     "Win32_Networking_WinHttp",
+    "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Security_Cryptography",
     "Win32_Storage_EnhancedStorage",
@@ -78,6 +88,8 @@ features = [
     "Win32_System_Console",
     "Win32_System_DataExchange",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Ioctl",
     "Win32_System_JobObjects",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",

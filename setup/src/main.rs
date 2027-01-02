@@ -29,7 +29,7 @@ const MARK: &[u8; 8] = b"RPFILES1";
 const EXE: &str = "rustpaper.exe";
 const REMOVER: &str = "uninstall.exe";
 /// All that is ever put there, and so all that is ever deleted.
-const FILES: [&str; 5] = [EXE, "rustpaper_taskbar.dll", "README.md", "LICENSE", "THIRD-PARTY.md"];
+const FILES: [&str; 6] = [EXE, "rustpaper_taskbar.dll", "rustfetch.exe", "README.md", "LICENSE", "THIRD-PARTY.md"];
 const ENTRY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Uninstall\RustPaper");
 const RUN: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
 const LARGEST: u64 = 200 << 20;
@@ -347,7 +347,7 @@ fn remove(dir: &Path, data: bool, quiet: bool) -> Result<()> {
 /// Only what was put there. Anything else in the folder keeps it.
 fn clear(dir: &Path, mut again: impl FnMut() -> bool) {
     let mut names: Vec<String> = FILES.iter().chain([&REMOVER]).map(|f| f.to_string()).collect();
-    names.extend(["rustpaper.old".into(), "rustpaper_taskbar.old".into()]);
+    names.extend(["rustpaper.old".into(), "rustpaper_taskbar.old".into(), "rustfetch.old".into()]);
     loop {
         // The remover that started this one takes a moment to end.
         names.retain(|n| dir.join(n).exists() && std::fs::remove_file(dir.join(n)).is_err());

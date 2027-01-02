@@ -28,7 +28,7 @@ const fn deed(id: &'static str, sign: char, name: &'static str) -> Deed {
     Deed { id, sign, name }
 }
 
-pub const ALL: [Deed; 46] = [
+pub const ALL: [Deed; 53] = [
     deed("shot", '\u{E722}', "Screenshot"),
     deed("replay", '\u{E7C8}', "Save the last seconds"),
     deed("board", '\u{E767}', "Soundboard"),
@@ -63,6 +63,13 @@ pub const ALL: [Deed; 46] = [
     deed("fix", '\u{E8D2}', "Fix what I typed"),
     deed("again", '\u{E7A7}', "Reopen what I closed"),
     deed("who", '\u{E9D9}', "Who is using this file?"),
+    deed("find", '\u{E721}', "Find a file"),
+    deed("convert", '\u{E895}', "Convert a file"),
+    deed("rename", '\u{E8AC}', "Rename many files"),
+    deed("phone", '\u{E8EA}', "Send to phone"),
+    deed("shelf", '\u{E7B8}', "Put files on the shelf"),
+    deed("sort", '\u{E8CB}', "Sort downloads"),
+    deed("end", '\u{E711}', "End the program in use"),
     deed("paste-file", '\u{E8E5}', "Paste as a file"),
     deed("space-next", '\u{E76C}', "Next workspace"),
     deed("space-previous", '\u{E76B}', "Previous workspace"),
@@ -136,6 +143,13 @@ pub fn run(id: &str) {
         "fix" => crate::fix::typing(),
         "again" => crate::again::back(),
         "who" => crate::who::ask(),
+        "find" => crate::seek::open(),
+        "convert" => crate::convert::ask(),
+        "rename" => crate::rename::ask(),
+        "phone" => crate::phone::ask(),
+        "shelf" => crate::shelf::ask(),
+        "sort" => crate::sorter::all(),
+        "end" => crate::focus::end(),
         "paste-file" => handy::paste_file(),
         "space-next" | "space-previous" if spaces::on() => spaces::hop(spaces::Hop::Step { back: id.ends_with("previous"), along: false }),
         "folder" => handy::create(true),

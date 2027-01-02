@@ -5,6 +5,7 @@
 
 use std::{
     cell::RefCell,
+    path::PathBuf,
     sync::{
         Mutex, Once,
         atomic::{AtomicIsize, AtomicU32, Ordering::SeqCst},
@@ -29,7 +30,7 @@ use crate::{
     audio,
     config::{self, Show},
     geom::Rect,
-    live, lyrics,
+    live, lyrics, phone, shelf,
     media::{self, Button, Track},
     paint::{Align, Canvas, faded, rect},
     platform,
@@ -66,9 +67,13 @@ enum Tab {
     Today,
     Tasks,
     Copied,
+    Shelf,
 }
 
-const ALL_TABS: [(Tab, char, &str); 3] = [(Tab::Today, '\u{E787}', "Today"), (Tab::Tasks, '\u{E73E}', "To do"), (Tab::Copied, '\u{E77F}', "Copied")];
+const ALL_TABS: [(Tab, char, &str); 4] = [(Tab::Today, '\u{E787}', "Today"), (Tab::Tasks, '\u{E73E}', "To do"), (Tab::Copied, '\u{E77F}', "Copied"), (Tab::Shelf, '\u{E7B8}', "Shelf")];
+/// Files next to each other on the shelf, and how wide each is.
+const FILES: usize = 5;
+const FILE: f32 = 72.0;
 
 /// What a click in the lower half does.
 #[derive(Clone, PartialEq, Debug)]
@@ -81,6 +86,18 @@ enum Press {
     Copy(String),
     /// What goes on, by its number.
     Live(usize),
+    /// On the shelf: a file, its cross, and what can be done with all.
+    File(PathBuf),
+    Off(PathBuf),
+    All(Whole),
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Whole {
+    Drag,
+    Copy,
+    Phone,
+    Clear,
 }
 
 static CONFIG: Mutex<Option<config::Island>> = Mutex::new(None);
@@ -92,6 +109,7 @@ pub fn configure(c: &config::Island) {
     *CONFIG.lock().unwrap() = Some(c.clone());
     volume::follow(c.on && c.volume);
     live::configure(c.on && c.live);
+    shelf::configure(c.on && c.more && c.shelf);
     if c.on {
         begin();
     }
@@ -181,6 +199,12 @@ struct Mouse {
     over: bool,
     clicked: Option<(f32, f32)>,
     at: (f32, f32),
+    /// Where the button went down, and that the mouse moved on from there.
+    down: Option<(f32, f32)>,
+    pulls: bool,
+    /// Turns of the wheel, and that files were dropped.
+    rolled: i32,
+    got: bool,
 }
 
 thread_local! {
@@ -309,6 +333,11 @@ struct Island {
     live: Vec<live::Item>,
     news: Option<live::News>,
     tell: Spring,
+    /// Files are carried close by, and right above it.
+    carry: Spring,
+    catch: bool,
+    /// The first file in sight.
+    first: usize,
 }
 
 pub fn clock_text(hour: u16, minute: u16, hours24: bool) -> String {
@@ -353,7 +382,7 @@ impl Island {
             let _ = GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut same);
             let scale = dpi as f32 / 96.0 * c.size.clamp(70, 160) as f32 / 100.0;
             let (w, h) = ((W * scale).ceil() as i32, (H * scale).ceil() as i32);
-            let (x, y) = (m.rect.l + (m.rect.w() - w) / 2, m.rect.t);
+            let (x, y) = (m.rect.l + (m.rect.w() - w) / 2, m.rect.t + crate::dock::above());
             let area = Rect::new(x, y, x + w, y + h);
             let lost = self.paint.as_ref().is_some_and(|p| p.lost());
             if area != self.area || self.paint.is_none() || lost {
@@ -397,7 +426,7 @@ impl Island {
         }
         let left = timer::left().map(timer::short);
         changed |= left != self.timer || over != self.over;
-        let (live, news) = if c.on && c.live { (live::now(), live::news()) } else { Default::default() };
+        let (live, news) = if c.on { (live::now(), live::news()) } else { Default::default() };
         // What it was stays, for the time it takes to fade.
         changed |= live != self.live || news.is_some() != (self.tell.to > 0.0) || news.is_some() && news != self.news;
         self.tell.to = news.is_some() as u8 as f32;
@@ -420,7 +449,7 @@ impl Island {
             self.reading = reading;
         }
 
-        let over = MOUSE.with_borrow(|m| m.over);
+        let over = MOUSE.with_borrow(|m| m.over) || self.catch;
         let s = self.scale();
         let middle = (self.area.l + self.area.r) / 2;
         let half = (110.0 * s) as i32;
@@ -430,6 +459,7 @@ impl Island {
             self.around = Some(Instant::now());
         }
         let free = self.free;
+        self.carry(quiet, s);
         // Resting the cursor against the top edge brings it out.
         let edge = platform::cursor().is_some_and(|(x, y)| y <= self.area.t && (place.l..place.r).contains(&x));
         self.at_edge = if edge { self.at_edge + 1 } else { 0 };
@@ -445,7 +475,7 @@ impl Island {
             self.reading = None;
         }
         self.level.to = level;
-        self.shown.to = if !quiet && (loud || content && (free || peeking) || self.over.is_some() || self.tell.to > 0.0) { 1.0 } else { 0.0 };
+        self.shown.to = if !quiet && (loud || self.carry.to > 0.0 || content && (free || peeking) || self.over.is_some() || self.tell.to > 0.0) { 1.0 } else { 0.0 };
         // On its way out it stays what it was.
         if loud || over || self.shown.to > 0.0 {
             self.loud.to = (loud && !over && self.over.is_none()) as u8 as f32;
@@ -454,7 +484,7 @@ impl Island {
     }
 
     fn aim(&mut self) {
-        let over = MOUSE.with_borrow(|m| m.over) && self.shown.to > 0.0;
+        let over = (MOUSE.with_borrow(|m| m.over) || self.catch) && self.shown.to > 0.0;
         if over && self.over.take().is_some() {
             timer::hush();
         }
@@ -471,6 +501,7 @@ impl Island {
         let wide = if self.live.is_empty() { wide } else { 400.0 };
         (self.w.to, self.h.to) = match (over, &self.track) {
             _ if self.over.is_some() => (236.0, 72.0),
+            (false, _) if self.carry.to > 0.0 => (236.0, 56.0),
             (false, _) if self.tell.to > 0.0 && self.loud.to == 0.0 => (320.0, 64.0),
             (true, Some(_)) => (400.0, stats + if c.clock || c.date || self.timer.is_some() || self.sound.mic_off { 206.0 } else { 176.0 }),
             (true, None) => (wide, stats + if self.timer.is_some() { 134.0 } else { 112.0 }),
@@ -521,7 +552,7 @@ impl Island {
     }
 
     fn frame(&mut self, seconds: f32) -> Result<()> {
-        for s in [&mut self.w, &mut self.h, &mut self.shown, &mut self.open, &mut self.ring, &mut self.tell, &mut self.loud, &mut self.level] {
+        for s in [&mut self.w, &mut self.h, &mut self.shown, &mut self.open, &mut self.ring, &mut self.tell, &mut self.loud, &mut self.level, &mut self.carry] {
             s.step(seconds);
         }
         let bands = audio::bands();
@@ -545,7 +576,51 @@ impl Island {
         rect((W - self.w.at) / 2.0, y, self.w.at.max(1.0), self.h.at.max(1.0))
     }
 
+    /// Files that are dragged to the top of the screen bring it out, and those
+    /// above it open the shelf.
+    fn carry(&mut self, quiet: bool, s: f32) {
+        let at = platform::cursor().filter(|_| !quiet && shelf::on() && shelf::carried());
+        let middle = (self.area.l + self.area.r) / 2;
+        let near = at.filter(|(x, y)| ((x - middle).abs() as f32) < 320.0 * s && *y >= self.area.t && ((y - self.area.t) as f32) < 200.0 * s);
+        self.carry.to = near.is_some() as u8 as f32;
+        let r = self.pill();
+        self.catch = self.shown.to > 0.0 && near.is_some_and(|(x, y)| {
+            let (x, y) = ((x - middle) as f32 / s + W / 2.0, (y - self.area.t) as f32 / s);
+            x > r.left && x < r.right && y < r.bottom
+        });
+        if self.catch {
+            (self.tab, self.first) = (Tab::Shelf, 0);
+        }
+    }
+
+    /// Something on the shelf goes with the mouse. This lasts until it is there.
+    fn pull(&mut self, (x, y): (f32, f32)) {
+        let press = self.presses().into_iter().find(|p| inside(p.1, x, y)).map(|p| p.0);
+        let files = match press {
+            Some(Press::File(f)) => vec![f],
+            Some(Press::All(Whole::Drag)) => shelf::list(),
+            _ => return,
+        };
+        if let Err(e) = shelf::drag(self.hwnd, files) {
+            log::warn!("island: {e:#}");
+        }
+    }
+
     fn click(&mut self) {
+        let (down, rolled, got) = MOUSE.with_borrow_mut(|m| {
+            let down = if std::mem::take(&mut m.pulls) { m.down.take() } else { None };
+            (down, std::mem::take(&mut m.rolled), std::mem::take(&mut m.got))
+        });
+        if got {
+            (self.tab, self.first) = (Tab::Shelf, 0);
+        }
+        if self.tab == Tab::Shelf {
+            let last = shelf::list().len().saturating_sub(FILES) as i32;
+            self.first = (self.first as i32 - rolled).clamp(0, last) as usize;
+        }
+        if let Some(at) = down.filter(|_| self.open.to > 0.0) {
+            return self.pull(at);
+        }
         let Some((x, y)) = MOUSE.with_borrow_mut(|m| m.clicked.take()) else { return };
         if self.open.to > 0.0 && let Some((p, _)) = self.presses().into_iter().find(|p| inside(p.1, x, y)) {
             return self.press(p);
@@ -570,14 +645,21 @@ impl Island {
             Press::Tick(i) => todo::tick(i),
             Press::Clear => todo::clear_done(),
             Press::Copy(id) => clips::take(&id, None),
+            Press::File(f) => open(f.to_string_lossy().into()),
+            Press::Off(f) => shelf::take_off(&[f]),
+            Press::All(Whole::Drag) => {}
+            Press::All(Whole::Copy) => {
+                let files = shelf::list().iter().map(|f| f.to_string_lossy().into()).collect();
+                crate::toast::say(match clips::put_files(files) {
+                    Ok(()) => "Copied. Paste them with Ctrl+V".into(),
+                    Err(e) => format!("Could not copy them: {e:#}"),
+                });
+            }
+            Press::All(Whole::Phone) => phone::send(shelf::list()),
+            Press::All(Whole::Clear) => shelf::clear(),
             Press::Live(n) => {
                 let Some(what) = self.live.get(n).map(|i| i.open.clone()).filter(|o| !o.is_empty()) else { return };
-                crate::load::spawn(move || {
-                    let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
-                    if let Err(e) = crate::apps::open(&what, "") {
-                        log::warn!("island: {e:#}");
-                    }
-                });
+                open(what);
             }
         }
     }
@@ -600,8 +682,8 @@ impl Island {
         let lines = lines.collect::<Vec<_>>();
         let (x, y) = self.page();
         let wide = self.w.to - 40.0;
-        let each = wide / ALL_TABS.len() as f32;
-        let mut all: Vec<_> = ALL_TABS.iter().enumerate().map(|(i, t)| (Press::Tab(t.0), rect(x + i as f32 * each, y - TABS + 4.0, each, 30.0))).collect();
+        let each = wide / tabs().len() as f32;
+        let mut all: Vec<_> = tabs().iter().enumerate().map(|(i, t)| (Press::Tab(t.0), rect(x + i as f32 * each, y - TABS + 4.0, each, 30.0))).collect();
         match self.tab {
             Tab::Today => {
                 let n = CHIPS.len() + self.timer.is_some() as usize;
@@ -621,6 +703,18 @@ impl Island {
                 }
             }
             Tab::Copied => all.extend(clips::list("").into_iter().take(ROWS).enumerate().map(|(i, c)| (Press::Copy(c.1), rect(x, y + i as f32 * ROW, wide, ROW)))),
+            Tab::Shelf => {
+                let files = shelf::list();
+                for (i, f) in files.iter().skip(self.first).take(FILES).enumerate() {
+                    let r = rect(x + i as f32 * FILE, y, FILE, 78.0);
+                    all.push((Press::Off(f.clone()), rect(r.right - 21.0, r.top + 1.0, 20.0, 20.0)));
+                    all.push((Press::File(f.clone()), r));
+                }
+                if !files.is_empty() {
+                    let chip = (wide - 18.0) / 4.0;
+                    all.extend([Whole::Drag, Whole::Copy, Whole::Phone, Whole::Clear].into_iter().enumerate().map(|(i, w)| (Press::All(w), rect(x + i as f32 * (chip + 6.0), y + 82.0, chip, 28.0))));
+                }
+            }
         }
         all.extend(lines);
         all
@@ -680,6 +774,41 @@ impl Island {
                     p.line("Clear done", 11.5, 600, Align::Center, r, ink)?;
                 }
                 Press::Live(_) => {}
+                // With the file, which comes after it.
+                Press::Off(_) => {}
+                Press::File(f) => {
+                    let cross = Press::Off(f.clone());
+                    let off = over.as_ref() == Some(&cross);
+                    if on || off {
+                        p.pill(r, 10.0, faded(skin.mark(0.08), alpha))?;
+                    }
+                    let middle = (r.left + r.right) / 2.0;
+                    if let Some(i) = shelf::picture(&f) {
+                        // As large as fits, in its own shape.
+                        let k = 42.0 / i.w.max(i.h) as f32;
+                        let (w, h) = (i.w as f32 * k, i.h as f32 * k);
+                        p.show(&p.bitmap(&i.px, i.w, i.h)?, rect(middle - w / 2.0, r.top + 29.0 - h / 2.0, w, h), alpha);
+                    }
+                    let name = f.file_name().unwrap_or(f.as_os_str()).to_string_lossy();
+                    p.line(&name, 11.0, 400, Align::Center, rect(r.left + 3.0, r.top + 55.0, FILE - 6.0, 18.0), ink)?;
+                    if on || off {
+                        let c = rect(r.right - 21.0, r.top + 1.0, 20.0, 20.0);
+                        p.pill(c, 10.0, faded(skin.raised, alpha))?;
+                        p.glyph('\u{E711}', 8.0, c, if off { faded(skin.bad, alpha) } else { ink })?;
+                    }
+                }
+                Press::All(w) => {
+                    p.pill(r, 14.0, faded(skin.mark(if on { 0.16 } else { 0.09 }), alpha))?;
+                    let n = shelf::list().len();
+                    let text = match w {
+                        Whole::Drag if n == 1 => "Drag it".into(),
+                        Whole::Drag => format!("Drag all {n}"),
+                        Whole::Copy => "Copy".into(),
+                        Whole::Phone => "To phone".into(),
+                        Whole::Clear => "Clear".into(),
+                    };
+                    p.line(&text, 12.0, 600, Align::Center, r, ink)?;
+                }
                 Press::Copy(id) => {
                     if on {
                         p.pill(r, 9.0, faded(skin.mark(0.08), alpha))?;
@@ -718,6 +847,13 @@ impl Island {
             Tab::Tasks if tasks.len() > ROWS => p.line(&format!("{} more", tasks.len() - ROWS), 11.0, 400, Align::Left, rect(x + 6.0, y + PAGE - 12.0 - 2.0, 80.0, 14.0), dim)?,
             Tab::Copied if !clips::on() => empty("Clipboard history is off", "Turn it on in the settings under Clipboard")?,
             Tab::Copied if clips::list("").is_empty() => empty("Nothing copied yet", "Copy something, then click it here to use it again")?,
+            Tab::Shelf if self.catch => {
+                let r = rect(x, y + 2.0, wide, PAGE - 14.0);
+                p.pill(r, 14.0, faded(skin.raised, alpha))?;
+                p.outline(r, 14.0, 1.5, faded(skin.accent, alpha))?;
+                empty("Let go to keep it here", "Drag it out again where you need it")?
+            }
+            Tab::Shelf if shelf::list().is_empty() => empty("Nothing on the shelf", "Drag files to the top of the screen and drop them here")?,
             _ => {}
         }
         Ok(())
@@ -758,7 +894,12 @@ impl Island {
             // Nothing sticks out while the pill changes size.
             p.dc.PushAxisAlignedClip(&r, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE);
         }
-        let small = (1.0 - self.open.at.max(self.ring.at).max(self.tell.at) * 2.5).min(1.0);
+        let small = (1.0 - self.open.at.max(self.ring.at).max(self.tell.at).max(self.carry.at) * 2.5).min(1.0);
+        let carry = (self.carry.at - self.open.at.max(self.ring.at) * 2.0).min(1.0);
+        if carry > 0.0 {
+            p.glyph('\u{E7B8}', 20.0, rect(x + 22.0, y, 24.0, h), faded(skin.accent, carry))?;
+            p.line("Drop it here for later", 14.0, 600, Align::Left, rect(x + 58.0, y, w - 70.0, h), faded(ink, carry))?;
+        }
         let loud = small.min((self.loud.at - 0.35) / 0.65);
         let small = small.min(1.0 - self.loud.at * 2.5);
         if loud > 0.0 {
@@ -910,6 +1051,8 @@ impl Island {
             live::Kind::Call => '\u{E717}',
             live::Kind::Download => '\u{E896}',
             live::Kind::Headset => '\u{E7F6}',
+            live::Kind::Work => '\u{E895}',
+            live::Kind::Net => '\u{F384}',
             live::Kind::Recording => {
                 let d = size * 0.72;
                 let round = rect((r.left + r.right - d) / 2.0, (r.top + r.bottom - d) / 2.0, d, d);
@@ -1020,6 +1163,20 @@ impl Island {
     }
 }
 
+fn open(what: String) {
+    crate::load::spawn(move || {
+        let _ = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) };
+        if let Err(e) = crate::apps::open(&what, "") {
+            log::warn!("island: {e:#}");
+        }
+    });
+}
+
+/// The tabs that are on.
+fn tabs() -> &'static [(Tab, char, &'static str)] {
+    if shelf::on() { &ALL_TABS } else { &ALL_TABS[..3] }
+}
+
 fn skin() -> theme::Skin {
     theme::skin(D2D1_COLOR_F { r: 0.0, g: 0.0, b: 0.0, a: 1.0 })
 }
@@ -1072,7 +1229,9 @@ fn run() -> Result<()> {
             region: Default::default(),
             tab: Tab::default(),
             live: Vec::new(), news: None, tell: Spring::new(0.0),
+            carry: Spring::new(0.0), catch: false, first: 0,
         };
+        shelf::accept(hwnd);
         let (mut look_at, mut last) = (Instant::now(), Instant::now());
         let mut visible = false;
         loop {
@@ -1093,10 +1252,10 @@ fn run() -> Result<()> {
                         std::thread::sleep(Duration::from_secs(2));
                     }
                 }
-                look_at = Instant::now() + LOOK;
+                look_at = Instant::now() + if i.carry.to > 0.0 { LOOK / 8 } else { LOOK };
             }
             i.aim();
-            let moving = ![i.w, i.h, i.shown, i.open, i.ring, i.tell, i.loud, i.level].iter().all(Spring::still);
+            let moving = ![i.w, i.h, i.shown, i.open, i.ring, i.tell, i.loud, i.level, i.carry].iter().all(Spring::still);
             let in_sight = i.shown.at > 0.0 || i.shown.to > 0.0;
             if in_sight != visible {
                 visible = in_sight;
@@ -1150,6 +1309,9 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
         match msg {
             WM_MOUSEMOVE => MOUSE.with_borrow_mut(|m| {
                 m.at = point();
+                if wp.0 & 1 != 0 && m.down.is_some_and(|d| (d.0 - m.at.0).abs().max((d.1 - m.at.1).abs()) > 5.0) {
+                    m.pulls = true;
+                }
                 if !m.over {
                     m.over = true;
                     let _ = TrackMouseEvent(&mut TRACKMOUSEEVENT {
@@ -1158,7 +1320,15 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
                 }
             }),
             WM_MOUSELEAVE => MOUSE.with_borrow_mut(|m| *m = Mouse { at: (-99.0, -99.0), ..Default::default() }),
-            WM_LBUTTONUP => MOUSE.with_borrow_mut(|m| m.clicked = Some(point())),
+            WM_LBUTTONDOWN => MOUSE.with_borrow_mut(|m| m.down = Some(point())),
+            WM_LBUTTONUP => MOUSE.with_borrow_mut(|m| (m.clicked, m.down) = (Some(point()), None)),
+            WM_MOUSEWHEEL => MOUSE.with_borrow_mut(|m| m.rolled += if (wp.0 >> 16) as i16 > 0 { 1 } else { -1 }),
+            WM_DROPFILES => {
+                let files = shelf::dropped(wp);
+                log::info!("island: {} files for the shelf", files.len());
+                shelf::add(files);
+                MOUSE.with_borrow_mut(|m| m.got = true);
+            }
             WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             _ => return DefWindowProcW(hwnd, msg, wp, lp),
         }
@@ -1221,7 +1391,7 @@ mod tests {
                     at_edge: 0,
                     region: Default::default(),
                     tab: Tab::default(),
-            live: Vec::new(), news: None, tell: Spring::new(0.0),
+            live: Vec::new(), news: None, tell: Spring::new(0.0), carry: Spring::new(0.0), catch: false, first: 0,
                 };
                 MOUSE.with_borrow_mut(|m| m.over = open);
                 i.shown.to = 1.0;
@@ -1266,7 +1436,7 @@ mod tests {
                 minute: (13, 45), dyed: 0, loud: Spring::new(0.0), level: Spring::new(0.0), loud_at: None,
                 sound: Sound { level: 40, quiet: false, mic_off: false, news: 0, about: About::Speakers },
                 reading: None, around: None, game: false, free: true, at_edge: 0, region: Default::default(), tab: Tab::Today,
-                tell: Spring::new(news.is_some() as u8 as f32), live, news,
+                tell: Spring::new(news.is_some() as u8 as f32), live, news, carry: Spring::new(0.0), catch: false, first: 0,
             };
             MOUSE.with_borrow_mut(|m| m.over = open);
             i.shown.to = 1.0;
@@ -1338,7 +1508,7 @@ mod tests {
                 h: Spring::new(0.0), shown: Spring::new(1.0), open: Spring::new(open as u8 as f32), levels: [0.4, 0.9, 0.6, 0.75, 0.3],
                 loud: Spring::new(loud as u8 as f32), level: Spring::new(if sound.quiet { 0.0 } else { sound.level as f32 / 100.0 }), loud_at: None,
                 sound, reading: Some(reading.clone()), track: with.then(|| song.clone()), peek: None, verse: None, minute: (21, 47), around: None, dyed: 0, timer: None, over: None, ring: Spring::new(0.0),
-                game: false, free: true, at_edge: 0, region: Default::default(), tab: [Tab::Today, Tab::Tasks, Tab::Copied][n % 3], live: Vec::new(), news: None, tell: Spring::new(0.0),
+                game: false, free: true, at_edge: 0, region: Default::default(), tab: [Tab::Today, Tab::Tasks, Tab::Copied][n % 3], live: Vec::new(), news: None, tell: Spring::new(0.0), carry: Spring::new(0.0), catch: false, first: 0,
             };
             MOUSE.with_borrow_mut(|m| m.over = open);
             i.aim();
@@ -1354,20 +1524,26 @@ mod tests {
         sheet.save(dir.join("island.png")).unwrap();
         // Large ones, with something on every page.
         clips::examples();
+        shelf::configure(true);
+        shelf::add(["Cargo.toml", "README.md", "ui", "assets", "LICENSE", "src"].iter().map(|f| std::path::absolute(f).unwrap()).collect());
+        for f in shelf::list() {
+            shelf::picture(&f);
+        }
+        std::thread::sleep(Duration::from_millis(1500));
         for (text, done) in [("Record the clips", false), ("Back up the world", false), ("Order a new mouse", false), ("Update the drivers", true)].into_iter().rev() {
             todo::add(text);
             if done {
                 todo::tick(0);
             }
         }
-        for (name, open, tab) in [("today", true, Tab::Today), ("tasks", true, Tab::Tasks), ("copied", true, Tab::Copied), ("pill", false, Tab::Today)] {
+        for (name, open, tab) in [("today", true, Tab::Today), ("tasks", true, Tab::Tasks), ("copied", true, Tab::Copied), ("shelf", true, Tab::Shelf), ("pill", false, Tab::Today)] {
             let canvas = Canvas::bare(d3d.clone(), ((W * 3.0) as u32, (H * 3.0) as u32), 3.0).unwrap();
             let mut p = Paint { canvas, cover: None };
             let mut i = Island {
                 hwnd: HWND::default(), paint: None, area: Rect::default(), config: config::Island::default(), w: Spring::new(0.0), h: Spring::new(0.0),
                 shown: Spring::new(1.0), open: Spring::new(open as u8 as f32), levels: [0.4, 0.9, 0.6, 0.75, 0.3], loud: Spring::new(0.0), level: Spring::new(0.0),
                 loud_at: None, sound: usual, reading: Some(reading.clone()), track: Some(song.clone()), peek: None, verse: None, minute: (21, 47), around: None, dyed: 0,
-                timer: None, over: None, ring: Spring::new(0.0), game: false, free: true, at_edge: 0, region: Default::default(), tab, live: Vec::new(), news: None, tell: Spring::new(0.0),
+                timer: None, over: None, ring: Spring::new(0.0), game: false, free: true, at_edge: 0, region: Default::default(), tab, live: Vec::new(), news: None, tell: Spring::new(0.0), carry: Spring::new(0.0), catch: false, first: 0,
             };
             MOUSE.with_borrow_mut(|m| *m = Mouse { over: open, at: (-9.0, -9.0), ..Default::default() });
             i.aim();

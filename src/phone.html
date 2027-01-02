@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>RustPaper</title>
+<style>
+:root{color-scheme:light dark;--bg:#f4f4f2;--card:#fff;--ink:#1b1b1a;--soft:#6a6a66;--line:#1b1b1a1a;--go:#1b1b1a;--on:#f4f4f2}
+@media(prefers-color-scheme:dark){:root{--bg:#131314;--card:#1e1e20;--ink:#ececea;--soft:#9b9b97;--line:#ececea1a;--go:#ececea;--on:#131314}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:400 16px/1.4 system-ui,sans-serif;padding:24px 16px max(24px,env(safe-area-inset-bottom));max-width:560px;margin:auto}
+h1{font-size:22px;font-weight:600;margin:0 0 16px}
+h2{font-size:16px;font-weight:600;margin:32px 0 8px}
+p{color:var(--soft);font-size:14px;margin:0 0 16px}
+ul{list-style:none;margin:0;padding:0;background:var(--card);border-radius:14px;overflow:hidden}
+li+li{border-top:1px solid var(--line)}
+li>*{display:flex;gap:12px;align-items:center;min-height:56px;padding:8px 16px;color:inherit;text-decoration:none}
+.n{flex:1;min-width:0;overflow-wrap:anywhere}
+.s{color:var(--soft);font-size:14px;font-variant-numeric:tabular-nums;white-space:nowrap}
+button,label{display:flex;align-items:center;justify-content:center;width:100%;min-height:50px;border:0;border-radius:12px;background:var(--go);color:var(--on);font:600 16px system-ui,sans-serif;cursor:pointer;margin-top:12px}
+label:focus-within,button:focus-visible,a:focus-visible{outline:2px solid var(--soft);outline-offset:2px}
+input{position:absolute;opacity:0;width:1px;height:1px}
+#up{margin-top:12px}
+#up:empty{display:none}
+[hidden]{display:none}
+</style>
+<div id="get" hidden>
+<h1>From your PC</h1>
+<ul id="files"></ul>
+<button id="all" hidden>Save all</button>
+</div>
+<h2>Send to your PC</h2>
+<p>Files land in the Downloads folder</p>
+<label>Choose files<input id="pick" type="file" multiple></label>
+<ul id="up"></ul>
+<script>
+const files=/*FILES*/[];
+const size=b=>b<1024?b+' B':b<1048576?(b/1024).toFixed(0)+' KB':b<1073741824?(b/1048576).toFixed(1)+' MB':(b/1073741824).toFixed(2)+' GB';
+const row=(tag,name,about)=>{const l=document.createElement('li'),a=document.createElement(tag),n=document.createElement('span'),s=document.createElement('span');n.className='n';s.className='s';n.textContent=name;s.textContent=about;a.append(n,s);l.append(a);return[l,a,s]};
+const links=files.map(([name,b],i)=>{const[l,a]=row('a',name,size(b));a.href='f/'+i;a.download=name;document.getElementById('files').append(l);return a});
+document.getElementById('get').hidden=!files.length;
+const all=document.getElementById('all');all.hidden=files.length<2;
+all.onclick=async()=>{for(const a of links){a.click();await new Promise(r=>setTimeout(r,700))}};
+const pick=document.getElementById('pick');
+pick.onchange=async()=>{for(const f of [...pick.files]){const[l,,s]=row('div',f.name,'0%');document.getElementById('up').append(l);
+await new Promise(done=>{const x=new XMLHttpRequest;x.open('PUT','up?'+encodeURIComponent(f.name));x.upload.onprogress=e=>s.textContent=Math.round(e.loaded/e.total*100)+'%';x.onload=()=>{s.textContent=x.status==200?'On your PC':'Did not work';done()};x.onerror=()=>{s.textContent='Did not work';done()};x.send(f)})}pick.value=''};
+</script>
+</html>

@@ -97,9 +97,9 @@ impl Peek {
         self.cards.get(i).map(|c| c.window)
     }
 
-    /// Show windows of a program, with the middle at `x` and the lower edge at
-    /// `bottom`, on a screen this `wide`.
-    pub fn show(&mut self, of: &str, windows: &[isize], (x, bottom): (f32, f32), wide: f32, on: HWND, layer: &Layer) -> Result<()> {
+    /// Show windows of a program where `put` wants something that large, at most
+    /// this `wide`.
+    pub fn show(&mut self, of: &str, windows: &[isize], put: impl Fn(f32, f32) -> D2D_RECT_F, wide: f32, on: HWND, layer: &Layer) -> Result<()> {
         self.clear();
         // In the order they were opened, or they would swap places at each click.
         let mut windows = windows.to_vec();
@@ -109,7 +109,7 @@ impl Peek {
         let (sizes, tall) = sizes(&shapes, wide - 16.0);
         let all = sizes.iter().sum::<f32>() + 2.0 * EDGE;
         let high = tall + NAME + 2.0 * EDGE + PAD;
-        self.place = rect((x - all / 2.0).clamp(8.0, (wide - all - 8.0).max(8.0)), bottom - high, all, high);
+        self.place = put(all, high);
         let (k, dev) = (layer.canvas.scale, &layer.dev);
         let make3: IDCompositionDevice3 = dev.cast()?;
         let dwm = Dwm::get()?;

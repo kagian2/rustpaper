@@ -1,4 +1,4 @@
-# Colors by others
+# Work by others
 
 Some themes of RustPaper use the colors of these projects. RustPaper is not part of them, and they do not endorse it. Each is under the MIT License, whose text is below.
 
@@ -29,6 +29,11 @@ Some themes of RustPaper use the colors of these projects. RustPaper is not part
 
 The look for Discord loads **Midnight**, <https://github.com/refact0r/midnight-discord>, from its author's page and only sets its options. It is under the MIT License too, whose text is below.
 Copyright (c) 2025 refact0r
+
+## Codes for the phone
+
+The code that a phone scans is made with **QR Code generator**, <https://www.nayuki.io/page/qr-code-generator-library>, under the MIT License, whose text is below.
+Copyright (c) Project Nayuki
 
 ## Our own
 

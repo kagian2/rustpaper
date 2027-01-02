@@ -267,7 +267,7 @@ fn tex_desc(w: u32, h: u32, format: DXGI_FORMAT, bind: D3D11_BIND_FLAG) -> D3D11
     }
 }
 
-fn compile(src: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
+pub fn compile(src: &str, entry: PCSTR, target: PCSTR) -> Result<Vec<u8>> {
     unsafe {
         let blob = |b: &ID3DBlob| {
             std::slice::from_raw_parts(b.GetBufferPointer() as *const u8, b.GetBufferSize()).to_vec()

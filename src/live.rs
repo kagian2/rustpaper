@@ -37,6 +37,10 @@ pub enum Kind {
     Recording,
     Download,
     Headset,
+    /// Something RustPaper does for the user.
+    Work,
+    /// The way to the internet.
+    Net,
 }
 
 /// Something that goes on.
@@ -91,7 +95,42 @@ pub fn configure(on: bool) {
 }
 
 pub fn now() -> Vec<Item> {
-    NOW.lock().unwrap().clone()
+    let mut all = NOW.lock().unwrap().clone();
+    all.extend(WORK.lock().unwrap().iter().map(|w| w.1.clone()));
+    all
+}
+
+/// What we are doing ourselves. It shows whether the rest is on or not.
+static WORK: Mutex<Vec<(u32, Item)>> = Mutex::new(Vec::new());
+
+/// Something that takes a while, in the island for as long as this lives.
+pub struct Work(u32);
+
+impl Work {
+    pub fn new(name: impl Into<String>, about: impl Into<String>) -> Self {
+        Self::of(Kind::Work, name, about)
+    }
+
+    pub fn of(kind: Kind, name: impl Into<String>, about: impl Into<String>) -> Self {
+        static LAST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let id = LAST.fetch_add(1, SeqCst);
+        WORK.lock().unwrap().push((id, Item { kind, name: name.into(), about: about.into(), part: None, open: String::new() }));
+        island::poke();
+        Self(id)
+    }
+
+    pub fn at(&self, about: impl Into<String>, part: Option<f32>) {
+        if let Some(w) = WORK.lock().unwrap().iter_mut().find(|w| w.0 == self.0) {
+            (w.1.about, w.1.part) = (about.into(), part);
+        }
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        WORK.lock().unwrap().retain(|w| w.0 != self.0);
+        island::poke();
+    }
 }
 
 pub fn news() -> Option<News> {
@@ -103,18 +142,28 @@ pub fn hush() {
     *NEWS.lock().unwrap() = None;
 }
 
-fn tell(kind: Kind, title: impl Into<String>, about: impl Into<String>, part: Option<f32>) {
+pub fn tell(kind: Kind, title: impl Into<String>, about: impl Into<String>, part: Option<f32>) {
     *NEWS.lock().unwrap() = Some(News { kind, title: title.into(), about: about.into(), part, at: Instant::now() });
     island::poke();
 }
 
 /// `4:31`, or with hours.
-fn long(d: Duration) -> String {
+pub fn long(d: Duration) -> String {
     let s = d.as_secs();
     if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) }
 }
 
 // ---- Downloads
+
+/// The folder for them.
+pub fn downloads() -> Result<PathBuf> {
+    unsafe {
+        let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None)?;
+        let s = p.to_string()?;
+        CoTaskMemFree(Some(p.0 as _));
+        Ok(s.into())
+    }
+}
 
 /// One that is on its way, by its unfinished file.
 struct Load {
@@ -423,15 +472,7 @@ fn bell(folder: &Path, what: FILE_NOTIFY_CHANGE) -> Option<HANDLE> {
 
 fn run() {
     let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
-    let known = || -> Result<PathBuf> {
-        unsafe {
-            let p = SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None)?;
-            let s = p.to_string()?;
-            CoTaskMemFree(Some(p.0 as _));
-            Ok(s.into())
-        }
-    };
-    let mut loads = Downloads { folder: known().unwrap_or_default(), all: HashMap::new() };
+    let mut loads = Downloads { folder: downloads().unwrap_or_default(), all: HashMap::new() };
     let mut steam = Steam::default();
     let folders = games::steam_folders();
     let obs_logs = std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join(r"obs-studio\logs")).filter(|p| p.is_dir());

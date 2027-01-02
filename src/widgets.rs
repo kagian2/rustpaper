@@ -30,16 +30,18 @@ use windows_core::Interface;
 use windows_numerics::{Matrix3x2, Vector2};
 
 use crate::{
-    audio,
-    config::{self, Widget},
+    audio, colors,
+    config::{self, Face, Widget},
+    faces,
     geom::{Rect, visible_fraction},
     hours,
-    island::{DAYS, MONTHS, Paint, Spring, clock_text},
+    island::{DAYS, Paint, Spring},
     lyrics::{self, Verse},
     media::{self, Track},
     paint::{self, Align, Canvas, WHITE, faded, rect},
     platform::{Monitor, desktop::Desktop},
     sensors::{self, Reading},
+
 };
 
 /// Room for the shadow around each, in units of 1/96 inch.
@@ -51,7 +53,7 @@ const ANSWER: Duration = Duration::from_millis(1500);
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Kind {
-    Clock,
+    Clock(Face),
     Bars,
     Stats,
     Song,
@@ -63,7 +65,7 @@ impl Kind {
     /// Without the edge.
     fn size(self) -> (f32, f32) {
         match self {
-            Self::Clock => (340.0, 178.0),
+            Self::Clock(f) => faces::size(f),
             Self::Bars => (636.0, 120.0),
             Self::Stats => (232.0, 226.0),
             Self::Song => (380.0, 88.0),
@@ -95,6 +97,7 @@ struct Spot {
     at: Rect,
     scale: f32,
     seen: bool,
+    ink: D2D1_COLOR_F,
 }
 
 #[derive(Clone, Default, PartialEq)]
@@ -103,9 +106,8 @@ struct Plan {
     spots: Vec<Spot>,
     /// A game runs: not even the last picture stays, as it would be wrong soon.
     game: bool,
-    hours24: bool,
-    /// Hour, minute and day, for the clock.
-    now: (u16, u16, u16),
+    /// For the clock.
+    now: faces::Now,
 }
 
 static CONFIG: Mutex<Option<(config::Widgets, bool)>> = Mutex::new(None);
@@ -128,8 +130,9 @@ pub fn poke() {
 }
 
 fn each(c: &config::Widgets) -> Vec<(Kind, usize, &Widget)> {
-    let named = [("clock", Kind::Clock, &c.clock), ("bars", Kind::Bars, &c.bars), ("stats", Kind::Stats, &c.stats), ("song", Kind::Song, &c.song), ("games", Kind::Games, &c.games), ("lyrics", Kind::Lyrics, &c.lyrics)];
-    let more = c.more.iter().enumerate().filter_map(|(i, m)| Some((named.iter().find(|n| n.0 == m.what)?.1, i + 1, &m.at)));
+    let named = [("clock", Kind::Clock(c.clock.face), &c.clock), ("bars", Kind::Bars, &c.bars), ("stats", Kind::Stats, &c.stats), ("song", Kind::Song, &c.song), ("games", Kind::Games, &c.games), ("lyrics", Kind::Lyrics, &c.lyrics)];
+    let kind = |m: &config::More| if m.what == "clock" { Some(Kind::Clock(m.at.face)) } else { named.iter().find(|n| n.0 == m.what).map(|n| n.1) };
+    let more = c.more.iter().enumerate().filter_map(|(i, m)| Some((kind(m)?, i + 1, &m.at)));
     named.iter().map(|n| (n.1, 0, n.2)).chain(more).collect()
 }
 
@@ -158,7 +161,8 @@ fn spots(c: &config::Widgets, monitors: &[Monitor], covers: &[Rect], away: bool,
         let edge = (EDGE * scale) as i32;
         let inner = Rect::new(at.l + edge, at.t + edge, at.r - edge, at.b - edge);
         let seen = !away && visible_fraction(inner, covers) > 0.01;
-        Some(Spot { kind, copy, at, scale, seen })
+        let ink = colors::parse(&w.color).map_or(WHITE, |[r, g, b]| D2D1_COLOR_F { r: r as f32 / 255.0, g: g as f32 / 255.0, b: b as f32 / 255.0, a: 1.0 });
+        Some(Spot { kind, copy, at, scale, seen, ink })
     })
     .collect()
 }
@@ -172,9 +176,8 @@ pub fn look(desktop: Option<Desktop>, monitors: &[Monitor], covers: &[Rect], awa
     if new.spots.is_empty() && plan.spots.is_empty() {
         return;
     }
-    if new.spots.iter().any(|s| s.kind == Kind::Clock) {
-        let t = unsafe { GetLocalTime() };
-        (new.hours24, new.now) = (hours24, (t.wHour, t.wMinute, t.wDay));
+    if new.spots.iter().any(|s| matches!(s.kind, Kind::Clock(_))) {
+        new.now = now(hours24);
     }
     // A piece of the desktop behind a window that is being dragged can wait.
     if crate::platform::moving() {
@@ -195,6 +198,11 @@ pub fn look(desktop: Option<Desktop>, monitors: &[Monitor], covers: &[Rect], awa
     static START: Once = Once::new();
     START.call_once(|| crate::platform::keep("widgets", run, || THREAD.store(0, SeqCst)));
     poke();
+}
+
+fn now(hours24: bool) -> faces::Now {
+    let t = unsafe { GetLocalTime() };
+    faces::Now { hour: t.wHour, minute: t.wMinute, weekday: t.wDayOfWeek, day: t.wDay, month: t.wMonth, year: t.wYear, hours24 }
 }
 
 struct Shown {
@@ -224,8 +232,7 @@ impl Drop for Shown {
 /// What they have to show.
 #[derive(Default)]
 struct Facts {
-    time: String,
-    date: String,
+    now: faces::Now,
     reading: Option<Reading>,
     track: Option<Track>,
     levels: Vec<f32>,
@@ -279,13 +286,13 @@ impl Shown {
             Kind::Song => facts.track.is_some(),
             Kind::Bars => facts.levels.iter().any(|l| *l > 0.0),
             Kind::Stats => facts.reading.is_some(),
-            Kind::Clock | Kind::Games => true,
+            Kind::Clock(_) | Kind::Games => true,
             Kind::Lyrics => facts.track.as_ref().is_some_and(|t| t.playing) && facts.verse.is_some(),
         };
         self.there.to = there as u8 as f32;
         self.there.step(seconds);
         let what = match self.spot.kind {
-            Kind::Clock => format!("{} {}", facts.time, facts.date),
+            Kind::Clock(_) => format!("{:?} {:?}", facts.now, self.spot.ink),
             Kind::Stats => format!("{:?}", rows(facts.reading.as_ref())),
             Kind::Song => format!("{:?}", facts.track.as_ref().map(|t| (&t.title, &t.artist, t.playing, t.cover_id))),
             Kind::Bars => String::new(),
@@ -302,7 +309,7 @@ impl Shown {
             self.paint.load_cover(facts.track.as_ref())?;
         }
         let p = &self.paint;
-        p.frame(|| contents(p, self.spot.kind, facts, self.there.at))?;
+        p.frame(|| contents(p, &self.spot, facts, self.there.at))?;
         // Not before the last step is drawn is it as it should be.
         self.drawn = (!moves).then_some(what);
         Ok(moves || self.drawn.is_none())
@@ -367,7 +374,8 @@ fn rows(r: Option<&Reading>) -> Vec<(&'static str, String, Option<f32>)> {
     out
 }
 
-fn contents(p: &Paint, kind: Kind, f: &Facts, there: f32) -> Result<()> {
+fn contents(p: &Paint, spot: &Spot, f: &Facts, there: f32) -> Result<()> {
+    let kind = spot.kind;
     let alpha = there.clamp(0.0, 1.0);
     if alpha == 0.0 {
         return Ok(());
@@ -380,11 +388,8 @@ fn contents(p: &Paint, kind: Kind, f: &Facts, there: f32) -> Result<()> {
     if kind == Kind::Song {
         lifted(p, alpha, (1, 1), || p.draw_cover(x, y, h, 14.0, 1.0, WHITE))?;
     }
-    lifted(p, alpha, if kind == Kind::Clock { LARGE } else { SMALL }, || match kind {
-        Kind::Clock => {
-            p.line(&f.time, 128.0, 500, Align::Center, rect(x, y, w, 136.0), WHITE)?;
-            p.line(&f.date, 23.0, 500, Align::Center, rect(x, y + 142.0, w, 32.0), WHITE)
-        }
+    lifted(p, alpha, if matches!(kind, Kind::Clock(_)) { LARGE } else { SMALL }, || match kind {
+        Kind::Clock(face) => faces::draw(p, face, &f.now, (x, y), spot.ink),
         Kind::Stats => {
             let mut y = y;
             for (name, value, full) in rows(f.reading.as_ref()) {
@@ -500,11 +505,7 @@ fn run() -> Result<()> {
             let listens = seen(Kind::Song) || seen(Kind::Bars) || seen(Kind::Lyrics) && lyrics::on();
             media::watch(media::WIDGETS, listens);
             let mut wait = u32::MAX;
-            if seen(Kind::Clock) {
-                let t = GetLocalTime();
-                facts.time = clock_text(t.wHour, t.wMinute, plan.hours24);
-                facts.date = format!("{}, {} {}", DAYS[t.wDayOfWeek as usize % 7], t.wDay, MONTHS[(t.wMonth as usize + 11) % 12]);
-            }
+            facts.now = plan.now;
             if seen(Kind::Stats) {
                 let new = sensors::now();
                 wait = wait.min(if new.is_some() { 1000 } else { 350 });
@@ -603,6 +604,48 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    const NOW: faces::Now = faces::Now { hour: 21, minute: 47, weekday: 3, day: 24, month: 9, year: 2027, hours24: true };
+    const FACES: [Face; 13] = [
+        Face::Large, Face::Thin, Face::Stacked, Face::Weekday, Face::Words, Face::Line, Face::Serif, Face::Flip, Face::Hands, Face::Ring, Face::Dots,
+        Face::Segments, Face::Terminal,
+    ];
+
+    /// Every clock on one sheet into `RP_SHOTS`, on a wallpaper from `RP_WALL`.
+    #[test]
+    #[ignore]
+    fn picture_of_the_clocks() {
+        let dir = PathBuf::from(std::env::var("RP_SHOTS").unwrap());
+        let d3d = paint::device().unwrap();
+        for (name, now) in [("24", NOW), ("12", faces::Now { hours24: false, hour: 22, minute: 58, weekday: 3, day: 30, ..NOW })] {
+            let mut sheet = match std::env::var("RP_WALL") {
+                Ok(w) => image::open(w).unwrap().resize_to_fill(2400, 1700, image::imageops::FilterType::Triangle).into_rgba8(),
+                _ => image::RgbaImage::from_pixel(2400, 1700, image::Rgba([70, 90, 120, 255])),
+            };
+            let (mut x, mut y, mut row) = (0, 0, 0);
+            for f in FACES {
+                let (w, h) = faces::size(f);
+                let (w, h) = ((w + 2.0 * EDGE) as u32, (h + 2.0 * EDGE) as u32);
+                let mut p = Paint { canvas: Canvas::bare(d3d.clone(), (w, h), 1.0).unwrap(), cover: None };
+                p.load_cover(None).unwrap();
+                let spot = Spot { kind: Kind::Clock(f), copy: 0, at: Rect::default(), scale: 1.0, seen: true, ink: WHITE };
+                if x + w > 2400 {
+                    (x, y, row) = (0, y + row, 0);
+                }
+                let back = image::imageops::crop_imm(&sheet, x, y, w, h).to_image();
+                let px: Vec<u8> = back.pixels().flat_map(|p| [p[2], p[1], p[0], 255]).collect();
+                let back = p.bitmap(&px, w, h).unwrap();
+                p.frame(|| {
+                    p.show(&back, rect(0.0, 0.0, w as f32, h as f32), 1.0);
+                    contents(&p, &spot, &Facts { now, ..Default::default() }, 1.0)
+                })
+                .unwrap();
+                image::imageops::overlay(&mut sheet, &p.snapshot().unwrap(), x as i64, y as i64);
+                (x, row) = (x + w, row.max(h));
+            }
+            sheet.save(dir.join(format!("clocks_{name}.png"))).unwrap();
+        }
+    }
+
     fn monitors() -> Vec<Monitor> {
         let m = |id: &str, l, primary| Monitor { id: id.into(), rect: Rect::new(l, 0, l + 1920, 1080), primary };
         vec![m("a", -1920, false), m("b", 0, true)]
@@ -622,7 +665,7 @@ mod tests {
         let more = |what: &str, monitor: &str| config::More { what: what.into(), at: Widget { on: true, monitor: monitor.into(), ..Default::default() } };
         c.more = vec![more("song", "a"), more("song", "gone"), more("odd", "a")];
         let all = spots(&c, &monitors(), &[], false, |_| 1.0);
-        assert_eq!(all.iter().map(|s| (s.kind, s.copy)).collect::<Vec<_>>(), [(Kind::Clock, 0), (Kind::Song, 0), (Kind::Song, 1)]);
+        assert_eq!(all.iter().map(|s| (s.kind, s.copy)).collect::<Vec<_>>(), [(Kind::Clock(Face::Large), 0), (Kind::Song, 0), (Kind::Song, 1)]);
         assert_eq!((all[2].at.l + all[2].at.r) / 2, -960);
     }
 
@@ -680,7 +723,7 @@ mod tests {
         let photos = photos.split(';').filter(|p| !p.is_empty()).map(|p| image::open(p).unwrap().resize_to_fill(1920, 1080, image::imageops::FilterType::Triangle).into_rgba8());
         let plain = [255, 0].map(|v| image::RgbaImage::from_pixel(1920, 1080, image::Rgba([v, v, v, 255])));
         let facts = Facts {
-            time: "21:47".into(), date: "Wednesday, 24 September".into(), reading: Some(reading()), track: Some(song()),
+            now: NOW, reading: Some(reading()), track: Some(song()),
             levels: (0..64).map(|i| (0.45 + 0.4 * (i as f32 * 0.7).sin() * (i as f32 * 0.23).cos()) * (1.0 - i as f32 / 90.0)).collect(),
             week: hours::Week { days: [3000, 7200, 0, 5400, 1200, 0, 0], today: 4, top: vec![("Tin Robots 2".into(), 9000), ("The Long Road to the Lighthouse".into(), 4000), ("Fern".into(), 900)] },
             verse: Some(Verse { n: 3, line: "This is the line that is sung right now".into(), next: "And this one comes after it".into(), left: 2.0 }),
@@ -708,7 +751,7 @@ mod tests {
                 let back = p.bitmap(&px, w, h).unwrap();
                 p.frame(|| {
                     p.show(&back, rect(0.0, 0.0, w as f32, h as f32), 1.0);
-                    contents(&p, spot.kind, &facts, 1.0)
+                    contents(&p, &spot, &facts, 1.0)
                 })
                 .unwrap();
                 image::imageops::overlay(&mut whole, &p.snapshot().unwrap(), l as i64, t as i64);
@@ -723,9 +766,9 @@ mod tests {
     fn cost_of_a_picture() {
         let d3d = paint::device().unwrap();
         let facts = Facts {
-            time: "21:47".into(), date: "Wednesday, 24 September".into(), reading: Some(reading()), track: Some(song()), levels: vec![0.6; 64], ..Default::default()
+            now: NOW, reading: Some(reading()), track: Some(song()), levels: vec![0.6; 64], ..Default::default()
         };
-        for kind in [Kind::Clock, Kind::Bars, Kind::Stats, Kind::Song] {
+        for kind in [Kind::Clock(Face::Large), Kind::Bars, Kind::Stats, Kind::Song] {
             let (w, h) = kind.size();
             let size = (((w + 2.0 * EDGE) * 2.0) as u32, ((h + 2.0 * EDGE) * 2.0) as u32);
             let mut p = Paint { canvas: Canvas::bare(d3d.clone(), size, 2.0).unwrap(), cover: None };
@@ -734,7 +777,7 @@ mod tests {
             for _ in 0..100 {
                 std::thread::sleep(BEAT);
                 let began = Instant::now();
-                p.frame(|| contents(&p, kind, &facts, 1.0)).unwrap();
+                p.frame(|| contents(&p, &Spot { kind, copy: 0, at: Rect::default(), scale: 2.0, seen: true, ink: WHITE }, &facts, 1.0)).unwrap();
                 took += began.elapsed();
             }
             println!("{kind:?}: {:?}", took / 100);
@@ -777,7 +820,7 @@ mod tests {
             let _ = ShowWindow(wall, SW_SHOWNA);
             let _ = ShowWindow(frame, SW_SHOWNA);
             let tools = Tools::new().unwrap();
-            let spot = Spot { kind: Kind::Clock, copy: 0, at: Rect::new(x + 40, y + 20, x + 620, y + 258), scale: 1.0, seen: true };
+            let spot = Spot { kind: Kind::Clock(Face::Large), copy: 0, at: Rect::new(x + 40, y + 20, x + 620, y + 258), scale: 1.0, seen: true, ink: WHITE };
             let mut shown = Shown::new(&tools, &desktop, spot).unwrap();
             let _ = ShowWindow(shown.hwnd, SW_SHOWNA);
             assert!(desktop.holds(shown.hwnd));
@@ -786,7 +829,7 @@ mod tests {
             desktop.raise_widget(shown.hwnd).unwrap();
             assert!(desktop.holds(shown.hwnd));
             DestroyWindow(later).unwrap();
-            let facts = Facts { time: "21:47".into(), date: "Wednesday, 24 September".into(), ..Default::default() };
+            let facts = Facts { now: NOW, ..Default::default() };
             for i in 0..60 {
                 let audio = audio::SILENCE;
                 shader.frame(&gpu, &crate::render::Frame { time: i as f64 / 30.0, fps: 30, cursor: None, audio: &audio, drift: Default::default(), taps: Default::default() }).unwrap();

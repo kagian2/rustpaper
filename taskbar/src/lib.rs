@@ -12,6 +12,7 @@ mod bar;
 mod files;
 mod pane;
 mod lift;
+mod sizes;
 mod skin;
 mod xaml;
 

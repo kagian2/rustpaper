@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{
         Mutex,
-        atomic::{AtomicBool, Ordering::SeqCst},
+        atomic::{AtomicBool, AtomicU8, Ordering::SeqCst},
     },
     time::{Duration, Instant},
 };
@@ -18,13 +18,14 @@ use windows::Win32::{
 };
 use windows_core::{HSTRING, PCWSTR, w};
 
-use crate::{again, clips, config, here, icons, menu, platform, preview, tap, toast};
+use crate::{again, clips, config, files, focus, here, icons, index, menu, net, platform, preview, seek, sizes, sorter, tap, toast};
 
 static CAPS: AtomicBool = AtomicBool::new(false);
 
 static PEEK: AtomicBool = AtomicBool::new(false);
 static PASTE_FILE: AtomicBool = AtomicBool::new(false);
 static AGAIN: AtomicBool = AtomicBool::new(false);
+static FIND: AtomicBool = AtomicBool::new(false);
 
 pub fn configure(c: &config::Handy) {
     CAPS.store(c.caps, SeqCst);
@@ -32,12 +33,62 @@ pub fn configure(c: &config::Handy) {
     PASTE_FILE.store(c.paste, SeqCst);
     AGAIN.store(c.again, SeqCst);
     again::configure(c.again);
+    FIND.store(c.find, SeqCst);
+    index::configure(c.sizes || c.find);
+    sizes::configure(c.sizes);
+    files::MORE.store(c.more, SeqCst);
+    net::configure(c.net);
+    sorter::configure(c.sort);
+    focus::configure(c.stay, c.kill);
     follow(c.follow);
+    if FETCH.swap(c.fetch as u8, SeqCst) != c.fetch as u8 {
+        offer_fetch(c.fetch);
+    }
+}
+
+static FETCH: AtomicU8 = AtomicU8::new(2);
+
+/// In a folder of Windows' own where terminals look for programs, so nothing
+/// has to be changed for them.
+fn fetch_place() -> Result<PathBuf> {
+    Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").context("no folder")?).join(r"Microsoft\WindowsApps").join(crate::admin::FETCH))
+}
+
+/// Put the command there or take it away, if that is not done yet.
+fn offer_fetch(on: bool) {
+    crate::load::spawn(move || {
+        let go = || -> Result<()> {
+            let (from, to) = (std::env::current_exe()?.with_file_name(crate::admin::FETCH), fetch_place()?);
+            let done = if on { !from.is_file() || std::fs::read(&from).ok() == std::fs::read(&to).ok() } else { !to.exists() };
+            if done {
+                return Ok(());
+            }
+            if !crate::admin::on() {
+                return put_fetch(on);
+            }
+            // That folder belongs to the user, so it is done with their rights.
+            unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
+            crate::admin::start_normal(&std::env::current_exe()?.to_string_lossy(), if on { "fetch on" } else { "fetch off" }, "", "open")
+        };
+        if let Err(e) = go() {
+            log::warn!("rustfetch: {e:#}");
+        }
+    });
+}
+
+pub fn put_fetch(on: bool) -> Result<()> {
+    let to = fetch_place()?;
+    if on {
+        std::fs::copy(std::env::current_exe()?.with_file_name(crate::admin::FETCH), to)?;
+    } else if to.exists() {
+        std::fs::remove_file(to)?;
+    }
+    Ok(())
 }
 
 /// Whether any key means something in a list of files.
 pub fn in_folders() -> bool {
-    PEEK.load(SeqCst) || PASTE_FILE.load(SeqCst) || AGAIN.load(SeqCst)
+    PEEK.load(SeqCst) || PASTE_FILE.load(SeqCst) || AGAIN.load(SeqCst) || FIND.load(SeqCst)
 }
 
 /// A key went down. True when it is ours and Explorer should not get it.
@@ -62,6 +113,14 @@ pub fn folder_key(vk: VIRTUAL_KEY, shift: bool, ctrl: bool, other: bool, first: 
             let Some(front) = here::list_in_use() else { return false };
             if first {
                 preview::show(front);
+            }
+        }
+        VK_F | VK_E | VK_F3 if !shift && ctrl == (vk != VK_F3) && FIND.load(SeqCst) => {
+            if !here::is_folder(platform::front()) || platform::class_name(platform::front()) != "CabinetWClass" {
+                return false;
+            }
+            if first {
+                seek::open();
             }
         }
         VK_V if ctrl && !shift && PASTE_FILE.load(SeqCst) => {

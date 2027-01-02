@@ -178,7 +178,7 @@ pub fn tidy() {
     }
     let Ok(exe) = std::env::current_exe() else { return };
     let Some(home) = exe.parent() else { return };
-    for name in ["rustpaper.exe", "rustpaper_taskbar.dll", "README.md", "LICENSE"] {
+    for name in ["rustpaper.exe", "rustpaper_taskbar.dll", "rustfetch.exe", "README.md", "LICENSE"] {
         let _ = std::fs::remove_file(home.join(format!("{name}.old")));
     }
 }

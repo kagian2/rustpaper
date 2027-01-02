@@ -58,11 +58,31 @@ fn framed(i: &Icon) -> bool {
     i.w > 16 && i.h > 16 && (0x10..0x60).contains(&alpha(i.w / 2, 0)) && alpha(i.w / 2, 3) == 0 && (0x10..0x60).contains(&alpha(0, i.h / 2)) && alpha(3, i.h / 2) == 0
 }
 
+/// What is in a file, as far as Windows can show it, or else its icon.
+pub fn preview(of: &str, size: i32) -> Result<Icon> {
+    unsafe {
+        let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(of), None)?;
+        let Ok(bitmap) = item.GetImage(SIZE { cx: size, cy: size }, SIIGBF_THUMBNAILONLY) else { return load(of, size) };
+        let icon = pixels(bitmap, 512);
+        let _ = DeleteObject(bitmap.into());
+        icon
+    }
+}
+
 fn read(of: &str, size: i32) -> Result<Icon> {
     unsafe {
         let item: IShellItemImageFactory = SHCreateItemFromParsingName(&HSTRING::from(of), None)?;
         // Without scaling up, Windows puts small icons into a frame.
-        let bitmap = item.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK | SIIGBF_SCALEUP)?;
+        let image = || item.GetImage(SIZE { cx: size, cy: size }, SIIGBF_ICONONLY | SIIGBF_BIGGERSIZEOK | SIIGBF_SCALEUP);
+        let mut bitmap = image();
+        // While another thread reads the same one.
+        for wait in [5, 20, 80, 300] {
+            if bitmap.as_ref().is_err_and(|e| e.code() == windows_core::HRESULT(0x8000000Au32 as i32)) {
+                std::thread::sleep(std::time::Duration::from_millis(wait));
+                bitmap = image();
+            }
+        }
+        let bitmap = bitmap?;
         let icon = pixels(bitmap, 512);
         let _ = DeleteObject(bitmap.into());
         icon

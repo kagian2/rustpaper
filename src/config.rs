@@ -58,6 +58,7 @@ pub struct Config {
     pub scratch: Scratch,
     pub saver: Saver,
     pub widgets: Widgets,
+    pub falling: Falling,
     pub wheel: Wheel,
     pub cursors: Cursors,
     /// Saved looks of the whole desktop: the parts of these settings they set.
@@ -176,11 +177,65 @@ pub struct Widget {
     pub size: u32,
     /// Empty is the main one.
     pub monitor: String,
+    /// For the clock: its design, and its color. Empty is white.
+    pub face: Face,
+    pub color: String,
+}
+
+/// What falls on the desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Fall {
+    #[default]
+    Off,
+    Snow,
+    Leaves,
+    Petals,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Falling {
+    pub what: Fall,
+    /// Percent.
+    pub amount: u32,
+    /// It lies on windows and the dock for a while.
+    pub settle: bool,
+}
+
+impl Default for Falling {
+    fn default() -> Self {
+        Self { what: Fall::Off, amount: 50, settle: true }
+    }
+}
+
+/// The designs of the clock on the desktop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Face {
+    /// The time and the date.
+    #[default]
+    Large,
+    Thin,
+    /// Hours above minutes.
+    Stacked,
+    /// The day of the week, large.
+    Weekday,
+    Words,
+    /// Time and date beside each other.
+    Line,
+    Serif,
+    Flip,
+    Hands,
+    Ring,
+    Dots,
+    Segments,
+    Terminal,
 }
 
 impl Default for Widget {
     fn default() -> Self {
-        Self { on: false, x: 50, y: 50, size: 100, monitor: String::new() }
+        Self { on: false, x: 50, y: 50, size: 100, monitor: String::new(), face: Face::Large, color: String::new() }
     }
 }
 
@@ -433,12 +488,69 @@ pub struct Dock {
     pub stats: bool,
     /// Our own panel instead of Windows' for network, sound and the like.
     pub quick: bool,
+    /// Where it is, by monitor like `\\.\DISPLAY2`: at the bottom of the
+    /// main one, and nowhere else, if nothing is said.
+    pub edges: BTreeMap<String, Edge>,
+    /// What lies at each of its ends besides the apps.
+    pub left: Vec<Piece>,
+    pub right: Vec<Piece>,
+    pub seconds: bool,
+    pub date: Dates,
+    /// Tray icons nobody wants to see, by the file of their program.
+    pub quiet: Vec<String>,
 }
 
 impl Default for Dock {
     fn default() -> Self {
-        Self { color: "auto".into(), size: 52, pad: 10, grow: 145, hide: Hide::Edge, tray: Tray::Corner, pins: Vec::new(), stats: true, quick: true }
+        Self {
+            color: "auto".into(), size: 52, pad: 10, grow: 145, hide: Hide::Edge, tray: Tray::Corner, pins: Vec::new(), stats: true, quick: true,
+            edges: BTreeMap::new(), left: Vec::new(), right: vec![Piece::Stats, Piece::Tray, Piece::Signs, Piece::Clock], seconds: false, date: Dates::Words,
+            quiet: Vec::new(),
+        }
     }
+}
+
+/// An edge of a monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Edge {
+    /// There is no bar.
+    Off,
+    #[default]
+    Bottom,
+    Top,
+    Left,
+    Right,
+}
+
+/// What a bar can show besides apps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Piece {
+    /// Load of processor, graphics and memory.
+    Stats,
+    /// Opens the small icons of programs.
+    Tray,
+    /// Network, sound and battery.
+    Signs,
+    Clock,
+    /// What is playing.
+    Music,
+    Weather,
+}
+
+/// The date below the time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Dates {
+    /// Sat 2 Jan
+    #[default]
+    Words,
+    /// 02.01.2027
+    Numbers,
+    /// 2027-01-02
+    Iso,
+    Off,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -470,11 +582,36 @@ pub struct Switcher {
     pub on: bool,
     /// Percent.
     pub size: u32,
+    pub style: Cards,
+}
+
+/// How Alt+Tab shows the windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Cards {
+    /// In rows, each as wide as its window.
+    #[default]
+    Panel,
+    /// All the same size.
+    Grid,
+    /// Names only.
+    List,
+    /// One in the middle, the others turned away beside it.
+    Flow,
+    /// One behind the other.
+    Stack,
+}
+
+impl Cards {
+    /// Windows float in space, and not on a panel.
+    pub fn deep(self) -> bool {
+        matches!(self, Self::Flow | Self::Stack)
+    }
 }
 
 impl Default for Switcher {
     fn default() -> Self {
-        Self { on: false, size: 100 }
+        Self { on: false, size: 100, style: Cards::Panel }
     }
 }
 
@@ -679,11 +816,28 @@ pub struct Start {
     pub pins: Vec<String>,
     /// Installed games are found, and have a page.
     pub games: bool,
+    pub style: Opens,
+}
+
+/// How the Start menu looks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Opens {
+    #[default]
+    Card,
+    /// All programs on the whole screen.
+    Full,
+    /// A narrow list.
+    List,
+    /// Large colored fields.
+    Tiles,
+    /// In the middle of the screen.
+    Small,
 }
 
 impl Default for Start {
     fn default() -> Self {
-        Self { on: false, pins: Vec::new(), games: true }
+        Self { on: false, pins: Vec::new(), games: true, style: Opens::Card }
     }
 }
 
@@ -788,11 +942,27 @@ pub struct Handy {
     pub caps: bool,
     /// The window under the mouse gets the keyboard.
     pub follow: bool,
+    /// How large folders are, in Explorer's column for it.
+    pub sizes: bool,
+    /// Ctrl+F in a folder finds files at once.
+    pub find: bool,
+    /// Ours in the menu of files: convert, rename, send to the phone.
+    pub more: bool,
+    /// Tell when the internet is gone.
+    pub net: bool,
+    /// Downloads go into folders by their kind.
+    pub sort: bool,
+    /// Programs cannot come to the front while one types.
+    pub stay: bool,
+    /// Alt+F4 ends the program.
+    pub kill: bool,
+    /// `rustfetch` in every terminal.
+    pub fetch: bool,
 }
 
 impl Default for Handy {
     fn default() -> Self {
-        Self { peek: true, paste: true, again: true, caps: false, follow: false }
+        Self { peek: true, paste: true, again: true, caps: false, follow: false, sizes: true, find: true, more: true, net: true, sort: false, stay: false, kill: false, fetch: true }
     }
 }
 
@@ -899,6 +1069,13 @@ pub enum Appear {
     Pop,
     Slide,
     Fade,
+    /// Out of the screen, and back into it.
+    Zoom,
+    Fold,
+    /// Falls apart.
+    Shatter,
+    Burn,
+    Glitch,
 }
 
 /// Several sets of windows on each monitor, one of them in sight.
@@ -940,6 +1117,8 @@ pub struct Windows {
     pub motion: Flow,
     /// How they open and close, if they are animated at all.
     pub opens: Appear,
+    /// How much they wobble while dragged, in percent. 0 is not at all.
+    pub wobble: u32,
     /// How fast everything of ours moves, in percent.
     pub speed: u32,
     pub curve: Curve,
@@ -962,6 +1141,7 @@ impl Default for Windows {
             animate: false,
             motion: Flow::Smooth,
             opens: Appear::Pop,
+            wobble: 0,
             speed: 100,
             curve: Curve::Smooth,
             dim: 0,
@@ -1007,6 +1187,10 @@ pub struct Keys {
     pub fix: String,
     /// Open again what was closed last.
     pub again: String,
+    /// Find any file.
+    pub find: String,
+    /// Send what is chosen to the phone.
+    pub phone: String,
     /// See [`Curtain`].
     pub curtain: String,
 }
@@ -1033,6 +1217,8 @@ impl Default for Keys {
             awake: String::new(),
             fix: "Ctrl+Win+Alt+G".into(),
             again: "Ctrl+Win+Alt+Z".into(),
+            find: "Ctrl+Win+Alt+E".into(),
+            phone: String::new(),
             curtain: "Ctrl+Win+Alt+L".into(),
         }
     }
@@ -1071,6 +1257,8 @@ pub struct Island {
     pub more: bool,
     /// Downloads, calls, recordings and headsets.
     pub live: bool,
+    /// Files dropped onto it stay there until they are needed.
+    pub shelf: bool,
 }
 
 impl Default for Island {
@@ -1090,6 +1278,7 @@ impl Default for Island {
             stats: true,
             more: true,
             live: true,
+            shelf: true,
         }
     }
 }

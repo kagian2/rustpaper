@@ -1,6 +1,6 @@
 [package]
 name = "rustpaper-setup"
-version = "0.27.0"
+version = "0.28.0"
 edition = "2024"
 description = "Installs RustPaper for one user, and takes it away again."
 license = "MIT"

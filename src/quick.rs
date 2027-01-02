@@ -175,6 +175,8 @@ enum Part {
     MicLoud,
     AppSign(usize),
     App(usize),
+    /// Where it is heard.
+    AppOut(usize),
 }
 
 impl Part {
@@ -216,6 +218,8 @@ enum Order {
     MicLoud(u32),
     Voice(String, Tune),
     Choose(String),
+    /// Where a program is heard.
+    Send(String, String),
 }
 
 struct Quick {
@@ -273,7 +277,10 @@ impl Quick {
         y += 26.0;
         for i in 0..self.apps().len() {
             all.push((Part::AppSign(i), rect(EDGE, y + 8.0, 32.0, 32.0)));
-            all.push((Part::App(i), rect(EDGE + 38.0, y, inner - 38.0, APP)));
+            if self.apps()[i].file != status::SYSTEM {
+                all.push((Part::AppOut(i), rect(WIDE - EDGE - 30.0, y + 19.0, 30.0, 30.0)));
+            }
+            all.push((Part::App(i), rect(EDGE + 38.0, y, inner - 72.0, APP)));
             y += APP;
         }
         if self.apps().is_empty() {
@@ -446,9 +453,18 @@ impl Quick {
                         None => c.glyph(if quiet { '\u{E74F}' } else { '\u{E767}' }, 15.0, r, skin.ink(if quiet { 0.5 } else { 0.9 }))?,
                     }
                 }
+                Part::AppOut(_) => {
+                    if over {
+                        c.pill(r, 8.0, skin.mark(if down { 0.14 } else { 0.08 }))?;
+                    }
+                    c.glyph('\u{E7F5}', 12.0, r, skin.ink(if over { 0.9 } else { 0.5 }))?;
+                }
                 Part::App(i) => {
                     let v = &self.apps()[i];
-                    c.line(&v.name, 12.5, 400, Align::Left, rect(r.left, r.top + 7.0, r.right - r.left - 42.0, 18.0), skin.ink(if v.quiet { 0.55 } else { 0.94 }))?;
+                    let ink = skin.ink(if v.quiet { 0.55 } else { 0.94 });
+                    let out = f.outs.iter().find(|d| !v.out.is_empty() && d.id == v.out).map(|d| d.name.split(" (").next().unwrap_or(&d.name));
+                    let text = out.map_or(v.name.clone(), |o| format!("{}  \u{2192}  {o}", v.name));
+                    c.line(&text, 12.5, 400, Align::Left, rect(r.left, r.top + 7.0, r.right - r.left - 42.0, 18.0), ink)?;
                     line(part, r, v.volume, v.quiet)?;
                 }
                 Part::Sound => {
@@ -540,7 +556,14 @@ fn session(hwnd: HWND, send: &Sender<Order>, device: &mut Option<windows::Win32:
     let above = crate::dock::height().map_or(ABOVE * k, |h| h as f32 + 12.0 * k) as i32;
     let place = |q: &Quick| {
         let (w, h) = ((WIDE * k).ceil() as i32, (q.tall() * k).ceil() as i32);
-        (m.r - w - (12.0 * k) as i32, (m.b - h - above).max(m.t + 8), w, h)
+        let (x, y, gap) = (m.r - w - (12.0 * k) as i32, (m.b - h - above).max(m.t + 8), (12.0 * k) as i32);
+        // Beside a bar that is not at the bottom.
+        match crate::dock::side() {
+            Some((crate::config::Edge::Top, high)) => (x, m.t + high + gap, w, h),
+            Some((crate::config::Edge::Left, high)) => (m.l + high + gap, y, w, h),
+            Some((crate::config::Edge::Right, high)) => (x - high, y, w, h),
+            _ => (x, y, w, h),
+        }
     };
     let mut at = place(&q);
     let put = |p: (i32, i32, i32, i32)| unsafe { SetWindowPos(hwnd, Some(HWND_TOPMOST), p.0, p.1, p.2, p.3, SWP_NOACTIVATE) };
@@ -753,6 +776,20 @@ fn press(q: &mut Quick, part: Part, send: &Sender<Order>) -> bool {
             volume::toggle_mic();
             false
         }
+        Part::AppOut(i) => {
+            let Some(v) = f.voices.get(i + 1) else { return false };
+            let now = f.outs.iter().position(|d| d.id == v.out);
+            let tick = |on| if on { '\u{E73E}' } else { ' ' };
+            let mut rows = vec![crate::files::Row { sign: '\u{E767}', text: format!("Hear {} on", v.name), off: true }];
+            rows.push(crate::files::Row { sign: tick(now.is_none()), text: "The same as the others".into(), off: false });
+            rows.extend(f.outs.iter().enumerate().map(|(i, d)| crate::files::Row { sign: tick(now == Some(i)), text: d.name.clone(), off: false }));
+            let (file, ids, send) = (v.file.clone(), f.outs.iter().map(|d| d.id.clone()).collect::<Vec<_>>(), send.clone());
+            crate::files::ask(crate::platform::cursor().unwrap_or_default(), rows, move |i| {
+                let id = i.checked_sub(2).and_then(|i| ids.get(i)).cloned().unwrap_or_default();
+                let _ = send.send(Order::Send(file, id));
+            });
+            false
+        }
         Part::AppSign(i) => {
             if let Some(v) = f.voices.get_mut(i + 1) {
                 v.quiet = !v.quiet;
@@ -895,7 +932,7 @@ fn worker(orders: Receiver<Order>) {
         // Only the last place of a line counts.
         let mut all = vec![first];
         while let Ok(o) = orders.try_recv() {
-            if all.last().is_some_and(|l| std::mem::discriminant(l) == std::mem::discriminant(&o) && !matches!(o, Order::Radio(..) | Order::Voice(_, Tune::Quiet) | Order::Choose(_)) && same_voice(l, &o)) {
+            if all.last().is_some_and(|l| std::mem::discriminant(l) == std::mem::discriminant(&o) && !matches!(o, Order::Radio(..) | Order::Voice(_, Tune::Quiet) | Order::Choose(_) | Order::Send(..)) && same_voice(l, &o)) {
                 all.pop();
             }
             all.push(o);
@@ -918,6 +955,7 @@ fn worker(orders: Receiver<Order>) {
                     Ok(())
                 }
                 Order::Choose(id) => status::choose(&id).context("choosing the sound device"),
+                Order::Send(file, id) => status::send(&file, &id).context("sending a program to another device"),
                 Order::Dark(on) => set_dark(on),
                 Order::Radio(kind, on) => (|| {
                     let r = radios().into_iter().find(|r| r.0 == kind).context("no such radio")?.1;
@@ -997,11 +1035,11 @@ mod tests {
     }
 
     fn sounds() -> Quick {
-        let voice = |name: &str, volume, quiet| Voice { name: name.into(), file: name.into(), icon: String::new(), volume, quiet };
+        let voice = |name: &str, volume, quiet| Voice { name: name.into(), file: name.into(), icon: String::new(), volume, quiet, out: String::new() };
         let device = |name: &str, on| Device { id: name.into(), name: name.into(), on };
         let mut q = example();
         (q.sounds, q.over, q.list) = (true, None, Some(Way::In));
-        q.facts.voices = vec![voice("", 45, false), voice("Discord", 80, false), voice("Minecraft", 60, false), voice("Spotify", 35, true), voice("System sounds", 100, false)];
+        q.facts.voices = vec![voice("", 45, false), voice("Discord", 80, false), voice("Minecraft", 60, false), Voice { out: "Monitor".into(), ..voice("Spotify", 35, false) }, voice("System sounds", 100, false)];
         q.facts.outs = vec![device("Headphones (USB)", true), device("Monitor", false)];
         q.facts.ins = vec![device("Microphone (USB)", true), device("Headset microphone", false), device("Webcam", false)];
         q.facts.mic = Some(72);

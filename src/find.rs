@@ -224,7 +224,7 @@ fn question(typed: &str, scope: &str, most: u32) -> Option<String> {
 }
 
 /// Folders full of files nobody looks for by name.
-fn dull(path: &str) -> bool {
+pub fn dull(path: &str) -> bool {
     let p = path.to_lowercase();
     let system = ["windir", "ProgramData"].iter().filter_map(|v| std::env::var(v).ok());
     system.into_iter().any(|d| p.starts_with(&format!(r"{}\", d.to_lowercase())))

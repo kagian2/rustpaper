@@ -59,17 +59,30 @@ input::placeholder { color: var(--mute); opacity: 1; }
 #seek { width: 100%; }
 #jump { display: none; }
 #nav, #results { flex: 1; min-height: 0; overflow-y: auto; margin: 0 -8px; padding: 2px 8px; }
-#nav h2 { font-size: 12px; line-height: 16px; font-weight: 400; color: var(--mute); padding: 14px 8px 4px; }
 #nav button, #results button {
   display: flex; align-items: baseline; justify-content: space-between; gap: 8px; width: 100%; height: 32px; padding: 6px 8px;
   border: 0; border-radius: var(--control); background: none; text-align: left; transition: background-color 140ms var(--ease);
 }
 #nav button:hover, #results button:hover, #results button.at { background: var(--card); }
 #nav button[aria-current] { background: var(--raised); }
-body.liquid #nav h2 { padding-top: 8px; }
-body.liquid #nav button { height: 30px; padding: 5px 8px; }
-#nav button span { white-space: nowrap; }
-#nav small { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 12px; line-height: 16px; color: var(--mute); }
+body.liquid body.liquid #nav button { height: 30px; padding: 5px 8px; }
+#nav button { white-space: nowrap; }
+#nav .group { align-items: center; margin-top: 2px; }
+#nav .group svg { width: 12px; height: 12px; color: var(--mute); transition: transform 140ms var(--ease); }
+#nav .group[aria-expanded=true] svg { transform: rotate(90deg); }
+#nav .pages { padding-bottom: 6px; }
+#nav .pages button { padding-left: 20px; color: var(--soft); }
+#nav .pages button[aria-current] { color: var(--text); }
+.all { columns: 2 280px; column-gap: 16px; }
+.all section { break-inside: avoid; padding-bottom: 20px; }
+.all h2 { margin: 0 0 8px; }
+.all button { display: flex; align-items: center; justify-content: space-between; gap: 12px; width: 100%; padding: 8px 16px; border: 0; background: none; text-align: left; transition: background-color 140ms var(--ease); }
+.sheet .all .card { overflow: hidden; padding: 4px 0; margin: 0; }
+.all button:hover { background: var(--raised); }
+.all button:focus-visible { outline-offset: -2px; }
+.all b { display: block; font-weight: 400; }
+.all small { font-size: 12px; line-height: 16px; color: var(--mute); }
+.all button > small { flex: 0 1 auto; max-width: 40%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: var(--soft); }
 #results button { display: block; height: auto; }
 #results small { display: block; font-size: 12px; line-height: 16px; color: var(--mute); }
 #results p { padding: 8px; color: var(--soft); }
@@ -271,6 +284,14 @@ dd { color: var(--soft); margin: 0; }
 .pointers button { display: grid; justify-items: center; gap: 8px; padding: 16px 8px 12px; border: 0; border-radius: 10px; background: var(--card); box-shadow: inset 0 0 0 1px var(--line); }
 .pointers svg { width: 34px; height: 37px; }
 .pointers [aria-checked=true] { outline: 2px solid var(--accent); outline-offset: 2px; }
+.gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(208px, 1fr)); gap: 20px 16px; padding: 8px 0 20px; }
+.gallery button { display: flex; flex-direction: column; align-items: stretch; padding: 0; border: 0; background: none; text-align: left; border-radius: 10px; }
+.gallery svg { width: 100%; height: auto; flex: none; aspect-ratio: 16 / 9; overflow: hidden; stroke-width: 0; margin-bottom: 8px; border-radius: 10px; box-shadow: 0 0 0 1px var(--line); stroke: none; }
+.gallery + .btns { margin-bottom: 8px; }
+.gallery ~ .hint { margin-bottom: 24px; }
+.gallery button:hover svg { box-shadow: 0 0 0 2px var(--accent); }
+.gallery strong { font-weight: 500; }
+.gallery span, .gallery small { font-size: 12px; opacity: .7; white-space: normal; }
 .themes { display: grid; grid-template-columns: repeat(auto-fill, minmax(144px, 1fr)); gap: 16px 12px; padding: 8px 0; }
 .themes button { padding: 0; border: 0; background: none; text-align: left; border-radius: 8px; }
 .themes i { position: relative; display: block; height: 72px; margin-bottom: 8px; border-radius: 8px; background: var(--b); box-shadow: inset 0 0 0 1px var(--line); }
@@ -420,6 +441,19 @@ body:not(.liquid) .rim { display: none; }
   .step { padding: 32px 24px 24px; }
   #welcome footer { padding: 16px 24px; }
 }
+  .faces { grid-template-columns: repeat(auto-fill, minmax(112px, 1fr)); }
+  .faces { margin-top: 8px; }
+  .faces i { display: grid; place-items: center; height: 66px; font-style: normal; }
+  .faces text, .faces circle { stroke-width: 0; }
+  .faces circle[fill=none] { stroke-width: 2.5; }
+  .faces svg { width: 100%; height: 100%; fill: currentColor; }
+  .parts { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .zone { padding: 12px; border-radius: 10px; border: 1px solid var(--line); min-width: 0; transition: background-color .15s; }
+  .zone:last-child { grid-column: 1 / -1; }
+  .zone.over { background: var(--hover); }
+  .chips { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; min-height: 32px; align-items: center; }
+  .chip { height: 32px; padding: 0 12px; border-radius: var(--control); border: 1px solid var(--line); background: var(--raised); color: inherit; font: inherit; cursor: grab; }
+  .chip.held { opacity: .4; }
 </style>
 </head>
 <body>
@@ -546,7 +580,7 @@ const icon = name => {
 };
 const picture = file => file ? `url("https://thumbs.rustpaper/${file}")` : '';
 const PLAIN = { brightness: 0, contrast: 0, color: 0, warmth: 0, blur: 0, speed: 100, zoom: 100, x: 0, y: 0 };
-let state, last, selected, editing = null, memory = {}, page = 'library';
+let state, last, selected, editing = null, memory = {}, page = 'home';
 const label = id => {
   if (id === 'all') return 'All monitors';
   return 'Display ' + id.replace(/\D+/g, '') + (state.screens.length > 1 && state.screens.find(s => s.id === id)?.primary ? ', main' : '');
@@ -652,9 +686,22 @@ const bar = (...styles) => c => styles.includes(c.taskbar.style);
 const full = bar('glass', 'clear', 'blur', 'tint'), ours = bar('dock', 'glass', 'clear', 'blur', 'tint');
 const admin = { type: 'act', label: 'Apps that run as administrator', text: 'Open Shortcuts', hint: 'They keep your keys from RustPaper, unless it runs as administrator too', does: () => go('shortcuts', 'admin'), needs: () => !state.guard && !state.admin, unfound: true };
 
+/* On two pages, as people look for it on both. */
+const moving = () => [
+  flag('windows.animate', 'Animate windows', { find: 'genie minimize maximize animation' }),
+  pick('windows.opens', 'Windows open and close', [['pop', 'Growing'], ['slide', 'Rising'], ['fade', 'Fading'], ['zoom', 'Zooming'], ['fold', 'Folding'], ['shatter', 'In pieces'], ['burn', 'Burning'], ['glitch', 'Glitching'], ['off', 'As Windows does it']], { needs: c => c.windows.animate, find: 'burning fire flames shatter glitch fold animation popin burn my windows shatter fall apart glitch fold zoom effects' }),
+  range('windows.wobble', 'Wobble while dragged', 0, 100, '%', { step: 10, hint: '0% keeps windows stiff.', find: 'jelly wobbly windows compiz' }),
+  custom(flows, { id: 'flow', label: 'Into the taskbar', wide: true, needs: c => c.windows.animate, keys: ['windows.motion'], find: 'genie pour liquid shrink' }),
+];
 const PAGES = [
   { id: 'library', name: 'Library', find: 'wallpapers monitors download favorites playlists brightness' },
-  { group: 'Desktop', id: 'themes', name: 'Themes', mini: true, lead: 'Colors for the dock, menus, Alt+Tab, the island and this window',
+  { id: 'gallery', name: 'Looks', lead: 'Your whole desktop in one click: bar, menus, windows, clock and colors. Your wallpaper stays.', find: 'gallery preset rice setup',
+    items: [
+      custom(gallery, { id: 'gallery', label: 'Gallery', wide: true, bare: true, find: 'looks gallery preset rice hyprland mac community others' }),
+      head('Your own'),
+      custom(setups, { id: 'setups', label: 'Setups', find: 'profiles save look share export import file', wide: true }),
+    ] },
+  { id: 'themes', name: 'Themes', mini: true, lead: 'Colors for the dock, menus, Alt+Tab, the island and this window',
     about: () => themeName(state.config.look.colors),
     items: [
       custom(themeGrid, { id: 'colors', label: 'Colors', find: 'theme palette dark light nord dracula catppuccin gruvbox skin', wide: true, keys: ['look.colors'] }),
@@ -683,29 +730,37 @@ const PAGES = [
       flag('tint.discord', 'Discord', { hint: tintHint('discord', "Needs a mod like Vencord, which Discord's rules forbid. Turn on the theme RustPaper there once"), find: 'vencord betterdiscord' }),
       flag('tint.spotify', 'Spotify', { hint: tintHint('spotify', 'Needs Spicetify, an unofficial mod that can break when Spotify updates') }),
       act('Colors in Spotify', 'Apply', () => send({ do: 'spotify' }), { id: 'spotify-apply', needs: c => c.tint.spotify && state.tint?.spotify, hint: 'Restarts Spotify. Again after each change of colors.' }),
-      head('Your setups'),
-      custom(setups, { id: 'setups', label: 'Setups', find: 'profiles save look share export import file', wide: true }),
       head('Windows and lights'),
       flag('windows.accent', 'Windows accent color from the wallpaper'),
       flag('windows.lock', 'Wallpaper on the lock screen', { hint: 'Turning one of these off brings back what you had' }),
       flag('general.lights', 'Keyboard and PC lights follow the wallpaper', { hint: () => state.config.general.lights && state.lights || 'Needs OpenRGB, a free app, with its server turned on', find: 'rgb openrgb led' }),
     ] },
-  { id: 'dock', name: 'Dock and taskbar', mini: true, lead: 'How the bar at the bottom looks', about: c => ({ off: 'Default', glass: 'Glass' })[c.taskbar.style] || BAR[c.taskbar.style], find: 'transparent translucent',
+  { id: 'dock', name: 'Dock and taskbar', mini: true, lead: 'Its style, its edge of the screen, its size and what is on it', about: c => ({ off: 'Default', glass: 'Glass' })[c.taskbar.style] || BAR[c.taskbar.style], find: 'transparent translucent',
     items: [
       custom(barStyles, { id: 'style', label: 'Style', find: 'taskbar liquid glass blur tint clear dock', wide: true, keys: ['taskbar.style'] }),
       note(c => c.dock.hide === 'never' ? 'Replaces the taskbar. Windows leave room for it.' : c.dock.hide === 'edge' ? 'Replaces the taskbar. Move the mouse to the bottom edge to bring it up.' : 'Replaces the taskbar. If a window covers it, move the mouse to the bottom edge to bring it up.', bar('dock')),
       note(() => "A taskbar of RustPaper's own in place of the one of Windows, with the same menus as the dock", full),
       note(() => 'TranslucentTB is styling the taskbar too. Close it so they do not fight.', c => state.translucent && c.taskbar.style !== 'off'),
+      act('Bar at another edge, its size, parts and when it hides', 'Use the dock', () => set('taskbar.style', 'dock'), { id: 'use-dock', needs: bar('off'), hint: 'The taskbar of Windows cannot do that. The dock can, and so can every other style.', find: 'top left right side move vertical' }),
+      head('Place', ours),
+      custom(barEdges, { id: 'edges', label: 'Edge of the screen', wide: true, needs: ours, keys: ['dock.edges'], find: 'bar where move dock taskbar position top left right side vertical second monitor edge' }),
+      pick('dock.hide', 'Show it', [['edge', 'When the mouse is at the edge'], ['covered', 'Until a window covers it'], ['never', 'Always']], { needs: bar('dock'), find: 'auto hide' }),
+      pick('taskbar.hide', 'Show it', [['never', 'Always'], ['covered', 'Until a window covers it'], ['edge', 'When the mouse is at the edge']], { needs: full, find: 'auto hide' }),
+      head('Size', ours),
       range('taskbar.icons', 'Icon size', 16, 64, ' px', { step: 2, needs: full, id: 'taskbar-icons', hint: () => state.dock_fits ? `With this many apps, ${state.dock_fits} px is the most that fits.` : state.config.taskbar.icons > state.config.taskbar.height - 8 ? 'Make the taskbar taller for larger ones' : '' }),
       range('taskbar.height', 'Taskbar height', 32, 96, ' px', { step: 2, needs: full, find: 'taller size' }),
-      pick('taskbar.hide', 'Show it', [['never', 'Always'], ['covered', 'Until a window covers it'], ['edge', 'When the mouse is at the edge']], { needs: full, find: 'auto hide' }),
       range('dock.size', 'Icon size', 32, 96, ' px', { step: 2, needs: bar('dock'), hint: () => state.dock_fits ? `With this many apps, ${state.dock_fits} px is the most that fits. Remove some for larger ones.` : '' }),
       range('dock.pad', 'Height around the icons', 4, 32, ' px', { step: 1, needs: bar('dock'), find: 'dock height padding taller' }),
       range('dock.grow', 'Grow under the mouse', 100, 200, '%', { step: 5, zero: [100, 'Off'], needs: bar('dock'), find: 'magnify zoom' }),
-      pick('dock.hide', 'Show it', [['edge', 'When the mouse is at the edge'], ['covered', 'Until a window covers it'], ['never', 'Always']], { needs: bar('dock'), find: 'auto hide' }),
-      flag('dock.stats', 'Processor, graphics and memory beside the clock', { hint: 'Click it for Task Manager', needs: c => full(c) || bar('dock')(c) && c.dock.tray !== 'off', find: 'cpu gpu ram stats load' }),
+      head('Clock, weather and other parts', ours),
+      pick('dock.tray', 'Place of these parts', [['corner', 'In the corner'], ['beside', 'Beside the apps'], ['off', 'Off']], { needs: bar('dock') }),
+      custom(barParts, { id: 'parts', label: 'Beside the apps', hint: 'Drag the parts, or move them with the arrow keys', wide: true, needs: c => full(c) || bar('dock')(c) && c.dock.tray !== 'off', keys: ['dock.left', 'dock.right', 'dock.stats'], find: 'clock weather stats cpu gpu ram battery music arrange order' }),
+      custom(place, { id: 'bar-place', label: 'Your place', hint: () => placeHint, needs: c => ours(c) && shownParts(c).includes('weather'), find: 'weather location' }),
+      pick('dock.date', 'Date', [['words', 'Sat 2 Jan'], ['numbers', '02.01.2027'], ['iso', '2027-01-02'], ['off', 'None']], { needs: c => ours(c) && shownParts(c).includes('clock'), find: 'clock format' }),
+      flag('dock.seconds', 'Seconds in the clock', { needs: c => ours(c) && shownParts(c).includes('clock') }),
       flag('dock.quick', "RustPaper's quick settings", { hint: "Off opens the panel of Windows", needs: c => full(c) || bar('dock')(c) && c.dock.tray !== 'off', find: 'control center wifi bluetooth brightness' }),
-      pick('dock.tray', 'Tray and clock', [['corner', 'In the corner'], ['beside', 'Beside the apps'], ['off', 'Off']], { needs: bar('dock') }),
+      custom(trayApps, { id: 'tray-apps', label: 'Small icons of programs', hint: 'Turn off those you never want to see', wide: true, needs: c => ours(c) && shownParts(c).includes('tray') && (trayAll().length > 0), keys: ['dock.quiet'], find: 'system tray hide icon' }),
+      head('Look', c => c.taskbar.style !== 'clear'),
       range('taskbar.opacity', 'Opacity', 20, 100, '%', { step: 5, needs: bar('dock'), id: 'opacity-dock' }),
       color('taskbar.color', 'Color from the wallpaper', { needs: bar('tint', 'blur', 'glass') }),
       range('taskbar.opacity', 'Opacity', 0, 100, '%', { step: 5, needs: bar('tint') }),
@@ -715,7 +770,6 @@ const PAGES = [
       range('glass.tint', 'Tint', 0, 90, '%', { step: 5, zero: [0, 'None'], needs: bar('glass') }),
       custom(iconsLeft, { id: 'icons', label: 'Icons', needs: c => c.taskbar.style !== 'dock', find: 'align center left' }),
       flag('taskbar.music', 'Show what is playing', { hint: 'Click the song to pause it, scroll on it for the next one', needs: c => c.taskbar.style !== 'dock', find: 'music song spotify' }),
-      note(() => 'Choose any other style to change its height, its icons and when it hides', bar('off')),
       more(
         color('dock.color', 'Dark', { own: '#17171a', hint: 'Off, to give the dock a color of its own', needs: bar('dock') }),
         range('taskbar.radius', 'Corners', 0, 60, ' px', { zero: [0, 'Auto'], needs: bar('dock'), id: 'radius-dock' }),
@@ -730,6 +784,7 @@ const PAGES = [
   { id: 'start', name: 'Start menu', lead: 'Opens with the Windows key, on the main monitor. Shortcuts like Win+E stay as they are.', on: 'start.on', about: c => onOff(c.start.on),
     items: [
       flag('start.on', "Use RustPaper's Start menu", { find: 'windows key search launcher' }),
+      pick('start.style', 'Style', [['card', 'Card'], ['full', 'Full screen'], ['list', 'Narrow list'], ['tiles', 'Tiles'], ['small', 'Small, in the middle']], { find: 'launchpad windows 10 tiles compact', needs: c => c.start.on }),
       flag('start.games', 'Page with your games', { hint: 'Finds what is installed, from Steam and others' }),
       act('Your pinned apps', 'Start over', () => { const was = state.config.start.pins; set('start.pins', []); toast('Pinned apps are back to the first ones', () => set('start.pins', was)); }, { id: 'start-pins', needs: c => c.start.pins.length > 0, find: 'pins' }),
       admin,
@@ -738,6 +793,7 @@ const PAGES = [
   { id: 'switcher', name: 'Alt+Tab', lead: 'Live pictures of your windows, on the main monitor', about: c => [c.switcher.on && 'On', c.overview.on && 'Overview'].filter(Boolean).join(', ') || 'Off',
     items: [
       flag('switcher.on', "Use RustPaper's Alt+Tab", { find: 'switcher windows' }),
+      pick('switcher.style', 'Style', [['panel', 'Panel'], ['grid', 'Even grid'], ['list', 'Names only'], ['flow', 'Cover flow'], ['stack', '3D stack']], { find: 'flip 3d carousel list', needs: c => c.switcher.on }),
       range('switcher.size', 'Size of the windows', 60, 180, '%', { step: 10, needs: c => c.switcher.on }),
       flag('overview.on', 'Overview of all windows on Win+Tab', { hint: "Takes the place of Windows' Task View", find: 'expose mission control' }),
       admin,
@@ -750,6 +806,9 @@ const PAGES = [
       pick('windows.titles', 'Title bars', [['off', 'Windows default'], ['color', 'Colored'], ['glass', 'Glass']]),
       color('windows.color', 'Color from the wallpaper', { needs: c => c.windows.borders || c.windows.titles !== 'off' }),
       pick('windows.corners', 'Corners', [['default', 'Windows default'], ['round', 'Round'], ['small', 'Slightly round'], ['square', 'Square']]),
+      head('Opening, closing and dragging'),
+      ...moving(),
+      act('Speed and bounce', 'Open Animations', () => go('motion'), { id: 'to-motion', unfound: true }),
       head('Focus'),
       range('windows.dim', 'Darken everything behind the window in use', 0, 80, '%', { step: 5, zero: [0, 'Off'], find: 'dim focus' }),
       range('windows.fade', 'Opacity of windows not in use', 40, 100, '%', { step: 5, find: 'transparent' }),
@@ -800,7 +859,8 @@ const PAGES = [
       flag('island.date', 'Date'),
       flag('island.volume', 'Volume while it changes', { hint: 'Also shows when your microphone is off', find: 'sound microphone' }),
       flag('island.stats', 'Load of the PC when it is open', { find: 'cpu gpu memory stats' }),
-      flag('island.live', 'Downloads, calls and recordings', { hint: 'Also Steam, OBS and the battery of Bluetooth headsets. It grows for a moment when a download is done or a headset connects.', find: 'dynamic island live activities discord battery progress' }),
+      flag('island.live', 'Downloads, calls and recordings', { hint: 'Also Steam, OBS and the battery of Bluetooth headsets', find: 'dynamic island live activities discord battery progress' }),
+      flag('island.shelf', 'Shelf for files', { hint: 'Drop files on the island, and drag them out where you need them', needs: c => c.island.more, find: 'drag drop file tray' }),
       flag('island.more', 'Timers, to-do list and copied things when it is open', { hint: 'Type todo and a few words in the Start menu to add to the list', find: 'todo calendar clipboard timer' }),
       more(
         range('island.size', 'Size', 70, 160, '%', { step: 5 }),
@@ -841,20 +901,35 @@ const PAGES = [
   { id: 'handy', name: 'Handy things', lead: 'Small things Windows lacks', find: 'utilities powertoys tools',
     items: [
       act('Keep the PC awake', () => state.awake ? 'Let it sleep' : 'Keep awake', () => send({ do: 'awake' }), { id: 'awake', hint: () => state.awake ? 'The PC and its displays stay on until you turn this off or close RustPaper' : 'For downloads and long tasks', find: 'caffeine sleep' }),
-      head('In folders and on the desktop'),
-      flag('handy.peek', 'Space shows a file large', { hint: 'Pictures, films, music, PDF, text, code and folders, without opening a program. The arrow keys go on to the next one, Space closes it.', find: 'quick look preview peek space' }),
-      flag('handy.paste', 'Ctrl + V makes a file of a copied picture or text', { hint: 'A screenshot or a picture from the web lands in the folder, and you can type its name at once', find: 'paste image clipboard png screenshot folder' }),
-      flag('handy.again', 'Remember what I close', { hint: c => `Ctrl + Shift + T in a folder${c.keys.again ? `, or ${c.keys.again.replaceAll('+', ' + ')} anywhere,` : ''} opens the last closed folder, tab or app again. Nothing of it is saved.`, find: 'reopen closed undo restore' }),
-      note(c => c.menu.files ? 'Right click a file and choose "Who is using this?" when Windows will not let you delete it. You can close that program from there.' : 'Put "Who is using this file?" on the app wheel for files that Windows will not let you delete'),
-      head('Everywhere'),
       flag('handy.caps', 'Tell when Caps Lock or Num Lock changes'),
+      flag('handy.net', 'Tell when the internet is gone', { hint: 'Also when your ping jumps, and when it is back. Asks 1.1.1.1 every 4 seconds.', find: 'ping lag connection drop router wifi' }),
+      flag('handy.stay', 'Programs cannot push themselves to the front', { hint: 'While you type or play, it goes back behind and blinks in the dock', find: 'steal focus popup foreground' }),
+      flag('handy.kill', 'Alt + F4 ends the program at once', { hint: 'What is not saved there is lost. Browsers and files marked as not saved close the normal way.', find: 'force quit kill end task close' }),
+      flag('handy.fetch', 'The command rustfetch in every terminal', { hint: 'Type it to see your PC beside a logo. rustfetch --help shows all logos and colors.', find: 'neofetch fastfetch winfetch terminal command' }),
       flag('handy.follow', 'The window under the mouse gets the keyboard', { hint: 'Without a click, and without coming to the front', find: 'focus follows mouse' }),
       head('With a shortcut'),
-      note(c => `${c.keys.fix.replaceAll('+', ' + ') || 'No shortcut'}: puts right what you typed with Caps Lock on, or with the keyboard of another language. Right behind it, or with the text chosen.`),
-      note(c => `${c.keys.color.replaceAll('+', ' + ') || 'No shortcut'}: copy a color from the screen, with a magnifier`),
-      note(c => `${c.keys.mini.replaceAll('+', ' + ') || 'No shortcut'}: a small live view of the window in use. Drag it, scroll for its size, double click goes there, right click closes it.`),
-      note(c => `${c.keys.plain.replaceAll('+', ' + ') || 'No shortcut'}: paste only the text, without fonts and colors`),
-      note('Change them under Shortcuts. All of them can also go on the app wheel.'),
+      custom(handyKeys, { id: 'handy-keys', label: 'Shortcuts of handy things', bare: true, wide: true, keys: [], find: 'caps lock wrong layout fix color picker magnifier mini window picture in picture paste plain text' }),
+    ] },
+  { id: 'files', name: 'Files', lead: 'In folders and on the desktop', find: 'explorer downloads convert rename search',
+    items: [
+      flag('handy.sizes', 'Show how large folders are', { hint: "In Explorer's Size column, and you can sort by it. They are counted in the background.", find: 'folder size column explorer' }),
+      flag('handy.find', 'Ctrl + F in a folder finds files at once', { hint: c => `While you type, in the folder or everywhere. Start finds them the same way.${c.keys.find ? ` ${c.keys.find.replaceAll('+', ' + ')} opens it from anywhere.` : ''}`, find: 'search everything instant' }),
+      flag('handy.more', 'Convert, rename and send to phone when I right click a file', { hint: c => c.menu.files ? 'Pictures, films and sound become another kind, or small enough for Discord. Your phone scans a code and needs no app; both have to be in the same network.' : 'Needs the menu of RustPaper for files and folders, under Right-click menus. They also work from the app wheel.', find: 'mp4 mp3 png jpg webp discord qr phone share pattern batch' }),
+      flag('handy.sort', 'Sort new downloads into folders', { hint: c => `Pictures, Videos, Documents and so on, one minute after they are done.${c.keys.again ? ` ${c.keys.again.replaceAll('+', ' + ')} takes it back.` : ''}`, find: 'downloads organize tidy' }),
+      act('Downloads that are there already', 'Sort them now', () => send({ do: 'deed', id: 'do:sort' }), { id: 'sort-now', find: 'downloads organize tidy' }),
+      head('Keys in a folder'),
+      flag('handy.peek', 'Space shows a file large', { hint: 'Without opening a program. Arrow keys go to the next one.', find: 'quick look preview peek space' }),
+      flag('handy.paste', 'Ctrl + V makes a file of a copied picture or text', { hint: 'A screenshot or a picture from the web lands in the folder', find: 'paste image clipboard png screenshot folder' }),
+      flag('handy.again', 'Remember what I close', { hint: c => `Ctrl + Shift + T in a folder${c.keys.again ? `, or ${c.keys.again.replaceAll('+', ' + ')} anywhere,` : ''} opens the last closed folder, tab or app again. Nothing of it is saved.`, find: 'reopen closed undo restore' }),
+      note(c => c.menu.files ? 'Right click a file and choose "Who is using this?" when Windows will not let you delete it. You can close that program from there.' : 'Put "Who is using this file?" on the app wheel for files that Windows will not let you delete'),
+    ] },
+  { id: 'phone', name: 'Phone', lead: 'Files between this PC and your phone, over your own Wi-Fi. Point the camera of the phone at the code, no app needed.', find: 'send to phone qr code android iphone share transfer mobile photos',
+    items: [
+      act('To your phone', 'Choose files', () => send({ do: 'phone-files' }), { id: 'phone-files', hint: 'Shows a code. The phone opens it and saves the files.', find: 'send to phone qr' }),
+      act('From your phone', 'Show the code', () => send({ do: 'deed', id: 'do:phone' }), { id: 'phone', hint: 'They land in Downloads', find: 'receive qr' }),
+      note('In a folder: right click a file and choose Send to phone. In the Start menu: type phone.'),
+      flag('handy.more', 'Show it when I right click a file', { id: 'phone-more', hint: 'Together with Convert and Rename', find: 'context menu' }),
+      note('The code works for a few minutes, and only in your own network. If nothing opens, PC and phone are in different networks.'),
     ] },
   { id: 'wheel', name: 'App wheel', lead: 'Hold its shortcut, flick the mouse towards something and let go. A short press keeps it open.', about: c => c.keys.wheel ? c.keys.wheel.replaceAll('+', ' + ') : 'No shortcut', find: 'radial launcher ring actions',
     items: [
@@ -870,6 +945,13 @@ const PAGES = [
   { id: 'widgets', name: 'Widgets', lead: 'They lie on the wallpaper, below the icons, and each monitor has its own. Drag them in the picture, or choose one and use the arrow keys.',
     about: c => { const n = Object.values(c.widgets).filter(w => w.on).length + c.widgets.more.filter(w => w.at.on).length; return n ? `${n} on` : 'Off'; },
     items: [custom(widgets, { id: 'widgets', label: 'Clock, music bars, PC load, now playing, games, lyrics', wide: true, find: 'widget desktop visualizer cpu gpu song', bare: true, keys: ['widgets.clock', 'widgets.bars', 'widgets.stats', 'widgets.song', 'widgets.games', 'widgets.lyrics', 'widgets.more'] })] },
+  { id: 'falling', name: 'Snow and leaves', lead: 'It falls behind your windows, settles on top of them and on the dock, and stops while a game has the screen.',
+    about: c => ({ off: 'Off', snow: 'Snow', leaves: 'Leaves', petals: 'Petals' })[c.falling.what],
+    items: [
+      pick('falling.what', 'What falls', [['off', 'Nothing'], ['snow', 'Snow'], ['leaves', 'Autumn leaves'], ['petals', 'Cherry petals']], { find: 'snow winter christmas autumn leaves sakura cherry blossom petals weather effect' }),
+      range('falling.amount', 'How much', 5, 100, '%', { step: 5, needs: c => c.falling.what !== 'off' }),
+      flag('falling.settle', 'Settles on windows and the dock', { hint: 'Move a window and it falls off.', needs: c => c.falling.what !== 'off' }),
+    ] },
   { id: 'clipboard', name: 'Clipboard', lead: 'Text, pictures and files you copied, with search. It stays in memory on this PC, is never saved, and skips what password managers mark as secret.', on: 'clipboard.on', about: c => onOff(c.clipboard.on),
     items: [
       flag('clipboard.on', 'Clipboard history on Win+V', { hint: 'Enter pastes, Delete removes', find: 'copy paste' }),
@@ -941,11 +1023,9 @@ const PAGES = [
     items: [
       range('windows.speed', 'Speed of animations', 50, 300, '%', { step: 10, hint: 'Start menu, dock, Alt+Tab, island and windows. Wallpaper changes have their own speed under Switching.' }),
       pick('windows.curve', 'Windows move', [['smooth', 'Smoothly'], ['quick', 'Quickly, then settle'], ['bounce', 'A little too far, and back']], { find: 'curve bounce spring easing' }),
-      flag('windows.animate', 'Animate windows', { find: 'genie' }),
-      pick('windows.opens', 'Windows open and close', [['pop', 'Growing'], ['slide', 'Rising'], ['fade', 'Fading'], ['off', 'As Windows does it']], { needs: c => c.windows.animate, find: 'animation popin' }),
-      custom(flows, { id: 'flow', label: 'Into the taskbar', wide: true, needs: c => c.windows.animate, keys: ['windows.motion'], find: 'genie pour liquid shrink' }),
+      ...moving().map(i => ({ ...i, unfound: true })),
     ] },
-  { group: 'Wallpapers', id: 'switching', name: 'Switching', lead: () => state.config.motion.hold === 'off' ? 'Changing the wallpaper straight from the desktop' : `Hold ${HOLD.find(h => h[0] === state.config.motion.hold)[1]} on the desktop, scroll to the one you want and let go. A right click cancels.`,
+  { id: 'switching', name: 'Switching', lead: () => state.config.motion.hold === 'off' ? 'Changing the wallpaper straight from the desktop' : `Hold ${HOLD.find(h => h[0] === state.config.motion.hold)[1]} on the desktop, scroll to the one you want and let go. A right click cancels.`,
     items: [
       pick('motion.hold', 'Scroll on the desktop while holding', HOLD),
       pick('motion.transition', 'Transition', [['slide', 'Slide'], ['grow', 'Grow from the cursor'], ['fade', 'Fade'], ['none', 'None']]),
@@ -992,9 +1072,9 @@ const PAGES = [
       flag('saver.lock', 'Lock the PC when it ends', { needs: c => c.saver.on }),
       act('Look at it', 'Start now', () => send({ do: 'saver' }), { id: 'saver-now', needs: c => c.saver.on }),
     ] },
-  { group: 'RustPaper', id: 'shortcuts', name: 'Shortcuts', lead: 'They work everywhere, also in games', find: 'keys hotkeys',
+  { id: 'shortcuts', name: 'Shortcuts', lead: 'They work everywhere, also in games', find: 'keys hotkeys',
     items: [
-      custom(shortcuts, { id: 'keys', label: 'Shortcuts', wide: true, find: 'hotkey next previous pause mute favorite microphone top scratchpad', keys: ['keys.next', 'keys.previous', 'keys.pause', 'keys.mute', 'keys.favorite', 'keys.pick', 'keys.mic', 'keys.top', 'keys.scratch', 'keys.color', 'keys.mini', 'keys.plain', 'keys.awake', 'keys.curtain', 'keys.fix', 'keys.again'] }),
+      custom(shortcuts, { id: 'keys', label: 'Shortcuts', wide: true, find: 'hotkey next previous pause mute favorite microphone top scratchpad', keys: ['keys.next', 'keys.previous', 'keys.pause', 'keys.mute', 'keys.favorite', 'keys.pick', 'keys.mic', 'keys.top', 'keys.scratch', 'keys.color', 'keys.mini', 'keys.plain', 'keys.awake', 'keys.curtain', 'keys.fix', 'keys.again', 'keys.find', 'keys.phone'] }),
       head('Apps that run as administrator'),
       { type: 'flag', id: 'admin', label: 'Run RustPaper as administrator', hint: () => state.asking ? 'Waiting for Windows' : 'Then everything works with their windows and keys too. Windows asks you once, and RustPaper moves to Program Files and starts again. What you open from the dock and Start menu keeps normal rights. Files cannot be dragged from Explorer into this window then.', find: 'admin elevated rights',
         read: () => state.admin, busy: () => state.asking, act: on => { state.asking = true; draw(); send({ do: 'admin', on }); } },
@@ -1026,6 +1106,56 @@ const PAGES = [
       { type: 'note', num: true, text: () => 'RustPaper ' + state.version },
     ] },
 ];
+/* Where each page is in the menu, and what Home says about it. */
+const GROUPS = [
+  ['Wallpapers', {
+    library: 'Choose, download and add wallpapers',
+    playlists: 'Change by itself, by time of day',
+    switching: 'Scroll through them on the desktop',
+    playback: 'Sound, pausing, frame rate, screensaver',
+    falling: 'Falls behind your windows and settles on them' }],
+  ['Look', {
+    gallery: 'A whole desktop in one click',
+    themes: 'Colors, icons, folders and fonts',
+    looks: 'Themes for Explorer, Settings, Discord',
+    widgets: 'Big clocks, music, PC load on the desktop',
+    cursors: 'Other pointers, rings where you click',
+    curtain: 'Your wallpaper with time and song' }],
+  ['Bar and menus', {
+    dock: 'Style, size, screen edge, clock, weather',
+    start: 'Card, full screen, list or tiles',
+    switcher: 'Seven styles, overview of all windows',
+    island: 'Music, downloads, timers, file shelf',
+    notes: 'Their look, place and size',
+    menu: 'On the desktop and on files',
+    wheel: 'Apps and actions in a ring' }],
+  ['Windows', {
+    windows: 'Borders, wobble, burning, see-through',
+    motion: 'How fast and how everything moves',
+    tiling: 'Side by side, by themselves',
+    spaces: 'Several desktops on each monitor',
+    apps: 'Rules for one app, scratchpad' }],
+  ['Files and tools', {
+    files: 'Folder sizes, search, convert, sorting',
+    phone: 'Send files to it, and get files from it',
+    clipboard: 'Everything you copied, on Win+V',
+    snip: 'Draw, copy text, pin',
+    handy: 'Alt+F4, focus, internet, rustfetch' }],
+  ['Games and music', {
+    replay: 'Save the last moments of a game',
+    hours: 'How long you play',
+    overlay: 'FPS and temperatures over games',
+    board: 'Short sounds, also for voice chat',
+    lyrics: 'Line by line while it plays' }],
+  ['RustPaper', {
+    shortcuts: 'All keys in one place',
+    plugins: 'Widgets and actions by others',
+    general: 'Start, updates, this window' }],
+];
+PAGES.sort((a, b) => { const at = p => GROUPS.flatMap(g => Object.keys(g[1])).indexOf(p.id); return at(a) - at(b); });
+for (const p of PAGES) { const g = GROUPS.find(g => p.id in g[1]); if (g) { p.group = g[0]; p.what = g[1][p.id]; } }
+PAGES.unshift({ id: 'home', name: 'Home', mini: true, lead: 'Everything RustPaper can do. Click a part of the picture, a name below, or type what you want on the left.',
+  items: [custom(everything, { id: 'everything', label: 'Everything', bare: true, wide: true, unfound: true })] });
 const pageOf = id => PAGES.find(p => p.id === id);
 const flat = p => (p.items || []).flatMap(i => i.type === 'more' ? i.items : [i]);
 
@@ -1217,24 +1347,35 @@ function draw() {
   drawMini();
 }
 
-let pressed = '';
+let pressed = '', unfolded = '';
 function drawNav() {
   if (!$('#nav').firstChild) {
-    for (const p of PAGES) {
-      if (p.group) $('#nav').append(el('h2', '', p.group));
-      const b = button('', () => go(p.id), '');
-      b.append(el('span', '', p.name), el('small'));
+    const row = (p, to) => {
+      const b = button(p.name, () => go(p.id), '');
       b.dataset.page = p.id;
-      $('#nav').append(b);
-      const of = p.group ? $('#jump').appendChild(Object.assign(el('optgroup'), { label: p.group })) : $('#jump').lastElementChild || $('#jump');
-      of.append(new Option(p.name, p.id));
+      to.append(b);
+    };
+    row(pageOf('home'), $('#nav'));
+    $('#jump').append(new Option('Home', 'home'));
+    for (const [name, pages] of GROUPS) {
+      const head = button('', () => { unfolded = unfolded === name ? '' : name; drawNav(); }, 'group'), list = el('div', 'pages'), jump = Object.assign(el('optgroup'), { label: name });
+      head.innerHTML = '<span></span><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M6 4l4 4-4 4"/></svg>';
+      head.firstChild.textContent = name;
+      head.dataset.group = name;
+      for (const id in pages) { row(pageOf(id), list); jump.append(new Option(pageOf(id).name, id)); }
+      $('#nav').append(head, list);
+      $('#jump').append(jump);
     }
     $('#jump').onchange = e => go(e.target.value);
   }
-  for (const b of $$('#nav button')) {
+  for (const b of $$('#nav .group')) {
+    const on = b.dataset.group === unfolded;
+    if (b.ariaExpanded !== String(on)) b.ariaExpanded = String(on);
+    b.nextSibling.hidden = !on;
+  }
+  for (const b of $$('#nav [data-page]')) {
     const on = b.dataset.page === page;
     if ((b.ariaCurrent === 'page') !== on) b.ariaCurrent = on ? 'page' : null;
-    write(b.lastChild, pageOf(b.dataset.page).about?.(state.config) || '');
   }
   $('#jump').value = page;
 }
@@ -1242,6 +1383,7 @@ function go(id, focus) {
   if (!state) return;
   const p = pageOf(id) || PAGES[0], before = page;
   page = p.id;
+  if (p.group) unfolded = p.group;
   const library = page === 'library';
   document.body.classList.toggle('plainpage', !library);
   $('#library').hidden = $('#wall').hidden = $('#tune').hidden = !library;
@@ -1276,7 +1418,9 @@ function remember(values) {
 /* Search over names, hints and the other words for them. */
 let found = [], at = 0;
 function seek() {
-  const words = $('#seek').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  const typed = $('#seek').value.trim().toLowerCase().split(/\s+/).filter(Boolean);
+  // "bar on the edge" means a bar and an edge.
+  const small = typed.filter(w => !['a', 'an', 'the', 'on', 'in', 'to', 'my', 'of', 'for', 'from', 'with', 'how', 'do', 'i', 'and'].includes(w)), words = small.length ? small : typed;
   const list = $('#results'), narrow = $('#jump').offsetParent !== null;
   list.hidden = !words.length;
   $('#nav').hidden = !!words.length && !narrow;
@@ -1285,7 +1429,7 @@ function seek() {
   const all = [];
   for (const p of PAGES) {
     const items = flat(p).filter(i => i.label && !i.unfound);
-    all.push({ page: p.id, name: p.name, where: '', words: `${p.name} ${p.find || ''}`, top: 1 });
+    all.push({ page: p.id, name: p.name, where: '', words: `${p.name} ${p.group || ''} ${p.what || ''} ${p.find || ''}`, top: 1 });
     const seen = new Set();
     for (const i of items) {
       const name = i.name || text(i.label);
@@ -1294,7 +1438,7 @@ function seek() {
       const twin = i.key && seen.has(i.key);
       if (twin && !now) continue;
       seen.add(i.key);
-      all.push({ page: p.id, id: i.id || i.key, name, where: p.name, words: `${name} ${p.name} ${i.find || ''} ${typeof i.hint === 'string' ? i.hint : ''}`, now });
+      all.push({ page: p.id, id: i.id || i.key, name, where: p.name, words: `${name} ${p.name} ${p.find || ''} ${i.find || ''} ${typeof i.hint === 'string' ? i.hint : ''}`, now });
     }
   }
   const score = f => { const n = f.name.toLowerCase(); return (n.startsWith(words[0]) ? 0 : n.includes(words[0]) ? 1 : 2) - (f.top ? .5 : 0) + (f.now === false ? .2 : 0); };
@@ -1329,6 +1473,44 @@ $('#seek').onkeydown = e => {
   if (e.key === 'Enter') take(at);
   if (e.key === 'Escape') { $('#seek').value = ''; seek(); }
 };
+
+/* Keys of small things, and what they do. Without a key, a dash. */
+function handyKeys() {
+  const ALL = [['fix', 'Puts right what you typed with Caps Lock on, or in another keyboard language'], ['color', 'Copies a color from the screen, with a magnifier'],
+    ['mini', 'A small live view of the window in use'], ['plain', 'Pastes only the text, without fonts and colors']];
+  const node = el('div', 'card'), rows = [];
+  for (const [k, what] of ALL) {
+    const row = el('div', 'set'), key = el('span', 'value');
+    row.append(el('div', '', what), key);
+    node.append(row);
+    rows.push([k, key]);
+  }
+  const row = el('div', 'set');
+  row.append(el('div', '', 'Each can also go on the app wheel'), button('Change keys', () => go('shortcuts')));
+  node.append(row);
+  return { node, draw() { for (const [k, out] of rows) write(out, state.config.keys[k]?.replaceAll('+', ' + ') || 'No key'); } };
+}
+
+/* All pages by name, with what is in them and whether it is on. */
+function everything() {
+  const node = el('div', 'all'), states = [];
+  for (const [name, pages] of GROUPS) {
+    const box = el('div', 'card');
+    box.dataset.item = '';
+    for (const id in pages) {
+      const p = pageOf(id), b = button('', () => go(id), ''), words = el('span'), state = el('small');
+      words.append(el('b', '', p.name), el('small', '', p.what));
+      b.append(words, state);
+      b.dataset.open = id;
+      box.append(b);
+      states.push([p, state]);
+    }
+    const part = el('section');
+    part.append(el('h2', '', name), box);
+    node.append(part);
+  }
+  return { node, draw() { for (const [p, s] of states) write(s, p.about?.(state.config) || ''); } };
+}
 
 /* ---- Parts of a page that are more than one control. Each gives its node and a way to draw it again. ---- */
 
@@ -1419,7 +1601,7 @@ function accents() {
   } };
 }
 /* What a setup may change, to take it back. */
-const LOOKS = ['look', 'taskbar', 'dock', 'glass', 'windows', 'island', 'motion', 'picker', 'switcher', 'overview', 'start', 'tiling', 'grab', 'clipboard', 'snip', 'board', 'replay', 'hours', 'lyrics', 'widgets', 'spaces', 'notes', 'menu', 'curtain', 'handy', 'icons', 'tint', 'folders', 'general'];
+const LOOKS = ['look', 'taskbar', 'dock', 'glass', 'windows', 'island', 'motion', 'picker', 'switcher', 'overview', 'start', 'tiling', 'grab', 'clipboard', 'snip', 'board', 'replay', 'hours', 'lyrics', 'widgets', 'falling', 'spaces', 'notes', 'menu', 'curtain', 'handy', 'icons', 'tint', 'folders', 'general'];
 const picked = c => ({ default: c.wallpaper.default, monitors: c.wallpaper.monitors, playing: c.wallpaper.playing });
 function keepAll() {
   const c = structuredClone(state.config);
@@ -1431,6 +1613,77 @@ function keepAll() {
     if (!same(picked(c), picked(state.config))) change('wallpaper', picked(c));
   };
 }
+/* A small picture of a look, drawn from its settings, so each new one has one. */
+function lookPicture(l) {
+  const at = (path, or) => path.split('.').reduce((o, k) => o?.[k], l) ?? or;
+  const theme = (state.themes || []).find(t => t.id === at('look.colors')) || { base: '#202024', raised: '#35353b', text: '#ededed', accent: '#c8ced8' };
+  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'), c = k => /^#[0-9a-f]{6}$/i.test(theme[k]) ? theme[k] : '#888888';
+  svg.setAttribute('viewBox', '0 0 240 135');
+  const box = (x, y, w, h, r, fill, more = '') => `<rect x="${x}" y="${y}" width="${w}" height="${h}" rx="${r}" fill="${fill}" ${more}/>`;
+  // Others wrote it: only what is known, and numbers.
+  const num = (v, or) => Number.isFinite(v) ? Math.max(0, Math.min(300, v)) : or;
+  const style = at('taskbar.style', 'off'), edge = ['top', 'left', 'right'].find(e => e === Object.values(at('dock.edges', {}))[0]) || 'bottom', dock = style === 'dock';
+  const upright = edge === 'left' || edge === 'right', size = dock ? 9 + Math.min(70, num(at('dock.size'), 48)) / 12 : 9;
+  // Windows, where the bar leaves room.
+  const room = { x: edge === 'left' ? size + 8 : 6, y: edge === 'top' ? size + 5 : 8 };
+  const r = at('windows.corners') === 'square' ? 0 : 4, line = at('windows.borders') ? `stroke="${c('accent')}" stroke-width="1.5"` : `stroke="${c('text')}" stroke-opacity=".14"`;
+  const win = (x, y, w, h, on) => box(x, y, w, h, r, c('base'), on ? line : `stroke="${c('text')}" stroke-opacity=".14"`) + box(x + 6, y + 6, w * .35, 3, 1.5, c('text'), 'opacity=".8"') + box(x + 6, y + 13, w * .6, 2.5, 1.2, c('text'), 'opacity=".35"') + box(x + 6, y + 18.500, w * .5, 2.5, 1.2, c('text'), 'opacity=".35"');
+  let out = box(0, 0, 240, 135, 0, c('raised')) + `<path d="M0 104 62 58l42 32 50-50 86 66v29H0z" fill="${c('accent')}" opacity=".16"/><path d="M0 122 80 84l60 30 58-34 42 26v29H0z" fill="${c('base')}" opacity=".55"/>`;
+  const clock = at('widgets.clock', {}), face = FACES.find(f => f[0] === (clock.face || 'large'));
+  const has = clock.on && face;
+  if (at('tiling.on')) {
+    const w = 240 - room.x - 6, h = 135 - room.y - (edge === 'bottom' ? size + 8 : 6), half = (w - 5) / 2;
+    out += win(room.x, room.y + (has ? h * .5 : 0), half, has ? h * .5 : h, true) + win(room.x + half + 5, room.y + (has ? h * .5 : 0), half, has ? h * .5 : h);
+  } else out += has ? win(132 + (upright ? 8 : 0), 66, 82, 44, true) : win(96, 42, 104, 60) + win(46, 26, 104, 62, true);
+  if (has) {
+    const k = .8 * Math.min(1.3, num(clock.size, 100) / 100), x = Math.max(4, Math.min(236 - 120 * k, 240 * num(clock.x, 50) / 100 - 60 * k)), y = Math.max(room.y, Math.min(70, 135 * num(clock.y, 28) / 100 - 33 * k));
+    const ink = /^#[0-9a-f]{6}$/i.test(clock.color) ? clock.color : '#ffffff';
+    out += `<g transform="translate(${x} ${y}) scale(${k})" style="color:${ink};fill:${ink}" fill="${ink}">${face[2]}</g>`;
+  }
+  if (style !== 'off') {
+    const n = 7, step = size * (dock ? .82 : .8), long = dock ? n * step + 5 : 240, icon = size * .55;
+    const [x, y] = dock ? { bottom: [120 - long / 2, 132 - size], top: [120 - long / 2, 3], left: [3, 67 - long / 2], right: [237 - size, 67 - long / 2] }[edge] : { bottom: [0, 135 - size], top: [0, 0], left: [0, 0], right: [240 - size, 0] }[edge];
+    const whole = dock ? long : upright ? 135 : 240, from = (whole - n * step + step - icon) / 2;
+    out += upright ? box(x, y, size, whole, dock ? 4 : 0, c('base'), 'opacity=".92"') : box(x, y, whole, size, dock ? 4 : 0, c('base'), 'opacity=".92"');
+    for (let i = 0; i < n; i++) {
+      const a = from + i * step, b = (size - icon) / 2;
+      out += upright ? box(x + b, y + a, icon, icon, 1.5, i ? c('text') : c('accent'), i ? 'opacity=".75"' : '') : box(x + a, y + b, icon, icon, 1.5, i ? c('text') : c('accent'), i ? 'opacity=".75"' : '');
+    }
+  } else out += box(0, 126, 240, 9, 0, '#1c1c1f') + [0, 1, 2, 3, 4].map(i => box(102 + i * 8, 128, 5, 5, 1, i ? '#d8d8dc' : '#4cc2ff')).join('');
+  if (at('island.on') && edge !== 'top') out += box(104, 3, 32, 7, 3.5, '#000');
+  const fall = { snow: '#ffffff', leaves: '#e0852f', petals: '#ffc4d8' }[at('falling.what')];
+  if (fall) for (let i = 0; i < 26; i++) {
+    const x = i * 97 % 236 + 2, y = i * 53 % 118 + 4, k = 1.3 + i % 3 * .5;
+    out += at('falling.what') === 'snow' ? `<circle cx="${x}" cy="${y}" r="${k}" fill="${fall}" opacity=".9"/>` : `<ellipse cx="${x}" cy="${y}" rx="${k * 1.8}" ry="${k * .8}" transform="rotate(${i * 47} ${x} ${y})" fill="${fall}"/>`;
+  }
+  svg.innerHTML = out;
+  return svg;
+}
+const BEFORE = 'Before the gallery';
+function gallery() {
+  const node = el('div'), grid = el('div', 'gallery'), foot = el('div', 'btns');
+  foot.append(button('Send yours', () => { send({ do: 'look-send' }); toast('Your look is copied. Paste it on the page that opens.'); }, 'btn'));
+  node.append(grid, foot, el('p', 'hint', 'Sending opens a page on GitHub, where you need an account. It holds the look only: no wallpaper, pins or names of monitors.'));
+  let used = 0, asked = false;
+  const use = l => {
+    const back = keepAll();
+    mine.clear();
+    // Trying several in a row, the way back is still to the first.
+    if (Date.now() - used > 6e5) send({ do: 'profile-save', name: BEFORE });
+    used = Date.now();
+    send({ do: 'profile-use', name: l.name });
+    toast(`${l.name} is in use`, back);
+  };
+  return { node, draw() {
+    if (!asked) { asked = true; send({ do: 'looks' }); }
+    const all = state.gallery || [];
+    rebuild(grid, [all, (state.themes || []).length], () => all.map(l => {
+      const b = named(button('', () => use(l), ''), 'look ' + l.name, `Use ${l.name}`);
+      b.append(lookPicture(l.look), el('strong', '', l.name), el('span', '', l.about), ...(l.by && l.by !== 'RustPaper' ? [el('small', '', `by ${l.by}`)] : []));
+      return b;
+    }));
+  } };
+}
 function setups() {
   const node = el('div'), list = el('div'), form = el('form', 'add'), name = el('input'), save = el('button', 'btn', 'Save');
   Object.assign(name, { type: 'text', required: true, maxLength: 40, placeholder: 'Name', ariaLabel: 'Name of the setup' });
@@ -1439,7 +1692,7 @@ function setups() {
   files.style.marginTop = '12px';
   form.append(name, save);
   node.append(el('p', 'hint', 'Saves how your desktop looks now, to come back to it later'), form, list, files, el('p', 'hint', 'A setup file has the look, the colors and the wallpaper, and nothing about you or your PC'));
-  const all = () => state.profiles || Object.keys(state.config.profiles || {}), ready = () => state.profiles_ready || [];
+  const all = () => state.profiles || Object.keys(state.config.profiles || {});
   name.oninput = () => write(save, all().includes(name.value.trim()) ? 'Replace' : 'Save');
   form.onsubmit = e => {
     e.preventDefault();
@@ -1451,12 +1704,11 @@ function setups() {
     toast(`${n} saved`);
   };
   return { node, draw() {
-    rebuild(list, [all(), ready()], () => [...all(), ...ready()].map((n, i) => {
+    rebuild(list, all(), () => all().map(n => {
       const row = el('div', 'row', n), btns = el('div', 'btns');
       const use = button('Use', () => { const back = keepAll(); mine.clear(); send({ do: 'profile-use', name: n }); toast(`${n} is in use`, back); });
       btns.append(named(use, 'use ' + n, `Use ${n}`));
       row.append(btns);
-      if (i >= all().length) return row;
       const drop = sure(button('Delete'), 'Click again to delete', () => send({ do: 'profile-drop', name: n }));
       btns.append(named(button('Share', () => send({ do: 'setup-export', name: n })), 'share ' + n, `Save ${n} as a file`), named(drop, 'drop ' + n));
       drop.title = `Delete ${n}`;
@@ -1508,6 +1760,88 @@ function layouts() {
 }
 function flows() { return tiles('windows.motion', [['smooth', 'Shrink', 't-smooth'], ['genie', 'Pour like liquid', 't-genie']]); }
 function looks() { return tiles('look.theme', [['graphite', 'Graphite', 't-graphite'], ['glass', 'Liquid glass', 't-liquid']]); }
+/* The bar: its edge on each monitor, and the parts beside the apps. */
+const EDGES = [['bottom', 'Bottom'], ['top', 'Top'], ['left', 'Left'], ['right', 'Right']];
+function barEdges() {
+  const node = el('div');
+  return { node, draw() {
+    const main = mainScreen()?.id;
+    rebuild(node, [state.monitors, state.config.dock.edges, main], () => [...state.monitors].sort((a, b) => (b === main) - (a === main)).map(id => {
+      const row = el('label', 'row', state.monitors.length > 1 ? label(id) : 'Edge of the screen'), s = named(el('select'), 'edge ' + id);
+      const first = id === main;
+      options(s, first ? EDGES : [['off', 'No bar'], ...EDGES], state.config.dock.edges[id] || (first ? 'bottom' : 'off'));
+      s.onchange = () => {
+        const all = { ...state.config.dock.edges, [id]: s.value };
+        // What is usual need not be kept.
+        for (const m in all) if (all[m] === (m === main ? 'bottom' : 'off')) delete all[m];
+        set('dock.edges', all);
+      };
+      row.append(s);
+      return row;
+    }));
+  } };
+}
+const PARTS = { stats: 'Processor, graphics, memory', tray: 'Small icons', signs: 'Network, sound, battery', clock: 'Clock', music: 'Music', weather: 'Weather' };
+const shownParts = c => [...c.dock.left, ...c.dock.right].filter(p => p !== 'stats' || c.dock.stats);
+function barParts() {
+  const node = el('div', 'parts');
+  const now = () => {
+    const d = state.config.dock, on = p => PARTS[p] && (p !== 'stats' || d.stats);
+    const left = d.left.filter(on), right = d.right.filter(on);
+    return [left, right, Object.keys(PARTS).filter(p => !left.includes(p) && !right.includes(p))];
+  };
+  const put = (p, zone, at) => {
+    const all = now().map(z => z.filter(x => x !== p));
+    all[zone].splice(at, 0, p);
+    const was = { left: state.config.dock.left, right: state.config.dock.right, stats: state.config.dock.stats };
+    const next = { left: all[0], right: all[1], stats: !all[2].includes('stats') };
+    if (!same(was, next)) for (const k in next) if (!same(was[k], next[k])) set('dock.' + k, next[k]);
+  };
+  let held = null;
+  return { node, draw() {
+    const main = mainScreen()?.id, upright = ['left', 'right'].includes(state.config.dock.edges[main]);
+    rebuild(node, [now(), upright], () => now().map((parts, zone) => {
+      const box = el('div', 'zone'), row = el('div', 'chips');
+      box.append(el('small', 'hint', [upright ? 'Top end' : 'Left end', upright ? 'Bottom end' : 'Right end', 'Not shown'][zone]), row);
+      // Before the chip whose middle is right of the mouse.
+      const spot = e => { const all = [...row.children].filter(c => c !== held?.chip && c.matches('.chip')); const i = all.findIndex(c => { const r = c.getBoundingClientRect(); return e.clientY < r.top || e.clientY < r.bottom && e.clientX < r.left + r.width / 2; }); return i < 0 ? all.length : i; };
+      box.ondragover = e => { if (held) { e.preventDefault(); box.classList.add('over'); } };
+      box.ondragleave = e => { if (!box.contains(e.relatedTarget)) box.classList.remove('over'); };
+      box.ondrop = e => { e.preventDefault(); box.classList.remove('over'); if (held) { const p = held.p, at = spot(e); held = null; put(p, zone, at); } };
+      row.append(...parts.map((p, i) => {
+        const chip = named(el('button', 'chip', PARTS[p]), 'part ' + p);
+        chip.type = 'button';
+        chip.draggable = true;
+        chip.ondragstart = e => { held = { p, chip }; e.dataTransfer.effectAllowed = 'move'; e.dataTransfer.setData('text/plain', p); chip.classList.add('held'); };
+        chip.ondragend = () => { held = null; chip.classList.remove('held'); };
+        chip.onkeydown = e => {
+          const to = { ArrowLeft: [zone, i - 1], ArrowRight: [zone, i + 1], ArrowUp: [zone - 1, 0], ArrowDown: [zone + 1, 0] }[e.key];
+          if (!to) return;
+          e.preventDefault();
+          if (to[0] < 0 || to[0] > 2 || to[1] < 0) return;
+          put(p, to[0], to[1]);
+        };
+        return chip;
+      }));
+      if (!parts.length) row.append(el('small', 'hint', 'Drop something here'));
+      return box;
+    }));
+  } };
+}
+const trayAll = () => { const all = new Map((state.tray || []).map(t => [t[0], t[1]])); for (const q of state.config.dock.quiet) if (!all.has(q)) all.set(q, ''); return [...all].sort(); };
+function trayApps() {
+  const node = el('div');
+  return { node, draw() {
+    rebuild(node, [trayAll().map(t => t[0]), state.config.dock.quiet], () => trayAll().map(([file, tip]) => {
+      const row = el('label', 'row', tip || file.replace(/\.exe$/, '')), box = named(el('input'), 'tray ' + file);
+      box.type = 'checkbox';
+      box.checked = !state.config.dock.quiet.includes(file);
+      box.onchange = () => { const rest = state.config.dock.quiet.filter(q => q !== file); set('dock.quiet', box.checked ? rest : [...rest, file]); };
+      row.append(box);
+      return row;
+    }));
+  } };
+}
 function iconsLeft() {
   const node = el('select');
   options(node, [['left', 'Left'], ['center', 'Center']]);
@@ -2067,6 +2401,25 @@ function pointers() {
 
 /* Where each widget is: dragged in a picture of its monitor, or moved with the keys. */
 const WIDGETS = { clock: ['Clock', 22, 18], bars: ['Music bars', 32, 12], stats: ['PC load', 16, 18], song: ['Now playing', 22, 12], games: ['Games', 17, 24], lyrics: ['Lyrics', 48, 12] };
+/* The designs of the clock, each drawn small. */
+const face = (inner, box = '0 0 120 66') => `<svg viewBox="${box}" aria-hidden="true">${inner}</svg>`;
+const say = (x, y, size, text, more = '') => `<text x="${x}" y="${y}" font-size="${size}" ${more}>${text}</text>`;
+const mid = 'text-anchor="middle"';
+const FACES = [
+  ['large', 'Large', say(60, 40, 32, '21:47', mid + ' font-weight="500"') + say(60, 54, 7, 'Wednesday, 24 September', mid)],
+  ['thin', 'Thin', say(60, 42, 38, '21:47', mid + ' font-weight="200"') + say(60, 56, 6, 'Wednesday', mid + ' letter-spacing="2"')],
+  ['stacked', 'Stacked', say(42, 31, 32, '21', 'font-weight="700"') + say(42, 58, 32, '47', 'font-weight="200"')],
+  ['weekday', 'Weekday', say(61, 34, 15, 'WEDNESDAY', mid + ' font-weight="600" letter-spacing="2.500"') + say(60, 48, 7, '24 September', mid)],
+  ['words', 'Words', say(16, 32, 24, 'nine', 'font-weight="700"') + say(16, 52, 18, 'forty seven', 'font-weight="300"')],
+  ['line', 'Side by side', say(8, 42, 24, '21:47', 'font-weight="600"') + '<path d="M74 22v24" stroke="currentColor" stroke-width="1.500"/>' + say(80, 32, 8, 'Wed', 'font-weight="600"') + say(80, 44, 7, '24 Sep')],
+  ['serif', 'Serif', say(60, 42, 32, '21:47', mid + ' font-family="Georgia"') + say(60, 55, 7, '24 September', mid + ' font-family="Georgia"')],
+  ['flip', 'Flip cards', '<rect x="14" y="12" width="44" height="42" rx="6" fill="#111"/><rect x="62" y="12" width="44" height="42" rx="6" fill="#111"/>' + say(36, 44, 31, '21', mid + ' font-weight="700" style="fill:#fff"') + say(84, 44, 31, '47', mid + ' font-weight="700" style="fill:#fff"') + '<path d="M14 33h92" stroke="#000" stroke-width="1.200"/>'],
+  ['hands', 'With hands', '<circle cx="60" cy="33" r="25" fill="none" stroke="currentColor" stroke-width="3" stroke-dasharray="1.200 11.890"/><path d="M60 33l-10-5M60 33l-20-4" stroke="currentColor" stroke-width="2.200" stroke-linecap="round"/>'],
+  ['ring', 'Ring', '<circle cx="60" cy="33" r="26" fill="none" stroke="currentColor" stroke-width="2.500" opacity=".25"/><circle cx="60" cy="33" r="26" fill="none" stroke="currentColor" stroke-width="2.500" stroke-dasharray="128 164" transform="rotate(-90 60 33)"/>' + say(60, 38, 14, '21:47', mid + ' font-weight="600"')],
+  ['dots', 'Dots', [0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111].flatMap((l, y) => [0, 1, 2, 3, 4].map(x => `<circle cx="${30 + x * 6}" cy="${15 + y * 6}" r="2.200" opacity="${l >> (4 - x) & 1 ? 1 : .15}"/>`)).join('') + [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110].flatMap((l, y) => [0, 1, 2, 3, 4].map(x => `<circle cx="${66 + x * 6}" cy="${15 + y * 6}" r="2.200" opacity="${l >> (4 - x) & 1 ? 1 : .15}"/>`)).join('')],
+  ['segments', 'Segments', '<path d="M38 14h12M52 16v14M38 32h12M36 34v14M38 50h12M82 16v14M82 34v14" stroke="currentColor" stroke-width="4" stroke-linecap="round"/><circle cx="66" cy="26" r="2"/><circle cx="66" cy="39" r="2"/>'],
+  ['terminal', 'Terminal', say(18, 20, 8, '$ date', 'font-family="Cascadia Mono, Consolas" style="fill:#3fa35c"') + say(18, 40, 19, '21:47', 'font-family="Cascadia Mono, Consolas" font-weight="600"') + say(18, 54, 7.5, 'Wed 24 Sep', 'font-family="Cascadia Mono, Consolas"')],
+];
 function widgets() {
   const node = el('div'), places = el('div'), title = el('p', 'hint'), card = el('div', 'card');
   places.id = 'places';
@@ -2087,6 +2440,7 @@ function widgets() {
     }
     keep('widgets.' + k, { ...all()[k], ...values, ...m === main() && !all()[k].monitor ? {} : { monitor: m } });
   };
+  let clock = () => {};
   const parts = Object.entries(WIDGETS).map(([k, [name]]) => {
     const on = named(el('input'), 'widget ' + k), size = named(el('input'), 'widget size ' + k), out = el('span', 'value num');
     on.type = 'checkbox';
@@ -2102,6 +2456,35 @@ function widgets() {
     const a = row('', name, on), b = row(' slider', name + ' size', size, out);
     card.append(a, b);
     if (tip) a.firstChild.append(tip);
+    if (k === 'clock') {
+      const box = el('div', 'set wide'), all = el('div', 'tiles faces');
+      const looks = FACES.map(([v, title, inner]) => {
+        const t = named(button('', () => put(k, now(), { face: v }), ''), 'face ' + v), pic = el('i');
+        pic.innerHTML = face(inner);
+        t.append(pic, title);
+        t.dataset.value = v;
+        return t;
+      });
+      all.role = 'group';
+      all.ariaLabel = 'Design of the clock';
+      all.append(...looks);
+      box.append(el('span', '', 'Design'), all);
+      const paint = named(el('input'), 'clock color'), plain = named(button('White', () => put(k, now(), { color: '' })), 'clock white');
+      paint.type = 'color';
+      paint.oninput = () => put(k, now(), { color: paint.value }, false);
+      paint.onchange = () => put(k, now(), { color: paint.value });
+      const dye = el('div', 'btns');
+      dye.append(paint, plain);
+      const c = el('label', 'set');
+      c.append(el('span', '', 'Clock color'), dye);
+      card.append(box, c);
+      clock = w => {
+        box.hidden = c.hidden = !w.on;
+        for (const t of looks) t.ariaPressed = String(t.dataset.value === w.face);
+        if (document.activeElement !== paint) paint.value = w.color || '#ffffff';
+        plain.hidden = !w.color;
+      };
+    }
     return { k, tip, on, size, out, b };
   });
   const chips = new Map();
@@ -2146,6 +2529,7 @@ function widgets() {
       const w = of(p.k, m);
       p.on.checked = w.on;
       p.b.hidden = !w.on;
+      if (p.k === 'clock') clock(w);
       if (p.tip) p.tip.hidden = !w.on || state.config.lyrics.on;
       if (!p.size.resting()) p.size.value = w.size;
       shown(p.size, p.out, { unit: '%' });
@@ -2224,7 +2608,7 @@ function schedule() {
     }));
   } };
 }
-const PLACE = 'Latitude and longitude, like 52.52, 13.40. Only for sunrise and sunset, it never leaves this PC.';
+const PLACE = 'Latitude and longitude, like 52.52, 13.40. It stays on this PC, except for the weather on the bar: that asks open-meteo.com, with the place rounded to about 10 km.';
 let placeHint = PLACE;
 function place() {
   const node = el('input');
@@ -2239,7 +2623,7 @@ function place() {
 }
 
 /* Shortcuts: click one, then press the keys. */
-const SHORTCUTS = { fix: 'Fix what I typed', again: 'Reopen what I closed', pick: 'Choose a wallpaper', next: 'Next wallpaper', previous: 'Previous wallpaper', pause: 'Pause or resume wallpapers', favorite: 'Add to favorites', mute: 'Mute or unmute wallpapers', mic: 'Mute or unmute the microphone', top: 'Keep the window in use on top', scratch: 'Bring up the scratchpad app', quick: 'Quick settings', wheel: 'App wheel, hold it and flick the mouse', board: 'Soundboard', replay: 'Save the last moments as a video', color: 'Copy a color from the screen', mini: 'Small live view of the window in use', plain: 'Paste only the text', awake: 'Keep the PC awake', curtain: 'Lock screen' };
+const SHORTCUTS = { fix: 'Fix what I typed', again: 'Reopen what I closed', find: 'Find any file', phone: 'Send to phone', pick: 'Choose a wallpaper', next: 'Next wallpaper', previous: 'Previous wallpaper', pause: 'Pause or resume wallpapers', favorite: 'Add to favorites', mute: 'Mute or unmute wallpapers', mic: 'Mute or unmute the microphone', top: 'Keep the window in use on top', scratch: 'Bring up the scratchpad app', quick: 'Quick settings', wheel: 'App wheel, hold it and flick the mouse', board: 'Soundboard', replay: 'Save the last moments as a video', color: 'Copy a color from the screen', mini: 'Small live view of the window in use', plain: 'Paste only the text', awake: 'Keep the PC awake', curtain: 'Lock screen' };
 const SOUND = 'sound:';
 const soundOf = n => state.config.board.sounds.find(s => SOUND + s.name === n);
 const keysOf = n => n.startsWith(SOUND) ? soundOf(n)?.key || '' : state.config.keys[n] || '';
@@ -2972,7 +3356,8 @@ function receive(raw) {
   state = data;
   if (first) {
     memory = data.memory || {};
-    page = pageOf(memory.page) ? memory.page : 'library';
+    page = memory.home && pageOf(memory.page) ? memory.page : 'home';
+    remember({ home: true });
   }
   if (!state.screens.some(s => s.id === selected)) selected = mainScreen()?.id;
   if (first) { $('#loading').hidden = true; go(page); }

@@ -8,7 +8,7 @@ use std::{
         Mutex, Once,
         atomic::{AtomicBool, AtomicU32, Ordering::SeqCst},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use anyhow::Result;
@@ -83,8 +83,45 @@ fn wake(what: u32) {
     let _ = unsafe { PostThreadMessageW(THREAD.load(SeqCst), what, WPARAM(0), LPARAM(0)) };
 }
 
+type Undo = Box<dyn FnOnce() -> Result<()> + Send>;
+/// Things of ours that can be taken back, and when they were done.
+static UNDO: Mutex<Vec<(Instant, String, Undo)>> = Mutex::new(Vec::new());
+/// After that the key is for closed windows again.
+const FRESH: Duration = Duration::from_secs(300);
+
+/// The same key takes this back, for a while. What to say about it: how.
+pub fn offer(done: &str, back: impl FnOnce() -> Result<()> + Send + 'static) -> String {
+    let mut all = UNDO.lock().unwrap();
+    all.push((Instant::now(), done.into(), Box::new(back)));
+    if all.len() > 20 {
+        drop(all.remove(0));
+    }
+    let key = KEY.lock().unwrap();
+    if key.is_empty() { String::new() } else { format!(". {} takes it back", key.replace('+', " + ")) }
+}
+
+/// The shortcut for it, to tell people.
+static KEY: Mutex<String> = Mutex::new(String::new());
+
+pub fn set_key(key: &str) {
+    *KEY.lock().unwrap() = key.into();
+}
+
+fn undo() -> bool {
+    let last = UNDO.lock().unwrap().pop().filter(|u| u.0.elapsed() < FRESH);
+    let Some((_, text, back)) = last else { return false };
+    crate::load::spawn(move || match back() {
+        Ok(()) => toast::say(text),
+        Err(e) => toast::say(format!("That cannot be taken back: {e:#}")),
+    });
+    true
+}
+
 /// The one closed last is opened again.
 pub fn back() {
+    if undo() {
+        return;
+    }
     if !ON.load(SeqCst) {
         return toast::say("Reopening is turned off in the settings");
     }

@@ -62,6 +62,14 @@ pub fn all() -> Vec<Small> {
     all.iter().filter(|s| !s.hidden && s.icon.is_some()).cloned().collect()
 }
 
+/// The programs with icons, by file, and what they call themselves.
+pub fn programs() -> Vec<(String, String)> {
+    let mut all: Vec<(String, String)> = all().iter().map(|s| (s.program(), s.tip.lines().next().unwrap_or("").to_string())).filter(|p| !p.0.is_empty()).collect();
+    all.sort();
+    all.dedup_by(|a, b| a.0 == b.0);
+    all
+}
+
 #[derive(Clone, Copy, PartialEq)]
 pub enum Press {
     Left,
@@ -70,6 +78,14 @@ pub enum Press {
 }
 
 impl Small {
+    /// The file of its program, without the folder.
+    pub fn program(&self) -> String {
+        let mut process = 0;
+        unsafe { GetWindowThreadProcessId(HWND(self.window as usize as _), Some(&mut process)) };
+        let file = crate::status::file_of(process).unwrap_or_default();
+        file.rsplit('\\').next().unwrap_or("").to_lowercase()
+    }
+
     /// Tell the program, the way Windows does.
     pub fn press(&self, how: Press, (x, y): (i32, i32)) {
         let window = HWND(self.window as usize as _);

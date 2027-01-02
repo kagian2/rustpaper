@@ -31,12 +31,12 @@ use crate::{
     apps, clips,
     cmd::{self, Cmd},
     colors::Rgb,
-    config, dock,
+    config::{self, Edge, Opens}, dock,
     find::{self, Kind, kind},
     games, hours,
     icons::{self, Icon},
     island::{DAYS, MONTHS, Spring, clock_text},
-    pack, paint::{self, Align, Canvas, Layer, WHITE, rect},
+    pack, paint::{self, Align, Canvas, Layer, WHITE, faded, rect},
     platform,
     popup::{self, Popup, inside, row},
     sums, tap,
@@ -53,23 +53,17 @@ const FOOT: f32 = 64.0;
 /// The chosen programs: where they start, and one of them.
 const COLUMNS: usize = 6;
 const CELL: (f32, f32) = (92.0, 100.0);
-const GRID: (f32, f32) = ((W - COLUMNS as f32 * CELL.0) / 2.0, 180.0);
 const ICON: f32 = 44.0;
-/// The same for lists.
-const LIST: f32 = 120.0;
 const ROW: f32 = 44.0;
 const SMALL: f32 = 28.0;
 /// And for what was copied, where pictures need some room.
 const CLIP: f32 = 58.0;
-/// The page with games: how many are in a row, one of them with its name, and
-/// its cover. The outer covers line up with the text above.
-const ACROSS: usize = 5;
+/// A game with its name, and its cover. The outer covers line up with the text
+/// above.
 const TILE: (f32, f32) = (104.0, 200.0);
-const COVER: (f32, f32) = (2.0 * ICON, 3.0 * ICON);
+const COVER: (f32, f32) = (88.0, 132.0);
 /// Marks the id of a game when its cover is meant.
 const ART: &str = "cover ";
-/// The letters at the right of all apps.
-const LETTERS: f32 = W - 36.0;
 /// How many programs are chosen for those who did not choose any.
 const FEW: usize = COLUMNS * 2;
 /// Name lists change when programs are installed.
@@ -229,6 +223,9 @@ fn seeker(asked: Receiver<(String, bool)>, news: Sender<News>) {
             find::suggestions(&typed).map(|a| News::Asks(typed, a))
         } else {
             (|| {
+                if let Some(all) = crate::index::find(&typed, None, find::dull, 40) {
+                    return Ok(News::Files(typed.clone(), all.into_iter().map(|f| (f.name, f.path)).collect()));
+                }
                 if index.is_none() {
                     index = Some(find::Files::open()?);
                 }
@@ -479,6 +476,9 @@ enum Spot {
 }
 
 struct Menu {
+    f: Form,
+    /// Colors of tiles, from their icons.
+    hues: RefCell<HashMap<String, D2D1_COLOR_F>>,
     apps: Vec<App>,
     few: Vec<String>,
     /// Last played first; and all that typing finds, if there are any.
@@ -526,25 +526,118 @@ enum Act {
     Do(Do),
 }
 
-/// The link at the right, above the programs.
-const ALL: D2D_RECT_F = D2D_RECT_F { left: W - LINE - 84.0, top: 124.0, right: W - LINE + 12.0, bottom: 156.0 };
-/// To what was copied, left of that.
-const CLIPS: D2D_RECT_F = D2D_RECT_F { left: ALL.left - 100.0, top: ALL.top, right: ALL.left - 4.0, bottom: ALL.bottom };
-/// To the games, left of all that.
-fn games_link() -> D2D_RECT_F {
-    let right = if clips::on() { CLIPS.left } else { ALL.left } - 4.0;
-    D2D_RECT_F { left: right - 72.0, right, ..ALL }
+/// How large it is in one of its styles, and where things are.
+#[derive(Clone, Copy, PartialEq, Debug)]
+struct Form {
+    style: Opens,
+    w: f32,
+    h: f32,
+    /// Where text begins and ends.
+    l: f32,
+    r: f32,
+    /// The top of the large line: the clock, what is typed, or the name of a page.
+    head: f32,
+    /// The links above the programs, the programs, and the lists of other pages.
+    links: f32,
+    grid: f32,
+    list: f32,
+    foot: f32,
+    columns: usize,
+    cell: (f32, f32),
+    icon: f32,
+    /// Games in a row.
+    across: usize,
 }
-/// The arrow back from all apps.
-const BACK: D2D_RECT_F = D2D_RECT_F { left: LINE - 12.0, top: 54.0, right: LINE + 24.0, bottom: 90.0 };
-const USER: D2D_RECT_F = D2D_RECT_F { left: LINE - 8.0, top: H - 54.0, right: LINE + 160.0, bottom: H - 14.0 };
-const POWER: D2D_RECT_F = D2D_RECT_F { left: W - LINE - 26.0, top: H - 52.0, right: W - LINE + 10.0, bottom: H - 16.0 };
-/// Where small menus may be.
-const ROOM: D2D_RECT_F = D2D_RECT_F { left: 8.0, top: 8.0, right: W - 8.0, bottom: H - 8.0 };
+
+impl Form {
+    /// For a monitor of this size, of which something takes `bar` at the bottom.
+    fn of(style: Opens, (w, h): (f32, f32), bar: f32) -> Self {
+        let card = Self {
+            style, w: W, h: H, l: LINE, r: W - LINE, head: 44.0, links: 124.0, grid: 180.0, list: 120.0, foot: FOOT, columns: COLUMNS, cell: CELL, icon: ICON, across: 5,
+        };
+        match style {
+            Opens::Card => card,
+            Opens::Full => {
+                let columns = ((w * 0.72 / 140.0) as usize).clamp(4, 10);
+                let wide = columns as f32 * 140.0;
+                let (l, head) = ((w - wide) / 2.0 + 34.0, (h * 0.07).max(44.0));
+                Self {
+                    w, h, l, r: w - l, head, links: head + 80.0, grid: head + 144.0, list: head + 84.0, foot: bar + FOOT + 12.0, columns, cell: (140.0, 136.0), icon: 72.0,
+                    across: ((wide - 40.0) / TILE.0) as usize, ..card
+                }
+            }
+            Opens::List => Self {
+                w: 380.0, h: 580.0, l: 44.0, r: 336.0, head: 24.0, links: 78.0, grid: 118.0, list: 92.0, columns: 1, cell: (W, ROW), icon: SMALL, across: 2, ..card
+            },
+            Opens::Tiles => Self { w: 660.0, h: 600.0, l: 42.0, r: 618.0, grid: 176.0, columns: 4, cell: (TILED, TILED), icon: 40.0, ..card },
+            Opens::Small => Self { w: 480.0, h: 396.0, l: 40.0, r: 440.0, head: 24.0, links: 78.0, grid: 120.0, list: 92.0, columns: 4, cell: (100.0, CELL.1), across: 4, ..card },
+        }
+    }
+
+    fn wide(&self) -> f32 {
+        self.r - self.l
+    }
+
+    /// Where lists end.
+    fn end(&self) -> f32 {
+        self.h - self.foot
+    }
+
+    /// The link at the right, above the programs.
+    fn all(&self) -> D2D_RECT_F {
+        rect(self.r - 84.0, self.links, 96.0, 32.0)
+    }
+
+    /// To what was copied, left of that.
+    fn clips(&self) -> D2D_RECT_F {
+        rect(self.r - 184.0, self.links, 96.0, 32.0)
+    }
+
+    /// To the games, left of all that.
+    fn games(&self) -> D2D_RECT_F {
+        let right = if clips::on() { self.clips().left } else { self.all().left } - 4.0;
+        rect(right - 72.0, self.links, 72.0, 32.0)
+    }
+
+    /// The arrow back from all apps.
+    fn back(&self) -> D2D_RECT_F {
+        rect(self.l - 12.0, self.head + 10.0, 36.0, 36.0)
+    }
+
+    fn user(&self) -> D2D_RECT_F {
+        rect(self.l - 8.0, self.end() + 10.0, 168.0, 40.0)
+    }
+
+    fn power(&self) -> D2D_RECT_F {
+        rect(self.r - 26.0, self.end() + 12.0, 36.0, 36.0)
+    }
+
+    /// Where small menus may be.
+    fn room(&self) -> D2D_RECT_F {
+        rect(8.0, 8.0, self.w - 16.0, self.h - 16.0)
+    }
+
+    /// Where the letters beside all apps begin.
+    fn letters(&self) -> f32 {
+        self.r + 20.0
+    }
+
+    /// There is no room for a large clock.
+    fn tight(&self) -> bool {
+        matches!(self.style, Opens::List | Opens::Small)
+    }
+}
+
+/// A place for a tile, with the gap beside it.
+const TILED: f32 = 116.0;
+/// How many places each tile of a row takes.
+const WIDE: [[u32; 4]; 3] = [[2, 1, 1, 1], [1, 1, 1, 2], [1, 2, 1, 1]];
 
 impl Menu {
     fn new() -> Self {
         Self {
+            f: Form::of(Opens::Card, (1920.0, 1080.0), 0.0),
+            hues: RefCell::default(),
             apps: Vec::new(),
             few: Vec::new(),
             games: Vec::new(),
@@ -705,7 +798,7 @@ impl Menu {
         if covers.clone().count() < 60 {
             return Vec::new();
         }
-        let near = |i: usize| (-2.0 * H..3.0 * H).contains(&self.place(i).top);
+        let near = |i: usize| (-2.0 * self.f.h..3.0 * self.f.h).contains(&self.place(i).top);
         let near: HashSet<&str> = self.games.iter().enumerate().filter(|(i, _)| near(*i)).map(|(_, g)| g.1.as_str()).collect();
         covers.filter(|k| !near.contains(&k[ART.len()..])).cloned().collect()
     }
@@ -742,7 +835,15 @@ impl Menu {
 
     fn shown(&self) -> Vec<&App> {
         match self.view() {
-            View::Home => self.chosen().iter().filter_map(|p| self.apps.iter().chain(&self.games).find(|a| a.1 == *p)).collect(),
+            View::Home => {
+                let first = self.chosen();
+                let mut all: Vec<&App> = first.iter().filter_map(|p| self.apps.iter().chain(&self.games).find(|a| a.1 == *p)).collect();
+                if self.f.style == Opens::Full {
+                    // There is room for all of them.
+                    all.extend(self.apps.iter().filter(|a| !first.contains(&a.1)));
+                }
+                all
+            }
             View::Found | View::Web | View::Clips => self.found.iter().collect(),
             View::All => self.apps.iter().collect(),
             View::Games => self.games.iter().collect(),
@@ -761,29 +862,34 @@ impl Menu {
         all
     }
 
-    fn letter_place(i: usize, count: usize) -> D2D_RECT_F {
-        let tall = ((H - FOOT - LIST) / count.max(1) as f32).min(20.0);
-        rect(LETTERS, LIST + i as f32 * tall, 20.0, tall)
+    fn letter_place(&self, i: usize, count: usize) -> D2D_RECT_F {
+        let tall = ((self.f.end() - self.f.list) / count.max(1) as f32).min(20.0);
+        rect(self.f.letters(), self.f.list + i as f32 * tall, 20.0, tall)
     }
 
     /// How many are in a row, how tall it is, and where the first one starts.
     fn lines(&self) -> (usize, f32, f32) {
         match self.view() {
-            View::Home => (COLUMNS, CELL.1, GRID.1),
-            View::Clips => (1, CLIP, LIST),
-            View::Games => (ACROSS, TILE.1, LIST),
-            _ => (1, ROW, LIST),
+            View::Home => (self.f.columns, self.f.cell.1, self.f.grid),
+            View::Clips => (1, CLIP, self.f.list),
+            View::Games => (self.f.across, TILE.1, self.f.list),
+            _ => (1, ROW, self.f.list),
         }
     }
 
     fn place(&self, i: usize) -> D2D_RECT_F {
         let (columns, tall, top) = self.lines();
         let y = top + (i / columns) as f32 * tall - self.scroll.at;
+        if self.f.style == Opens::Tiles && self.view() == View::Home {
+            let row = WIDE[i / 4 % 3];
+            let before: u32 = row[..i % 4].iter().sum();
+            return rect(self.f.l + before as f32 * TILED, y, row[i % 4] as f32 * TILED - 4.0, TILED - 4.0);
+        }
         if columns == 1 {
-            rect(LINE - 12.0, y, W - 2.0 * LINE + 24.0, tall)
+            rect(self.f.l - 12.0, y, self.f.wide() + 24.0, tall)
         } else {
-            let wide = if columns == ACROSS { TILE.0 } else { CELL.0 };
-            rect((W - columns as f32 * wide) / 2.0 + (i % columns) as f32 * wide, y, wide, tall)
+            let wide = if self.view() == View::Games { TILE.0 } else { self.f.cell.0 };
+            rect((self.f.w - columns as f32 * wide) / 2.0 + (i % columns) as f32 * wide, y, wide, tall)
         }
     }
 
@@ -793,31 +899,31 @@ impl Menu {
                 return self.popup.at(x, y).map(Spot::Choice);
             }
             // The button that opened it closes it.
-            return [(POWER, Spot::Power), (USER, Spot::User)].into_iter().find(|b| self.of == Some(b.1) && inside(b.0, x, y)).map(|b| b.1);
+            return [(self.f.power(), Spot::Power), (self.f.user(), Spot::User)].into_iter().find(|b| self.of == Some(b.1) && inside(b.0, x, y)).map(|b| b.1);
         }
-        if inside(USER, x, y) {
+        if inside(self.f.user(), x, y) {
             return Some(Spot::User);
         }
-        if inside(POWER, x, y) {
+        if inside(self.f.power(), x, y) {
             return Some(Spot::Power);
         }
         let view = self.view();
-        if (view == View::Home && inside(ALL, x, y)) || (view == View::All && inside(BACK, x, y)) {
+        if (view == View::Home && inside(self.f.all(), x, y)) || (view == View::All && inside(self.f.back(), x, y)) {
             return Some(Spot::All);
         }
-        if (view == View::Home && clips::on() && inside(CLIPS, x, y)) || (view == View::Clips && !self.direct && inside(BACK, x, y)) {
+        if (view == View::Home && clips::on() && inside(self.f.clips(), x, y)) || (view == View::Clips && !self.direct && inside(self.f.back(), x, y)) {
             return Some(Spot::Clips);
         }
-        if (view == View::Home && !self.games.is_empty() && inside(games_link(), x, y)) || (view == View::Games && inside(BACK, x, y)) {
+        if (view == View::Home && !self.games.is_empty() && inside(self.f.games(), x, y)) || (view == View::Games && inside(self.f.back(), x, y)) {
             return Some(Spot::Games);
         }
         let top = self.lines().2;
-        if !(top..H - FOOT).contains(&y) {
+        if !(top..self.f.end()).contains(&y) {
             return None;
         }
-        if view == View::All && x >= LETTERS - 8.0 {
+        if view == View::All && x >= self.f.letters() - 8.0 {
             let n = self.letters().len();
-            let tall = Self::letter_place(0, n).bottom - LIST;
+            let tall = self.letter_place(0, n).bottom - self.f.list;
             return Some(((y - top) / tall) as usize).filter(|i| *i < n).map(Spot::Letter);
         }
         (0..self.shown().len()).find(|i| inside(self.place(*i), x, y)).map(Spot::App)
@@ -826,7 +932,7 @@ impl Menu {
     fn roll(&mut self, to: f32) {
         let (columns, tall, top) = self.lines();
         let all = self.shown().len().div_ceil(columns) as f32 * tall;
-        self.scroll.to = to.clamp(0.0, (all - (H - FOOT - top)).max(0.0));
+        self.scroll.to = to.clamp(0.0, (all - (self.f.end() - top)).max(0.0));
     }
 
     /// Another view: from its top, and fading in.
@@ -848,7 +954,7 @@ impl Menu {
                     row(Do::Power(Power::Switch), '\u{E748}', "Switch user"),
                     row(Do::Power(Power::SignOut), '\u{F3B1}', "Sign out"),
                 ];
-                (rows, 196.0, (USER.left, above(USER, 5)))
+                (rows, 196.0, (self.f.user().left, above(self.f.user(), 5)))
             }
             Spot::App(i) => {
                 let Some((name, id)) = self.shown().get(i).map(|a| (*a).clone()) else { return };
@@ -908,10 +1014,10 @@ impl Menu {
                 let tall = popup::tall(rows.len()) + popup::HEAD;
                 let corner = if self.lines().0 > 1 {
                     let right = r.right - 8.0;
-                    (if right + wide > ROOM.right { r.left + 8.0 - wide } else { right }, r.top + 4.0)
+                    (if right + wide > self.f.room().right { r.left + 8.0 - wide } else { right }, r.top + 4.0)
                 } else {
-                    let x = at.map_or(LINE + 44.0, |a| a.0 - 24.0);
-                    (x, if r.bottom + 4.0 + tall > ROOM.bottom && r.top - 4.0 - tall > ROOM.top { r.top - 4.0 - tall } else { r.bottom + 4.0 })
+                    let x = at.map_or(self.f.l + 44.0, |a| a.0 - 24.0);
+                    (x, if r.bottom + 4.0 + tall > self.f.room().bottom && r.top - 4.0 - tall > self.f.room().top { r.top - 4.0 - tall } else { r.bottom + 4.0 })
                 };
                 (rows, wide, corner)
             }
@@ -922,10 +1028,10 @@ impl Menu {
                     row(Do::Power(Power::Restart), '\u{E777}', "Restart"),
                     row(Do::Power(Power::Off), '\u{E7E8}', "Shut down"),
                 ];
-                (rows, 192.0, (POWER.right - 192.0, above(POWER, 4)))
+                (rows, 192.0, (self.f.power().right - 192.0, above(self.f.power(), 4)))
             }
         };
-        self.popup.show(head, rows, wide, corner, ROOM);
+        self.popup.show(head, rows, wide, corner, self.f.room());
         (self.of, self.sure) = (Some(of), false);
         self.shift(self.shift);
     }
@@ -1020,7 +1126,7 @@ impl Menu {
         let view = self.view();
         let count = self.shown().len();
         let columns = self.lines().0;
-        let page = ((H - FOOT - LIST) / ROW) as usize;
+        let page = ((self.f.end() - self.f.list) / ROW) as usize;
         let play = view == View::Home && !self.games.is_empty();
         let above = if view == View::Games { Spot::Games } else { Spot::All };
         let app = |i: usize| if count == 0 { None } else { Some(Spot::App(i.min(count - 1))) };
@@ -1092,7 +1198,7 @@ impl Menu {
             (VK_DOWN | VK_RIGHT | VK_UP | VK_LEFT, None) => app(0),
             (VK_DOWN, Some(Spot::App(i))) => match i / columns < count.saturating_sub(1) / columns {
                 true => app(i + columns),
-                false if i % columns < COLUMNS / 2 => Some(Spot::User),
+                false if (i % columns) * 2 < columns => Some(Spot::User),
                 false => Some(Spot::Power),
             },
             (VK_UP, Some(Spot::App(i))) => match i.checked_sub(columns) {
@@ -1116,7 +1222,7 @@ impl Menu {
         if let Some(Spot::App(i)) = self.spot {
             let (columns, tall, top) = self.lines();
             let row = (i / columns) as f32 * tall;
-            self.roll(self.scroll.to.clamp((row + tall - (H - FOOT - top)).max(0.0), row));
+            self.roll(self.scroll.to.clamp((row + tall - (self.f.end() - top)).max(0.0), row));
         }
         Act::Redraw
     }
@@ -1153,7 +1259,7 @@ impl Menu {
             }
             Input::Wheel(n) => {
                 let far = match self.view() {
-                    View::Home => CELL.1,
+                    View::Home => self.f.cell.1,
                     View::Games => TILE.1,
                     _ => ROW * 3.0,
                 };
@@ -1174,6 +1280,8 @@ impl Menu {
                 let at = self.at(x, y).filter(|s| self.pressed == Some(*s));
                 self.pressed = None;
                 return match at {
+                    // Beside everything, as on a desktop.
+                    None if self.f.style == Opens::Full && !self.popup.open && self.at(x, y).is_none() => Act::Close,
                     Some(Spot::Letter(_)) | None => Act::Redraw,
                     Some(s) => self.act(s),
                 };
@@ -1228,7 +1336,7 @@ impl Menu {
     /// Programs in sight that have no icon yet.
     fn wanted(&self) -> Vec<String> {
         let near = self.scroll.at - self.scroll.to;
-        let seen = |r: D2D_RECT_F| (r.bottom > 0.0 && r.top < H) || (r.bottom + near > 0.0 && r.top + near < H);
+        let seen = |r: D2D_RECT_F| (r.bottom > 0.0 && r.top < self.f.h) || (r.bottom + near > 0.0 && r.top + near < self.f.h);
         let shown = self.shown().into_iter().enumerate();
         let drawn = |id: &str| !matches!(kind(id), Kind::Sum | Kind::Web | Kind::Clip | Kind::Timer);
         let what = |id: &String| if self.view() == View::Games { ART.to_string() + id } else { id.clone() };
@@ -1267,8 +1375,12 @@ impl Menu {
     fn draw(&self, layer: &Layer, brushes: &mut HashMap<String, ID2D1BitmapBrush>) -> Result<()> {
         let c = &layer.canvas;
         c.frame(|| {
-            c.pill(rect(0.0, 0.0, W, H), 20.0, self.skin.base)?;
-            c.outline(rect(0.0, 0.0, W, H), 20.0, 1.0, self.skin.mark(0.09))?;
+            if self.f.style == Opens::Full {
+                c.pill(rect(0.0, 0.0, self.f.w, self.f.h), 0.0, faded(self.skin.base, 0.9))?;
+            } else {
+                c.pill(rect(0.0, 0.0, self.f.w, self.f.h), 20.0, self.skin.base)?;
+                c.outline(rect(0.0, 0.0, self.f.w, self.f.h), 20.0, 1.0, self.skin.mark(0.09))?;
+            }
             c.veil(self.turn.at, (1.0 - self.turn.at) * 8.0, || match self.view() {
                 View::Home => self.draw_home(c, brushes),
                 View::Games => self.draw_games(c, brushes),
@@ -1329,45 +1441,85 @@ impl Menu {
 
     fn draw_home(&self, c: &Canvas, brushes: &mut HashMap<String, ID2D1BitmapBrush>) -> Result<()> {
         // Large digits keep some room at their left.
-        c.line(&self.clock.0, 76.0, LIGHT, Align::Left, rect(LINE - 5.0, 28.0, 420.0, 100.0), self.skin.text)?;
-        c.line(&self.clock.1, 15.0, NORMAL, Align::Left, rect(LINE, ALL.top, 320.0, 32.0), self.skin.ink(0.6))?;
-        let over = self.under(c, Spot::All, ALL, 8.0)?;
+        if self.f.tight() {
+            c.line(&self.clock.0, 36.0, LIGHT, Align::Left, rect(self.f.l - 2.0, self.f.head, 200.0, 50.0), self.skin.text)?;
+            c.line(&self.clock.1, 13.0, NORMAL, Align::Right, rect(self.f.r - 180.0, self.f.head + 8.0, 180.0, 40.0), self.skin.ink(0.6))?;
+        } else {
+            c.line(&self.clock.0, 76.0, LIGHT, Align::Left, rect(self.f.l - 5.0, self.f.head - 16.0, 420.0, 100.0), self.skin.text)?;
+            c.line(&self.clock.1, 15.0, NORMAL, Align::Left, rect(self.f.l, self.f.links, 320.0, 32.0), self.skin.ink(0.6))?;
+        }
+        let over = self.under(c, Spot::All, self.f.all(), 8.0)?;
         let ink = self.skin.ink(if over { 0.95 } else { 0.6 });
-        c.line("All apps", 13.0, NORMAL, Align::Right, rect(ALL.left, ALL.top, 66.0, 32.0), ink)?;
-        c.glyph('\u{E76C}', 9.0, rect(ALL.right - 26.0, ALL.top + 1.0, 14.0, 32.0), ink)?;
+        c.line("All apps", 13.0, NORMAL, Align::Right, rect(self.f.all().left, self.f.all().top, 66.0, 32.0), ink)?;
+        c.glyph('\u{E76C}', 9.0, rect(self.f.all().right - 26.0, self.f.all().top + 1.0, 14.0, 32.0), ink)?;
         if clips::on() {
-            let ink = self.skin.ink(if self.under(c, Spot::Clips, CLIPS, 8.0)? { 0.95 } else { 0.6 });
-            c.line("Clipboard", 13.0, NORMAL, Align::Center, CLIPS, ink)?;
+            let ink = self.skin.ink(if self.under(c, Spot::Clips, self.f.clips(), 8.0)? { 0.95 } else { 0.6 });
+            c.line("Clipboard", 13.0, NORMAL, Align::Center, self.f.clips(), ink)?;
         }
         if !self.games.is_empty() {
-            let r = games_link();
+            let r = self.f.games();
             let ink = self.skin.ink(if self.under(c, Spot::Games, r, 8.0)? { 0.95 } else { 0.6 });
             c.line("Games", 13.0, NORMAL, Align::Center, r, ink)?;
         }
-        self.clipped(c, GRID.1, || {
+        self.clipped(c, self.f.grid, || {
             for (i, (name, id)) in self.shown().into_iter().enumerate() {
                 let r = self.place(i);
-                if r.bottom < GRID.1 || r.top > H - FOOT {
+                if r.bottom < self.f.grid || r.top > self.f.end() {
                     continue;
                 }
-                self.under(c, Spot::App(i), rect(r.left + 4.0, r.top, CELL.0 - 8.0, CELL.1 - 8.0), 14.0)?;
+                if self.f.style == Opens::Tiles {
+                    c.veil(self.clear(i), 0.0, || self.draw_tile(c, brushes, name, id, i, r))?;
+                    continue;
+                }
+                if self.f.style == Opens::List {
+                    let on = self.under(c, Spot::App(i), r, 10.0)?;
+                    c.veil(self.clear(i), 0.0, || {
+                        self.draw_icon(c, brushes, id, (self.f.l, r.top + (ROW - SMALL) / 2.0), SMALL)?;
+                        c.line(name, 14.0, NORMAL, Align::Left, rect(self.f.l + 44.0, r.top, self.f.wide() - 44.0, ROW), self.skin.ink(if on { 1.0 } else { 0.82 }))
+                    })?;
+                    continue;
+                }
+                self.under(c, Spot::App(i), rect(r.left + 4.0, r.top, self.f.cell.0 - 8.0, self.f.cell.1 - 8.0), 14.0)?;
                 c.veil(self.clear(i), 0.0, || {
-                    self.draw_icon(c, brushes, id, (r.left + (CELL.0 - ICON) / 2.0, r.top + 12.0), ICON)?;
-                    c.line(short(name), 12.0, NORMAL, Align::Center, rect(r.left + 2.0, r.top + 64.0, CELL.0 - 4.0, 20.0), self.skin.ink(0.82))
+                    self.draw_icon(c, brushes, id, (r.left + (self.f.cell.0 - self.f.icon) / 2.0, r.top + 12.0), self.f.icon)?;
+                    c.line(short(name), 12.0, NORMAL, Align::Center, rect(r.left + 2.0, r.top + self.f.icon + 20.0, self.f.cell.0 - 4.0, 20.0), self.skin.ink(0.82))
                 })?;
             }
             Ok(())
         })
     }
 
+    /// A tile in the color of its icon.
+    fn draw_tile(&self, c: &Canvas, brushes: &mut HashMap<String, ID2D1BitmapBrush>, name: &str, id: &str, i: usize, r: D2D_RECT_F) -> Result<()> {
+        let known = self.hues.borrow().get(id).copied();
+        let hue = known.or_else(|| {
+            let h = hue(self.icons.get(id)?);
+            self.hues.borrow_mut().insert(id.into(), h);
+            Some(h)
+        });
+        let plain = self.skin.raised;
+        let over = |k: f32| {
+            let h = hue.unwrap_or(plain);
+            D2D1_COLOR_F { r: plain.r + (h.r - plain.r) * k, g: plain.g + (h.g - plain.g) * k, b: plain.b + (h.b - plain.b) * k, a: 1.0 }
+        };
+        let on = self.spot == Some(Spot::App(i)) || self.of == Some(Spot::App(i)) && self.popup.open;
+        c.pill(r, 10.0, over(if on { 0.55 } else { 0.38 }))?;
+        if on {
+            c.outline(r, 10.0, 1.5, self.skin.ink(0.5))?;
+        }
+        let size = self.f.icon;
+        self.draw_icon(c, brushes, id, ((r.left + r.right - size) / 2.0, r.top + 26.0), size)?;
+        c.line(short(name), 12.0, NORMAL, Align::Left, rect(r.left + 10.0, r.bottom - 27.0, r.right - r.left - 18.0, 20.0), self.skin.ink(0.95))
+    }
+
     fn draw_games(&self, c: &Canvas, brushes: &mut HashMap<String, ID2D1BitmapBrush>) -> Result<()> {
-        let over = self.under(c, Spot::Games, BACK, 10.0)?;
-        c.glyph('\u{E76B}', 15.0, BACK, self.skin.ink(if over { 0.95 } else { 0.6 }))?;
-        c.line("Games", 34.0, LIGHT, Align::Left, rect(LINE + 36.0, 44.0, 400.0, 56.0), self.skin.text)?;
-        self.clipped(c, LIST, || {
+        let over = self.under(c, Spot::Games, self.f.back(), 10.0)?;
+        c.glyph('\u{E76B}', 15.0, self.f.back(), self.skin.ink(if over { 0.95 } else { 0.6 }))?;
+        c.line("Games", 34.0, LIGHT, Align::Left, rect(self.f.l + 36.0, self.f.head, 400.0, 56.0), self.skin.text)?;
+        self.clipped(c, self.f.list, || {
             for (i, (name, id)) in self.games.iter().enumerate() {
                 let r = self.place(i);
-                if r.bottom < LIST || r.top > H - FOOT {
+                if r.bottom < self.f.list || r.top > self.f.end() {
                     continue;
                 }
                 let on = self.under(c, Spot::App(i), rect(r.left, r.top, TILE.0, TILE.1 - 4.0), 14.0)?;
@@ -1404,9 +1556,27 @@ impl Menu {
         })
     }
 
+    /// Two sentences as lines that fit.
+    fn told(&self, text: [&str; 2]) -> Vec<String> {
+        let most = if self.f.wide() < 420.0 { 42 } else { 80 };
+        let mut lines = vec![];
+        for t in text {
+            lines.push(String::new());
+            for word in t.split(' ') {
+                let last = lines.last_mut().unwrap();
+                if !last.is_empty() && last.len() + word.len() >= most {
+                    lines.push(word.into());
+                } else {
+                    *last = format!("{last} {word}").trim().into();
+                }
+            }
+        }
+        lines
+    }
+
     fn clipped(&self, c: &Canvas, top: f32, draw: impl FnOnce() -> Result<()>) -> Result<()> {
         unsafe {
-            c.dc.PushAxisAlignedClip(&rect(0.0, top, W, H - FOOT - top), D2D1_ANTIALIAS_MODE_ALIASED);
+            c.dc.PushAxisAlignedClip(&rect(0.0, top, self.f.w, self.f.end() - top), D2D1_ANTIALIAS_MODE_ALIASED);
             let drawn = draw();
             c.dc.PopAxisAlignedClip();
             drawn
@@ -1416,26 +1586,26 @@ impl Menu {
     fn draw_list(&self, c: &Canvas, view: View, brushes: &mut HashMap<String, ID2D1BitmapBrush>) -> Result<()> {
         let shown = self.shown();
         // What is typed takes the place of the clock.
-        let head = rect(LINE - 2.0, 44.0, W - 2.0 * LINE, 56.0);
+        let head = rect(self.f.l - 2.0, self.f.head, self.f.wide(), 56.0);
         if view == View::Clips && self.typed.is_empty() {
-            let left = if self.direct { LINE - 2.0 } else { LINE + 36.0 };
+            let left = if self.direct { self.f.l - 2.0 } else { self.f.l + 36.0 };
             if !self.direct {
-                let over = self.under(c, Spot::Clips, BACK, 10.0)?;
-                c.glyph('\u{E76B}', 15.0, BACK, self.skin.ink(if over { 0.95 } else { 0.6 }))?;
+                let over = self.under(c, Spot::Clips, self.f.back(), 10.0)?;
+                c.glyph('\u{E76B}', 15.0, self.f.back(), self.skin.ink(if over { 0.95 } else { 0.6 }))?;
             }
             c.line("Clipboard", 34.0, LIGHT, Align::Left, rect(left, head.top, 400.0, 56.0), self.skin.text)?;
             if shown.is_empty() {
-                for (i, text) in ["What you copy shows up here.", "It stays on this PC, and is forgotten when RustPaper closes."].iter().enumerate() {
-                    c.line(text, 13.0, NORMAL, Align::Left, rect(LINE, LIST + 4.0 + i as f32 * 22.0, W - 2.0 * LINE, 22.0), self.skin.ink(0.5))?;
+                for (i, text) in self.told(["What you copy shows up here.", "It stays on this PC, and is forgotten when RustPaper closes."]).iter().enumerate() {
+                    c.line(text, 13.0, NORMAL, Align::Left, rect(self.f.l, self.f.list + 4.0 + i as f32 * 22.0, self.f.wide(), 22.0), self.skin.ink(0.5))?;
                 }
             }
         } else if view != View::All {
             if view == View::Web {
-                c.line("Google", 13.0, NORMAL, Align::Left, rect(LINE, 26.0, 200.0, 20.0), self.skin.ink(0.6))?;
+                c.line("Google", 13.0, NORMAL, Align::Left, rect(self.f.l, self.f.head - 18.0, 200.0, 20.0), self.skin.ink(0.6))?;
                 if self.typed.is_empty() {
                     c.line("Ask anything", 34.0, LIGHT, Align::Left, rect(head.left + 8.0, head.top, 400.0, 56.0), self.skin.hint(0.3))?;
-                    for (i, text) in ["Enter opens the results in your browser.", "What you type on this page goes to Google for suggestions."].iter().enumerate() {
-                        c.line(text, 13.0, NORMAL, Align::Left, rect(LINE, LIST + 4.0 + i as f32 * 22.0, W - 2.0 * LINE, 22.0), self.skin.ink(0.5))?;
+                    for (i, text) in self.told(["Enter opens the results in your browser.", "What you type on this page goes to Google for suggestions."]).iter().enumerate() {
+                        c.line(text, 13.0, NORMAL, Align::Left, rect(self.f.l, self.f.list + 4.0 + i as f32 * 22.0, self.f.wide(), 22.0), self.skin.ink(0.5))?;
                     }
                 }
             }
@@ -1451,15 +1621,15 @@ impl Menu {
             let x = ((from + wide + 3.0) * c.scale).round() / c.scale;
             c.pill(rect(x, head.top + 11.0, 2.0, 36.0), 0.0, self.skin.accent)?;
         } else {
-            let over = self.under(c, Spot::All, BACK, 10.0)?;
-            c.glyph('\u{E76B}', 15.0, BACK, self.skin.ink(if over { 0.95 } else { 0.6 }))?;
-            c.line("All apps", 34.0, LIGHT, Align::Left, rect(LINE + 36.0, head.top, 400.0, 56.0), self.skin.text)?;
+            let over = self.under(c, Spot::All, self.f.back(), 10.0)?;
+            c.glyph('\u{E76B}', 15.0, self.f.back(), self.skin.ink(if over { 0.95 } else { 0.6 }))?;
+            c.line("All apps", 34.0, LIGHT, Align::Left, rect(self.f.l + 36.0, head.top, 400.0, 56.0), self.skin.text)?;
         }
 
-        self.clipped(c, LIST, || {
+        self.clipped(c, self.f.list, || {
             for (i, (name, id)) in shown.iter().enumerate() {
                 let r = self.place(i);
-                if r.bottom < LIST || r.top > H - FOOT {
+                if r.bottom < self.f.list || r.top > self.f.end() {
                     continue;
                 }
                 let on = self.under(c, Spot::App(i), r, 10.0)?;
@@ -1469,8 +1639,8 @@ impl Menu {
                     continue;
                 }
                 c.veil(self.clear(i), 0.0, || {
-                    self.draw_icon(c, brushes, id, (LINE, r.top + (ROW - SMALL) / 2.0), SMALL)?;
-                    let room = W - 2.0 * LINE - 84.0;
+                    self.draw_icon(c, brushes, id, (self.f.l, r.top + (ROW - SMALL) / 2.0), SMALL)?;
+                    let room = self.f.wide() - 84.0;
                     let folder;
                     // What the name alone does not tell.
                     let note = match kind(id) {
@@ -1486,17 +1656,17 @@ impl Menu {
                     let mut wide = room;
                     if !note.is_empty() {
                         let far = c.line_width(note, 12.0, NORMAL)?.min(room * 0.35) + 2.0;
-                        c.line(note, 12.0, NORMAL, Align::Right, rect(LINE + 44.0 + room - far, r.top, far, ROW), self.skin.ink(0.45))?;
+                        c.line(note, 12.0, NORMAL, Align::Right, rect(self.f.l + 44.0 + room - far, r.top, far, ROW), self.skin.ink(0.45))?;
                         wide -= far + 14.0;
                     }
-                    c.line(name, 14.0, NORMAL, Align::Left, rect(LINE + 44.0, r.top, wide, ROW), ink)
+                    c.line(name, 14.0, NORMAL, Align::Left, rect(self.f.l + 44.0, r.top, wide, ROW), ink)
                 })?;
                 if on && self.typing() && !self.popup.open {
                     c.glyph('\u{E751}', 12.0, rect(r.right - 36.0, r.top, 24.0, ROW), self.skin.ink(0.5))?;
                 }
                 let l = letter(name);
                 if view == View::All && (i == 0 || letter(&shown[i - 1].0) != l) {
-                    c.line(&l.to_string(), 12.0, NORMAL, Align::Center, rect(LINE - 36.0, r.top, 20.0, ROW), self.skin.ink(0.45))?;
+                    c.line(&l.to_string(), 12.0, NORMAL, Align::Center, rect(self.f.l - 36.0, r.top, 20.0, ROW), self.skin.ink(0.45))?;
                 }
             }
             Ok(())
@@ -1504,7 +1674,7 @@ impl Menu {
         if view == View::All {
             let all = self.letters();
             for (i, (l, _)) in all.iter().enumerate() {
-                let r = Self::letter_place(i, all.len());
+                let r = self.letter_place(i, all.len());
                 let ink = self.skin.ink(if self.spot == Some(Spot::Letter(i)) { 1.0 } else { 0.45 });
                 // Taller than its place, which is less than a line of text.
                 let r = rect(r.left, r.top - 6.0, 20.0, r.bottom - r.top + 12.0);
@@ -1517,13 +1687,13 @@ impl Menu {
     /// Something that was copied: a picture as such, all else as text.
     fn draw_clip(&self, c: &Canvas, brushes: &mut HashMap<String, ID2D1BitmapBrush>, name: &str, id: &str, r: D2D_RECT_F, ink: D2D1_COLOR_F) -> Result<()> {
         let Some((sign, ago, small)) = clips::about(id) else { return Ok(()) };
-        let room = rect(LINE, r.top + 7.0, 78.0, CLIP - 14.0);
+        let room = rect(self.f.l, r.top + 7.0, 78.0, CLIP - 14.0);
         if small && !brushes.contains_key(id)
             && let Some(p) = clips::small(id)
         {
             brushes.insert(id.into(), c.picture(&p.px, p.w, p.h)?);
         }
-        let mut left = LINE + 44.0;
+        let mut left = self.f.l + 44.0;
         match brushes.get(id).filter(|_| small) {
             Some(b) => unsafe {
                 let size = b.GetBitmap()?.GetPixelSize();
@@ -1532,27 +1702,47 @@ impl Menu {
                 let at = rect(room.left, (room.top + room.bottom - h * k) / 2.0, w * k, h * k);
                 b.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: at.left, M32: at.top });
                 c.dc.FillRoundedRectangle(&D2D1_ROUNDED_RECT { rect: at, radiusX: 5.0, radiusY: 5.0 }, b);
-                left = LINE + 94.0;
+                left = self.f.l + 94.0;
             },
-            None => c.glyph(sign, 16.0, rect(LINE, r.top, 28.0, CLIP), self.skin.ink(0.7))?,
+            None => c.glyph(sign, 16.0, rect(self.f.l, r.top, 28.0, CLIP), self.skin.ink(0.7))?,
         }
-        let end = W - LINE;
+        let end = self.f.r;
         c.line(&ago, 12.0, NORMAL, Align::Right, rect(end - 60.0, r.top, 60.0, CLIP), self.skin.ink(0.45))?;
         c.line(name, 14.0, NORMAL, Align::Left, rect(left, r.top, end - 72.0 - left, CLIP), ink)
     }
 
     fn draw_foot(&self, c: &Canvas) -> Result<()> {
-        let mid = (USER.top + USER.bottom) / 2.0;
+        let mid = (self.f.user().top + self.f.user().bottom) / 2.0;
         let name = c.line_width(&self.user, 13.0, NORMAL)?.min(110.0);
-        self.under(c, Spot::User, D2D_RECT_F { right: LINE + 40.0 + name + 10.0, ..USER }, 12.0)?;
-        c.pill(rect(LINE, mid - 14.0, 28.0, 28.0), 14.0, self.skin.mark(0.12))?;
+        self.under(c, Spot::User, D2D_RECT_F { right: self.f.l + 40.0 + name + 10.0, ..self.f.user() }, 12.0)?;
+        c.pill(rect(self.f.l, mid - 14.0, 28.0, 28.0), 14.0, self.skin.mark(0.12))?;
         let initial: String = self.user.chars().take(1).flat_map(char::to_uppercase).collect();
-        c.line(&initial, 13.0, 500, Align::Center, rect(LINE, mid - 14.0, 28.0, 27.0), self.skin.ink(0.9))?;
-        c.line(&self.user, 13.0, NORMAL, Align::Left, rect(LINE + 40.0, mid - 16.0, 112.0, 32.0), self.skin.ink(0.82))?;
-        c.line(&self.hint(), 12.0, NORMAL, Align::Center, rect(W / 2.0 - 100.0, mid - 16.0, 200.0, 32.0), self.skin.ink(0.45))?;
-        let on = self.under(c, Spot::Power, POWER, 10.0)? || self.popup.open && self.of == Some(Spot::Power);
-        c.glyph('\u{E7E8}', 16.0, POWER, self.skin.ink(if on { 1.0 } else { 0.7 }))
+        c.line(&initial, 13.0, 500, Align::Center, rect(self.f.l, mid - 14.0, 28.0, 27.0), self.skin.ink(0.9))?;
+        c.line(&self.user, 13.0, NORMAL, Align::Left, rect(self.f.l + 40.0, mid - 16.0, 112.0, 32.0), self.skin.ink(0.82))?;
+        // Beside the name of the user there is no room for more.
+        if self.f.w > 500.0 {
+            c.line(&self.hint(), 12.0, NORMAL, Align::Center, rect(self.f.w / 2.0 - 100.0, mid - 16.0, 200.0, 32.0), self.skin.ink(0.45))?;
+        }
+        let on = self.under(c, Spot::Power, self.f.power(), 10.0)? || self.popup.open && self.of == Some(Spot::Power);
+        c.glyph('\u{E7E8}', 16.0, self.f.power(), self.skin.ink(if on { 1.0 } else { 0.7 }))
     }
+}
+
+/// The color an icon has most of, as people see it.
+fn hue(icon: &Icon) -> D2D1_COLOR_F {
+    let (mut sum, mut all) = ([0f32; 3], 0f32);
+    for p in icon.px.chunks_exact(4).step_by(7) {
+        let [b, g, r, a] = [p[0], p[1], p[2], p[3]].map(f32::from);
+        let (low, high) = (b.min(g).min(r), b.max(g).max(r));
+        // Gray counts little beside a color.
+        let much = a / 255.0 * (0.05 + (high - low) / 255.0);
+        for (s, v) in sum.iter_mut().zip([r, g, b]) {
+            *s += v / 255.0 * much;
+        }
+        all += much;
+    }
+    let [r, g, b] = sum.map(|s| s / all.max(0.001));
+    D2D1_COLOR_F { r, g, b, a: 1.0 }
 }
 
 /// A name in up to three lines, with smaller letters if it needs them. Only
@@ -1649,6 +1839,7 @@ fn bar_on(monitor: HMONITOR, m: RECT) -> Option<(HWND, i32)> {
 }
 
 struct Place {
+    form: Form,
     x: i32,
     y: i32,
     w: i32,
@@ -1672,15 +1863,43 @@ fn place() -> Place {
         let m = info.rcMonitor;
         let dock = dock::height();
         let bar = bar_on(monitor, m).filter(|_| dock.is_none());
-        let k = (dpi as f32 / 96.0).min((m.bottom - m.top) as f32 * 0.86 / H);
-        let (x, y, w, h) = spot(m, dock.unwrap_or(bar.map_or(0, |b| b.1)), k, if dock.is_none() { platform::icons_left() } else { dock::left() });
-        Place { x, y, w, h, k, bar: bar.map(|b| b.0) }
+        let dpi = dpi as f32 / 96.0;
+        let style = CONFIG.lock().unwrap().as_ref().map_or(Opens::Card, |c| c.style);
+        let size = ((m.right - m.left) as f32 / dpi, (m.bottom - m.top) as f32 / dpi);
+        let below = dock.unwrap_or(bar.map_or(0, |b| b.1));
+        let form = Form::of(style, size, below as f32 / dpi);
+        let k = if style == Opens::Full { dpi } else { dpi.min((m.bottom - m.top) as f32 * 0.86 / form.h) };
+        let (mut x, mut y, w, h) = spot(&form, m, below, k, if dock.is_none() { platform::icons_left() } else { dock::left() });
+        if !matches!(style, Opens::Full | Opens::Small)
+            && let Some((edge, high)) = dock::side()
+        {
+            // Beside a bar at another edge.
+            let gap = (12.0 * k) as i32;
+            match edge {
+                Edge::Top => y = m.top + high + gap,
+                Edge::Left => (x, y) = (m.left + high + gap, (m.top + m.bottom - h) / 2),
+                Edge::Right => (x, y) = (m.right - high - gap - w, (m.top + m.bottom - h) / 2),
+                _ => {}
+            }
+        }
+        WIDTH.set(form.w);
+        Place { form, x, y, w, h, k, bar: bar.map(|b| b.0) }
     }
 }
 
-fn spot(m: RECT, bar: i32, k: f32, left: bool) -> (i32, i32, i32, i32) {
-    let (w, h, gap) = ((W * k) as i32, (H * k) as i32, (12.0 * k) as i32);
-    (if left { m.left + gap } else { (m.left + m.right - w) / 2 }, m.bottom - bar - gap - h, w, h)
+thread_local! {
+    /// How wide it is in the numbers it is drawn with.
+    static WIDTH: Cell<f32> = const { Cell::new(W) };
+}
+
+fn spot(f: &Form, m: RECT, bar: i32, k: f32, left: bool) -> (i32, i32, i32, i32) {
+    let (w, h, gap) = ((f.w * k) as i32, (f.h * k) as i32, (12.0 * k) as i32);
+    let middle = (m.left + m.right - w) / 2;
+    match f.style {
+        Opens::Full => (m.left, m.top, m.right - m.left, m.bottom - m.top),
+        Opens::Small => (middle, m.top + (m.bottom - m.top - h) * 2 / 5, w, h),
+        _ => (if left { m.left + gap } else { middle }, m.bottom - bar - gap - h, w, h),
+    }
 }
 
 /// Start something as typed, which may be a program and what to tell it.
@@ -1724,8 +1943,8 @@ fn run() -> Result<()> {
         crate::load::spawn(move || seeker(sought, more));
         crate::load::spawn(move || reader(asked, send));
         // As big as they are drawn, so they stay sharp.
-        let pixels = |k: f32| (ICON * k).round() as i32;
-        let mut size = pixels(place().k);
+        let pixels = |p: &Place| (p.form.icon.max(ICON) * p.k).round() as i32;
+        let mut size = pixels(&place());
         let mut dressed = pack::turn();
         let mut known: HashSet<String> = HashSet::new();
         let _ = ask.send(None);
@@ -1782,6 +2001,7 @@ fn run() -> Result<()> {
                         if let Some((_, brushes, _)) = &mut made {
                             brushes.remove(&id);
                         }
+                        menu.hues.borrow_mut().remove(&id);
                         menu.icons.insert(id, i);
                     }
                 }
@@ -1816,13 +2036,15 @@ fn run() -> Result<()> {
                     }
                     let p = place();
                     let turned = std::mem::replace(&mut dressed, pack::turn()) != pack::turn();
-                    if pixels(p.k) != size || turned {
-                        size = pixels(p.k);
+                    if pixels(&p) != size || turned {
+                        size = pixels(&p);
                         menu.icons.clear();
+                        menu.hues.borrow_mut().clear();
                         known.clear();
                         made = None;
                     }
                     bar = p.bar;
+                    menu.f = p.form;
                     menu.reset();
                     if copied {
                         menu.copied(true);
@@ -2077,7 +2299,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
     let point = || unsafe {
         let mut r = RECT::default();
         let _ = GetClientRect(hwnd, &mut r);
-        let k = W / r.right.max(1) as f32;
+        let k = WIDTH.get() / r.right.max(1) as f32;
         ((lp.0 & 0xffff) as i16 as f32 * k, (lp.0 >> 16 & 0xffff) as i16 as f32 * k)
     };
     let (x, y) = point();
@@ -2134,6 +2356,105 @@ mod tests {
             .map(|n| (n.to_string(), format!("id {n}"))).to_vec()
     }
 
+    fn card() -> Form {
+        Form::of(Opens::Card, (1920.0, 1080.0), 0.0)
+    }
+
+    const STYLES: [(Opens, &str); 5] = [(Opens::Card, "card"), (Opens::Full, "full"), (Opens::List, "list"), (Opens::Tiles, "tiles"), (Opens::Small, "small")];
+
+    #[test]
+    fn every_style_works() {
+        for (style, _) in STYLES {
+            for size in [(1920.0, 1080.0), (2560.0, 1440.0), (1280.0, 720.0)] {
+                let f = Form::of(style, size, 48.0);
+                let mut m = Menu { f, ..menu() };
+                m.reset();
+                m.take(&games::examples());
+                let all = [f.all(), f.games(), f.user(), f.power(), m.place(0)];
+                assert!(all.iter().all(|r| r.left >= 0.0 && r.right <= f.w && r.top >= 0.0 && r.bottom <= f.h), "{style:?} {all:?}");
+                // Nothing lies on something else.
+                for (i, a) in all.iter().enumerate() {
+                    for b in &all[i + 1..] {
+                        assert!(a.right <= b.left || b.right <= a.left || a.bottom <= b.top || b.bottom <= a.top, "{style:?} {a:?} {b:?}");
+                    }
+                }
+                let n = m.shown().len();
+                assert!(n > 1 && (1..n).all(|i| m.place(i - 1).right <= m.place(i).left || m.place(i - 1).bottom <= m.place(i).top));
+                assert!(matches!(click(&mut m, f.all()), Act::Redraw) && m.view() == View::All);
+                assert!(matches!(click(&mut m, f.back()), Act::Redraw) && m.view() == View::Home);
+                assert!(matches!(click(&mut m, f.games()), Act::Redraw) && m.view() == View::Games);
+                let at = m.at(middle(m.place(1)).0, middle(m.place(1)).1);
+                assert_eq!(at, Some(Spot::App(1)), "{style:?}");
+                m.key(VK_ESCAPE);
+                m.key(VK_DOWN);
+                m.key(VK_DOWN);
+                assert!(m.spot.is_some());
+                assert!(matches!(click(&mut m, f.power()), Act::Redraw) && m.popup.open);
+                let p = m.popup.place;
+                assert!(p.left >= 0.0 && p.top >= 0.0 && p.right <= f.w && p.bottom <= f.h, "{style:?}");
+            }
+        }
+    }
+
+    /// Each style with the programs of this PC, into `RP_SHOTS`.
+    #[test]
+    #[ignore]
+    fn picture_of_the_styles() {
+        unsafe {
+            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok().unwrap();
+            theme::wear();
+            let dir = std::path::PathBuf::from(std::env::var("RP_SHOTS").unwrap());
+            let apps = icons::programs().unwrap();
+            let few = suggest(&apps, &used(), &on_taskbar());
+            for (style, name) in STYLES.into_iter().skip(1) {
+                let f = Form::of(style, (1920.0, 1080.0), 72.0);
+                let hwnd = CreateWindowExW(WS_EX_NOREDIRECTIONBITMAP, w!("STATIC"), None, WS_POPUP, 0, 0, 1, 1, None, None, None, None).unwrap();
+                let layer = Layer::new(paint::device().unwrap(), hwnd, (f.w as u32, f.h as u32), 1.0).unwrap();
+                let mut m = Menu { f, apps: apps.clone(), few: few.clone(), ..Menu::new() };
+                m.f = f;
+                m.reset();
+                m.take(&games::examples());
+                let mut brushes = HashMap::new();
+                let mut save = |m: &mut Menu, page: &str| {
+                    for id in m.wanted() {
+                        let i = match id.strip_prefix(ART) {
+                            Some(game) => games::cover(game, 132),
+                            None => icons::load(&id, f.icon.max(ICON) as i32),
+                        };
+                        if let Ok(i) = i {
+                            m.icons.insert(id, i);
+                        }
+                    }
+                    let began = Instant::now();
+                    m.draw(&layer, &mut brushes).unwrap();
+                    println!("{name} {page}: {:?}", began.elapsed());
+                    layer.canvas.snapshot().unwrap().save(dir.join(format!("st_{name}_{page}.png"))).unwrap();
+                };
+                m.spot = Some(Spot::App(1));
+                save(&mut m, "home");
+                m.open(Spot::App(1), None);
+                (m.popup.seen, m.spot) = (Spring::new(1.0), Some(Spot::Choice(1)));
+                save(&mut m, "menu");
+                m.popup = Popup::none();
+                m.play(true);
+                m.turn = Spring::new(1.0);
+                save(&mut m, "games");
+                m.play(false);
+                "no".chars().for_each(|c| drop(m.input(Input::Letter(c))));
+                m.turn = Spring::new(1.0);
+                save(&mut m, "found");
+                m.typed.clear();
+                m.search();
+                (m.all, m.spot) = (true, None);
+                save(&mut m, "all");
+                m.all = false;
+                m.page(true);
+                m.turn = Spring::new(1.0);
+                save(&mut m, "web");
+            }
+        }
+    }
+
     fn menu() -> Menu {
         let few = apps().into_iter().map(|a| a.1).collect();
         Menu { apps: apps(), few, ..Menu::new() }
@@ -2172,15 +2493,15 @@ mod tests {
     #[test]
     fn sits_above_the_taskbar() {
         let m = RECT { left: 1920, top: 0, right: 4480, bottom: 1440 };
-        let (x, y, w, h) = spot(m, 48, 1.0, false);
+        let (x, y, w, h) = spot(&card(), m, 48, 1.0, false);
         assert_eq!((x + w / 2, y + h), (3200, 1440 - 48 - 12));
-        assert_eq!(spot(m, 0, 2.0, true).0, 1920 + 24);
+        assert_eq!(spot(&card(), m, 0, 2.0, true).0, 1920 + 24);
     }
 
     #[test]
     fn shutting_down_is_behind_the_power_button() {
         let mut m = menu();
-        assert!(matches!(click(&mut m, POWER), Act::Redraw) && m.popup.open);
+        assert!(matches!(click(&mut m, card().power()), Act::Redraw) && m.popup.open);
         // Shift makes it lead to the repair tools, and back.
         m.input(Input::Shift(true));
         assert_eq!(m.popup.rows[2].what, Do::Power(Power::Recovery));
@@ -2189,7 +2510,7 @@ mod tests {
         let off = m.popup.row(3);
         assert!(matches!(click(&mut m, off), Act::Do(Do::Power(Power::Off))));
         // A click elsewhere only closes the choices.
-        click(&mut m, POWER);
+        click(&mut m, card().power());
         let r = m.place(0);
         assert!(matches!(click(&mut m, r), Act::Redraw) && !m.popup.open);
         // Enter alone chooses none of them.
@@ -2209,8 +2530,8 @@ mod tests {
         let last = m.popup.row(m.popup.rows.len() - 1);
         assert!(matches!(click(&mut m, last), Act::Redraw));
         assert!(matches!(click(&mut m, last), Act::Do(Do::Uninstall(name, _)) if name == "Discord"));
-        assert!(matches!(click(&mut m, USER), Act::Redraw) && m.popup.open);
-        assert!(matches!(click(&mut m, USER), Act::Redraw) && !m.popup.open);
+        assert!(matches!(click(&mut m, card().user()), Act::Redraw) && m.popup.open);
+        assert!(matches!(click(&mut m, card().user()), Act::Redraw) && !m.popup.open);
         "calc".chars().for_each(|c| drop(m.input(Input::Letter(c))));
         assert!(matches!(m.input(Input::Admin), Act::Do(Do::Admin(id)) if id == "calc"));
     }
@@ -2262,7 +2583,7 @@ mod tests {
         m.apps = (0..52).map(|i| (format!("{}{i}", (b'A' + i as u8 / 2) as char), i.to_string())).collect();
         m.all = true;
         assert_eq!(m.letters().len(), 26);
-        let (x, y) = middle(Menu::letter_place(5, 26));
+        let (x, y) = middle(m.letter_place(5, 26));
         m.input(Input::Down(x, y));
         assert_eq!(m.scroll.to, 10.0 * ROW);
         // Letting go over a program does not start it.
@@ -2311,7 +2632,7 @@ mod tests {
         let mut all: Vec<_> = (1..13).map(game).collect();
         all[0].name = "COUNTER-STRIKE 2".into();
         m.take(&all);
-        assert!(matches!(click(&mut m, games_link()), Act::Redraw) && m.view() == View::Games);
+        assert!(matches!(click(&mut m, card().games()), Act::Redraw) && m.view() == View::Games);
         let r = m.place(1);
         assert!(matches!(click(&mut m, r), Act::Do(Do::Open(id)) if id == "steam://rungameid/2"));
         // Rows of five, by keys as well.

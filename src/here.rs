@@ -136,6 +136,17 @@ impl View {
         }
     }
 
+    /// Show another folder in the same tab.
+    pub fn go(&self, folder: &std::path::Path) -> Result<()> {
+        unsafe {
+            let id = ILCreateFromPathW(&HSTRING::from(folder.as_os_str()));
+            anyhow::ensure!(!id.is_null(), "it is gone");
+            let done = self.0.BrowseObject(id, SBSP_ABSOLUTE | SBSP_SAMEBROWSER);
+            ILFree(Some(id));
+            Ok(done?)
+        }
+    }
+
     /// Choose a file, once it is in the list.
     pub fn choose(&self, file: &std::path::Path) -> Result<()> {
         unsafe {

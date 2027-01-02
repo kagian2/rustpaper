@@ -361,6 +361,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ea015e6c901a4b227b5ac92585b059d1720fe90df351638af4557da4823a5aca"
 
 [[package]]
+name = "qrcodegen"
+version = "1.8.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4339fc7a1021c9c1621d87f5e3505f2805c8c105420ba2f2a4df86814590c142"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -382,26 +388,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "08d43f7aa6b08d49f382cde6a7982047c3426db949b1424bc4b7ec9ae12c6ce2"
 
 [[package]]
+name = "rustfetch"
+version = "0.28.0"
+dependencies = [
+ "windows",
+ "windows-core",
+ "winresource",
+]
+
+[[package]]
 name = "rustpaper"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "anyhow",
  "image",
  "log",
  "naga",
+ "qrcodegen",
  "serde",
  "serde_json",
  "toml",
  "webview2-com",
  "windows",
  "windows-core",
+ "windows-future",
  "windows-numerics",
  "winresource",
 ]
 
 [[package]]
 name = "rustpaper-setup"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "anyhow",
  "windows",
@@ -411,7 +428,7 @@ dependencies = [
 
 [[package]]
 name = "rustpaper-taskbar"
-version = "0.27.0"
+version = "0.28.0"
 dependencies = [
  "windows",
  "windows-core",

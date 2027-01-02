@@ -26,7 +26,7 @@ use windows_core::{BOOL, Interface, PCWSTR, w};
 use windows_numerics::Matrix3x2;
 
 use crate::{
-    config, genie, guard,
+    config::{self, Cards}, genie, guard,
     glass::{Dwm, Picture, unseen},
     icons::{self, Icon},
     island::Spring,
@@ -422,6 +422,95 @@ fn arrange(shapes: &[f32], room: (f32, f32), size: f32) -> (Vec<Card>, (f32, f32
     }
 }
 
+/// All of one shape, in as many columns as look best.
+fn grid(count: usize, room: (f32, f32), size: f32) -> (Vec<Card>, (f32, f32)) {
+    let mut wide = 300.0 * size;
+    loop {
+        let (w, h) = (wide + 2.0 * PAD, wide * 0.62 + NAME + 2.0 * PAD);
+        let fit = (((room.0 - 2.0 * EDGE) / w) as usize).max(1);
+        // Wider than tall, like the screen.
+        let across = (1..=fit).find(|a| *a as f32 * w >= count.div_ceil(*a) as f32 * h * 1.5).unwrap_or(fit).min(count.max(1));
+        let rows = count.div_ceil(across);
+        if rows as f32 * h + 2.0 * EDGE > room.1 && wide > 70.0 {
+            wide *= 0.9;
+            continue;
+        }
+        let cards = (0..count).map(|i| [EDGE + (i % across) as f32 * w, EDGE + (i / across) as f32 * h, w, h]).collect();
+        return (cards, (across as f32 * w + 2.0 * EDGE, rows as f32 * h + 2.0 * EDGE));
+    }
+}
+
+/// A line for each.
+fn list(count: usize, room: (f32, f32), size: f32) -> (Vec<Card>, (f32, f32)) {
+    let wide = (440.0 * size).clamp(300.0, room.0);
+    let tall = (46.0f32).min((room.1 - 2.0 * EDGE) / count.max(1) as f32);
+    let cards = (0..count).map(|i| [EDGE, EDGE + i as f32 * tall, wide - 2.0 * EDGE, tall]).collect();
+    (cards, (wide, count as f32 * tall + 2.0 * EDGE))
+}
+
+// ---- In space
+
+type M4 = [[f32; 4]; 4];
+
+fn times(a: M4, b: M4) -> M4 {
+    std::array::from_fn(|r| std::array::from_fn(|c| (0..4).map(|i| a[r][i] * b[i][c]).sum()))
+}
+
+fn moved(x: f32, y: f32, z: f32) -> M4 {
+    [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, z, 1.0]]
+}
+
+/// Around its upright middle, by an angle.
+fn turned(a: f32) -> M4 {
+    let (s, c) = a.sin_cos();
+    [[c, 0.0, -s, 0.0], [0.0, 1.0, 0.0, 0.0], [s, 0.0, c, 0.0], [0.0, 0.0, 0.0, 1.0]]
+}
+
+/// Where a window stands, `p` places behind the chosen one: across, down, away
+/// (all in widths of a window), how far it is turned, and how clear it is.
+fn stand(style: Cards, p: f32) -> ([f32; 3], f32, f32) {
+    match style {
+        Cards::Stack if p < 0.0 => ([-0.35 * p, 0.12 * -p, 0.5 * -p], 0.32, (1.0 + p * 1.6).clamp(0.0, 1.0)),
+        Cards::Stack => ([-0.17 * p, -0.085 * p, -0.34 * p], 0.32, (7.0 - p).clamp(0.0, 1.0)),
+        _ => {
+            let near = p.clamp(-1.0, 1.0);
+            ([near * 0.62 + (p - near) * 0.24, 0.0, -0.42 * near.abs()], -near * 1.05, (6.0 - p.abs()).clamp(0.0, 1.0))
+        }
+    }
+}
+
+/// From the corner of a picture of `w` by `h` to the screen.
+fn lens(style: Cards, p: f32, (w, h): (f32, f32), unit: f32, (mx, my): (f32, f32)) -> (M4, f32) {
+    let ([x, y, z], angle, clear) = stand(style, p);
+    let far = unit * 2.6;
+    let eye = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, -1.0 / far], [0.0, 0.0, 0.0, 1.0]];
+    let all = [turned(angle), moved(x * unit, y * unit, z * unit), eye, moved(mx, my, 0.0)];
+    (all.into_iter().fold(moved(-w / 2.0, -h / 2.0, 0.0), times), clear)
+}
+
+/// Where a point of the picture is seen.
+fn seen_at(m: &M4, x: f32, y: f32) -> (f32, f32) {
+    let v: [f32; 4] = std::array::from_fn(|c| x * m[0][c] + y * m[1][c] + m[3][c]);
+    (v[0] / v[3], v[1] / v[3])
+}
+
+/// The chosen one is `i`, with `spot` on the way there: how many places behind
+/// it is. In the stack the last follows the first.
+fn behind(style: Cards, i: usize, spot: f32, count: usize) -> f32 {
+    let p = i as f32 - spot;
+    if style != Cards::Stack {
+        return p;
+    }
+    let p = p.rem_euclid(count as f32);
+    if p > count as f32 - 1.0 && count > 1 { p - count as f32 } else { p }
+}
+
+/// One of them, in space.
+struct Plate {
+    holder: IDCompositionVisual2,
+    size: (f32, f32),
+}
+
 /// The card above or below another one.
 fn beside(cards: &[Card], now: usize, down: bool) -> usize {
     let [x, y, w, _] = cards[now];
@@ -437,15 +526,21 @@ struct Item {
     icon: Option<ID2D1BitmapBrush>,
     /// Without one its icon is shown large.
     picture: Option<Vec<Picture>>,
+    /// Only a name in a list.
+    plain: bool,
 }
 
 impl Item {
     fn size(&self) -> i32 {
-        if self.picture.is_some() { SMALL } else { LARGE }
+        if self.picture.is_some() || self.plain { SMALL } else { LARGE }
     }
 
     /// Where its icon goes on a card: left, top and size.
     fn place(&self, [x, y, w, h]: Card) -> (f32, f32, f32) {
+        if self.plain {
+            let size = 24f32.min(h * 0.6);
+            return (x + 12.0, y + (h - size) / 2.0, size);
+        }
         if self.picture.is_some() {
             return (x + PAD + 2.0, y + PAD + 6.0, 18.0);
         }
@@ -471,6 +566,13 @@ struct Shown {
     seen: Spring,
     /// The card under the mouse, and whether it is on the cross.
     over: Option<(usize, bool)>,
+    style: Cards,
+    /// For styles in space: each window, how wide they are, which one is in
+    /// the middle, and the order they lie in now.
+    plates: Vec<Option<Plate>>,
+    unit: f32,
+    spot: Spring,
+    order: Vec<usize>,
 }
 
 /// Closes the window of a card.
@@ -511,7 +613,16 @@ impl Shown {
             let shape = |v: &Option<RECT>| v.map_or(1.5, |r| (r.right - r.left) as f32 / (r.bottom - r.top).max(1) as f32);
             let shapes: Vec<f32> = views.iter().map(shape).collect();
             let room = ((m.right - m.left) as f32 / scale * 0.94, (m.bottom - m.top) as f32 / scale * 0.92);
-            let (cards, (w, h)) = arrange(&shapes, room, config.size.clamp(50, 200) as f32 / 100.0);
+            let (style, much) = (config.style, config.size.clamp(50, 200) as f32 / 100.0);
+            let (cards, (w, h)) = match style {
+                Cards::Panel => arrange(&shapes, room, much),
+                Cards::Grid => grid(windows.len(), room, much),
+                Cards::List => list(windows.len(), room, much),
+                Cards::Flow | Cards::Stack => {
+                    let (w, h) = ((m.right - m.left) as f32 / scale, (m.bottom - m.top) as f32 / scale);
+                    (vec![[0.0, 0.0, w, h]; windows.len()], (w, h))
+                }
+            };
             let size = ((w * scale).ceil() as i32, (h * scale).ceil() as i32);
             let at = ((m.left + m.right - size.0) / 2, (m.top + m.bottom - size.1) / 2);
             SetWindowPos(hwnd, Some(HWND_TOPMOST), at.0, at.1, size.0, size.1, SWP_NOACTIVATE)?;
@@ -531,7 +642,31 @@ impl Shown {
             let dwm = Dwm::get()?;
 
             let mut items = Vec::new();
+            let mut plates = Vec::new();
+            let unit = (w * 0.42).min(h * 0.95) * (0.7 + 0.3 * much).min(1.15) * scale;
             for ((window, from), [x, y, w, h]) in windows.iter().zip(views).zip(&cards) {
+                if style.deep() {
+                    let plate = from.and_then(|from| {
+                        let (wide, tall) = ((from.right - from.left) as f32, (from.bottom - from.top) as f32);
+                        let k = (unit / wide).min(unit * 0.66 / tall);
+                        let size = ((wide * k).round(), (tall * k).round());
+                        let (live, small) = dwm.small(hwnd, *window, from, (size.0 as i32, size.1 as i32), dev).ok()?;
+                        let holder = dev.CreateVisual().ok()?;
+                        let clip = make3.CreateRectangleClip().ok()?;
+                        round(&clip, size.0, size.1, 10.0 * scale).ok()?;
+                        holder.SetClip(&clip).ok()?;
+                        holder.AddVisual(&small, true, None).ok()?;
+                        Some((live, Plate { holder, size }))
+                    });
+                    let (picture, plate) = plate.unzip();
+                    plates.push(plate);
+                    items.push(Item { window: window.0 as isize, title: title(*window), icon: None, picture, plain: false });
+                    continue;
+                }
+                if style == Cards::List {
+                    items.push(Item { window: window.0 as isize, title: title(*window), icon: None, picture: None, plain: true });
+                    continue;
+                }
                 let picture = from.and_then(|from| {
                     let (wide, tall) = ((from.right - from.left) as f32, (from.bottom - from.top) as f32);
                     let (bw, bh) = ((w - 2.0 * PAD) * scale, (h - NAME - 2.0 * PAD) * scale);
@@ -551,10 +686,11 @@ impl Shown {
                     layer.root.AddVisual(&holder, true, &layer.back).ok()?;
                     Some(live)
                 });
-                items.push(Item { window: window.0 as isize, title: title(*window), icon: None, picture });
+                items.push(Item { window: window.0 as isize, title: title(*window), icon: None, picture, plain: false });
             }
             let ring = cards[chosen].map(Spring::new);
-            Ok(Self { layer, items, cards, scale, size, names: None, ring, seen, gone, over: None })
+            let spot = Spring::new(chosen as f32);
+            Ok(Self { layer, items, cards, scale, size, names: None, ring, seen, gone, over: None, style, plates, unit, spot, order: Vec::new() })
         }
     }
 
@@ -603,12 +739,16 @@ impl Shown {
     fn write(&self) -> Result<()> {
         let c = &self.layer.canvas;
         let skin = theme::skin(SHEET);
+        if self.style.deep() {
+            return Ok(());
+        }
         for (item, card) in self.items.iter().zip(&self.cards) {
             let [x, y, w, h] = *card;
             // The name does not jump when the icon arrives.
             let left = x + PAD + if item.picture.is_some() { 28.0 } else { 4.0 };
+            let (left, top, tall) = if item.plain { (x + 48.0, y, h) } else { (left, y + PAD, 30.0) };
             let wide = x + w - PAD - 30.0 - left;
-            if item.picture.is_none() {
+            if item.picture.is_none() && !item.plain {
                 c.pill(rect(x + PAD, y + PAD + NAME, w - 2.0 * PAD, h - NAME - 2.0 * PAD), 8.0, skin.mark(0.05))?;
             }
             if let Some(icon) = &item.icon {
@@ -616,7 +756,7 @@ impl Shown {
                 unsafe { c.dc.FillRectangle(&rect(x, y, size, size), icon) };
             }
             if wide > 10.0 {
-                c.text(&item.title, 13.0, false, Align::Left, rect(left, y + PAD, wide, 30.0), skin.ink(0.92))?;
+                c.text(&item.title, 13.0, false, Align::Left, rect(left, top, wide, tall), skin.ink(0.92))?;
             }
         }
         Ok(())
@@ -650,8 +790,86 @@ impl Shown {
         })
     }
 
+    /// Behind the windows that float: the desktop, darker, and the name of the
+    /// chosen one.
+    fn night(&self, chosen: usize) -> Result<()> {
+        let c = &self.layer.canvas;
+        let (w, h) = (self.size.0 as f32 / self.scale, self.size.1 as f32 / self.scale);
+        let skin = theme::skin(SHEET);
+        c.frame(|| {
+            c.pill(rect(0.0, 0.0, w, h), 0.0, faded(skin.base, 0.72))?;
+            let item = &self.items[chosen];
+            let wide = (c.line_width(&item.title, 17.0, 600)? + 2.0).min(w * 0.6);
+            let (left, top) = ((w - wide - 42.0) / 2.0, h * 0.5 + self.unit / self.scale * 0.33 + 34.0);
+            if let Some(icon) = &item.icon {
+                let (x, y, k) = (left, top, 30.0 / item.size() as f32);
+                unsafe {
+                    icon.SetTransform(&Matrix3x2 { M11: k, M12: 0.0, M21: 0.0, M22: k, M31: x, M32: y });
+                    c.dc.FillRectangle(&rect(x, y, 30.0, 30.0), icon);
+                }
+            }
+            c.line(&item.title, 17.0, 600, Align::Left, rect(left + 42.0, top, wide, 30.0), skin.ink(0.96))?;
+            if item.picture.is_none() {
+                let u = self.unit / self.scale;
+                let r = rect((w - u) / 2.0, h * 0.47 - u * 0.31, u, u * 0.62);
+                c.pill(r, 12.0, skin.raised)?;
+            }
+            Ok(())
+        })
+    }
+
+    fn middle(&self) -> (f32, f32) {
+        (self.size.0 as f32 / 2.0, self.size.1 as f32 * 0.47)
+    }
+
+    /// Put each window where it stands in space now.
+    fn float(&mut self, seconds: f32, chosen: usize) -> Result<bool> {
+        let count = self.plates.len() as f32;
+        let mut to = chosen as f32;
+        if self.style == Cards::Stack {
+            // The short way around.
+            to = self.spot.to + (to - self.spot.to + count / 2.0).rem_euclid(count) - count / 2.0;
+        }
+        self.spot.to = to;
+        self.spot.step(seconds);
+        let at: Vec<f32> = (0..self.plates.len()).map(|i| behind(self.style, i, self.spot.at, self.plates.len())).collect();
+        let mut order: Vec<usize> = (0..at.len()).filter(|i| self.plates[*i].is_some()).collect();
+        // The farthest first.
+        let depth = |p: f32| if self.style == Cards::Stack { p } else { p.abs() };
+        order.sort_by(|a, b| depth(at[*b]).total_cmp(&depth(at[*a])));
+        unsafe {
+            if order != self.order {
+                self.layer.root.RemoveAllVisuals()?;
+                self.layer.root.AddVisual(&self.layer.back, true, None)?;
+                let mut below = self.layer.back.clone();
+                for p in order.iter().filter_map(|i| self.plates[*i].as_ref()) {
+                    self.layer.root.AddVisual(&p.holder, true, &below)?;
+                    below = p.holder.clone();
+                }
+                self.order = order;
+            }
+            for (plate, p) in self.plates.iter().zip(&at).filter_map(|(a, p)| Some((a.as_ref()?, *p))) {
+                let (m, clear) = lens(self.style, p, plate.size, self.unit, self.middle());
+                let v: IDCompositionVisual3 = plate.holder.cast()?;
+                v.SetTransform2(&std::mem::transmute::<M4, windows_numerics::Matrix4x4>(m))?;
+                v.SetOpacity2(clear)?;
+            }
+        }
+        self.seen.step(seconds);
+        let moving = !self.spot.still() || !self.seen.still();
+        self.night(chosen)?;
+        self.layer.pose(1.0, 0.0, self.seen.at * 2.0)?;
+        if !moving {
+            self.gone.clear();
+        }
+        Ok(moving)
+    }
+
     /// One step of what moves. False when all is still.
     fn step(&mut self, seconds: f32, chosen: usize) -> Result<bool> {
+        if self.style.deep() {
+            return self.float(seconds, chosen);
+        }
         for (s, to) in self.ring.iter_mut().zip(self.cards[chosen]) {
             s.to = to;
             s.step(seconds);
@@ -669,6 +887,20 @@ impl Shown {
 
     /// The card there, and whether it is its cross.
     fn under(&self, (x, y): (f32, f32)) -> Option<(usize, bool)> {
+        if self.style.deep() {
+            // The one in front of the others first.
+            let hit = self.order.iter().rev().find(|i| {
+                let Some(p) = &self.plates[**i] else { return false };
+                let (m, clear) = lens(self.style, behind(self.style, **i, self.spot.at, self.plates.len()), p.size, self.unit, self.middle());
+                let ends = [(0.0, 0.0), (p.size.0, 0.0), p.size, (0.0, p.size.1)].map(|e| seen_at(&m, e.0, e.1));
+                // Inside of all four sides.
+                clear > 0.3 && (0..4).all(|i| {
+                    let (a, b) = (ends[i], ends[(i + 1) % 4]);
+                    (b.0 - a.0) * (y - a.1) - (b.1 - a.1) * (x - a.0) >= 0.0
+                })
+            });
+            return hit.map(|i| (*i, false));
+        }
         let (x, y) = (x / self.scale, y / self.scale);
         let i = self.cards.iter().position(|c| (c[0]..c[0] + c[2]).contains(&x) && (c[1]..c[1] + c[3]).contains(&y))?;
         Some((i, inside(cross(self.cards[i]), x, y)))
@@ -845,7 +1077,9 @@ fn session(
                 Word::Next | Word::Previous => at = step(at, count, word),
                 Word::Up | Word::Down => {
                     // The cards of a panel that is no longer right may be fewer.
-                    if let Some(s) = shown.as_ref().filter(|_| !stale) {
+                    if config.style.deep() {
+                        at = step(at, count, if word == Word::Down { Word::Next } else { Word::Previous });
+                    } else if let Some(s) = shown.as_ref().filter(|_| !stale) {
                         at = beside(&s.cards, at.max(0) as usize, word == Word::Down) as i64;
                     }
                 }
@@ -857,6 +1091,10 @@ fn session(
         }
         let click = CLICK.take();
         if let Some(s) = shown.as_mut().filter(|_| visible && !stale) {
+            if click.is_some() && s.style.deep() && click.and_then(|c| s.under(c)).is_none() {
+                // Beside all of them, as there is no panel to click beside.
+                return None;
+            }
             match click.and_then(|c| s.under(c)) {
                 Some((i, true)) => quit = Some(i),
                 Some((i, false)) => return all.get(i).copied(),
@@ -951,6 +1189,7 @@ fn session(
                 k.seen = round;
             }
             s.ring = s.cards[chosen].map(Spring::new);
+            s.spot = Spring::new(chosen as f32);
             s.load_icons();
             broken = s.step(0.0, chosen).is_err();
             // Again on top: a game may have put itself there since.
@@ -1161,6 +1400,98 @@ mod tests {
             while s.step(1.0 / 60.0, 1).unwrap() {}
             let dir = std::path::PathBuf::from(std::env::var("RP_SHOTS").unwrap());
             s.layer.canvas.snapshot().unwrap().save(dir.join("panel.png")).unwrap();
+        }
+    }
+
+    #[test]
+    fn floating_windows_stand_right() {
+        let size = (800.0, 500.0);
+        for style in [Cards::Flow, Cards::Stack] {
+            let corner = |p: f32, x, y| seen_at(&lens(style, p, size, 800.0, (960.0, 500.0)).0, x, y);
+            // The farther away, the smaller.
+            let tall = |p: f32| corner(p, 0.0, 500.0).1 - corner(p, 0.0, 0.0).1 + corner(p, 800.0, 500.0).1 - corner(p, 800.0, 0.0).1;
+            assert!(tall(0.0) > tall(1.0), "{style:?}");
+            assert!(corner(0.0, 800.0, 0.0).0 > corner(0.0, 0.0, 0.0).0);
+        }
+        let middle = seen_at(&lens(Cards::Flow, 0.0, size, 800.0, (960.0, 500.0)).0, 400.0, 250.0);
+        assert!((middle.0 - 960.0).abs() < 0.1 && (middle.1 - 500.0).abs() < 0.1);
+        // The one before the chosen one is the last of the stack.
+        assert_eq!(behind(Cards::Stack, 0, 1.0, 5), 4.0);
+        assert!((behind(Cards::Stack, 0, 0.3, 5) + 0.3).abs() < 1e-5);
+        assert_eq!(behind(Cards::Flow, 0, 1.0, 5), -1.0);
+    }
+
+    #[test]
+    fn grids_and_lists_fit() {
+        for n in [1, 2, 5, 12, 40] {
+            for (cards, (w, h)) in [grid(n, (1800.0, 990.0), 1.0), list(n, (1800.0, 990.0), 1.0)] {
+                assert!(cards.len() == n && w <= 1800.0 && h <= 991.0, "{n}: {w} {h}");
+                assert!(cards.iter().all(|c| c[0] + c[2] <= w && c[1] + c[3] <= h + 0.5));
+            }
+        }
+    }
+
+    /// Each style on the second monitor, with windows of the test.
+    #[test]
+    #[ignore]
+    fn styles_on_the_second_monitor() {
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            theme::wear();
+            let dir = std::path::PathBuf::from(std::env::var("RP_SHOTS").unwrap());
+            let m = platform::monitors().into_iter().find(|m| !m.primary).expect("a second monitor").rect;
+            extern "system" fn plain(h: HWND, m: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+                unsafe { DefWindowProcW(h, m, w, l) }
+            }
+            let me = GetModuleHandleW(None).unwrap().into();
+            let mut all = vec![];
+            for (i, (color, w, h)) in [(0x6b4a2eu32, 1200, 700), (0x3c8c4a, 900, 900), (0x3a3ac0, 1400, 800), (0xb08030, 700, 500), (0x888888, 1600, 900), (0x50b0d0, 1000, 600)].into_iter().enumerate() {
+                let class: Vec<u16> = format!("RustPaperTest{i}\0").encode_utf16().collect();
+                RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(plain), hInstance: me, lpszClassName: PCWSTR(class.as_ptr()), hbrBackground: CreateSolidBrush(COLORREF(color)), ..Default::default() });
+                let name: Vec<u16> = ["Notes for the weekend", "A game", "Music", "Holiday pictures", "A very long name of a document that somebody wrote", "Mail"][i].encode_utf16().chain([0]).collect();
+                let h = CreateWindowExW(WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW, PCWSTR(class.as_ptr()), PCWSTR(name.as_ptr()), WS_POPUP, m.l + 40 * i as i32, m.t + 40, w, h, None, None, Some(me), None).unwrap();
+                let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+                all.push(h);
+            }
+            let nap = |ms: u64| {
+                let until = Instant::now() + Duration::from_millis(ms);
+                while Instant::now() < until {
+                    wait(5, None);
+                }
+            };
+            nap(300);
+            let hwnd = window().unwrap();
+            let mut kept = None;
+            for (style, name) in [(Cards::Grid, "grid"), (Cards::List, "list"), (Cards::Flow, "flow"), (Cards::Stack, "stack")] {
+                let config = config::Switcher { style, ..Default::default() };
+                let began = Instant::now();
+                let mut s = Shown::new(paint::warm(&mut kept).unwrap(), hwnd, &all, screen(all[0]), 0, &config, None).unwrap();
+                s.step(0.0, 0).unwrap();
+                let made = began.elapsed();
+                raise(hwnd);
+                let (mut frames, mut slow) = (0, Duration::ZERO);
+                while { let t = Instant::now(); let more = s.step(1.0 / 144.0, 2).unwrap(); slow = slow.max(t.elapsed()); more } {
+                    frames += 1;
+                    assert!(frames < 400, "{name} never rests");
+                    let _ = DwmFlush();
+                    if frames == 12 {
+                        grab(m).save(dir.join(format!("alt-{name}-way.png"))).unwrap();
+                    }
+                }
+                nap(100);
+                println!("{name}: made in {made:?}, {frames} frames, slowest {slow:?}");
+                let middle = (s.size.0 as f32 / 2.0, s.size.1 as f32 * 0.47);
+                if style.deep() {
+                    assert_eq!(s.under(middle), Some((2, false)));
+                    assert_eq!(s.under((3.0, 3.0)), None);
+                }
+                grab(m).save(dir.join(format!("alt-{name}.png"))).unwrap();
+                let _ = ShowWindow(hwnd, SW_HIDE);
+            }
+            for h in all {
+                let _ = DestroyWindow(h);
+            }
         }
     }
 

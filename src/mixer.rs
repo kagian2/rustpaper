@@ -158,7 +158,7 @@ mod tests {
     use super::*;
 
     fn voice(file: &str, volume: u32) -> Voice {
-        Voice { name: file.into(), file: file.into(), icon: String::new(), volume, quiet: false }
+        Voice { name: file.into(), file: file.into(), icon: String::new(), volume, quiet: false, out: String::new() }
     }
 
     #[test]

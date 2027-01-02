@@ -5,7 +5,10 @@
 use std::{
     cell::RefCell,
     collections::HashMap,
-    sync::Mutex,
+    sync::{
+        Mutex,
+        atomic::{AtomicBool, Ordering::SeqCst},
+    },
     time::{Duration, Instant},
 };
 
@@ -91,6 +94,11 @@ pub fn asked(windows: &mut Vec<HWND>) -> Result<bool> {
 
 /// Our own entry among those of Explorer.
 const WHO: u32 = u32::MAX - 7;
+const CONVERT: u32 = WHO - 1;
+const RENAME: u32 = WHO - 2;
+const PHONE: u32 = WHO - 3;
+const SHELF: u32 = WHO - 4;
+pub static MORE: AtomicBool = AtomicBool::new(true);
 
 #[derive(Debug, PartialEq)]
 pub struct Sheet {
@@ -527,16 +535,24 @@ pub fn session(windows: &mut Vec<HWND>, off: impl Fn() -> bool) -> Result<()> {
     // Files that can be deleted, and not the empty part of a folder.
     if first.all.iter().any(|e| e.verb == "delete" && !e.off) {
         first.all.push(Entry { line: true, ..Default::default() });
-        first.all.push(Entry { id: WHO, name: "Who is using this?".into(), sign: Some('\u{E9D9}'), ..Default::default() });
+        let more: &[(u32, &str, char)] = &[(CONVERT, "Convert to", '\u{E895}'), (RENAME, "Rename with a pattern", '\u{E8AC}'), (PHONE, "Send to phone", '\u{E8EA}'), (SHELF, "Put on the shelf", '\u{E7B8}')];
+        let more = more.iter().filter(|m| MORE.load(SeqCst) && (m.0 != SHELF || crate::shelf::on())).chain(&[(WHO, "Who is using this?", '\u{E9D9}')]);
+        first.all.extend(more.map(|m| Entry { id: m.0, name: m.1.into(), sign: Some(m.2), ..Default::default() }));
     }
     let done = play(windows, first, off);
     for h in windows.iter() {
         float::show(*h, false);
     }
     match &done {
-        Ok(Some(WHO)) => {
+        Ok(Some(id @ SHELF..=WHO)) => {
             tell(&over, 4, 0);
-            crate::who::ask();
+            match *id {
+                CONVERT => crate::convert::ask(),
+                RENAME => crate::rename::ask(),
+                PHONE => crate::phone::ask(),
+                SHELF => crate::shelf::ask(),
+                _ => crate::who::ask(),
+            }
         }
         Ok(Some(id)) => tell(&over, 2, *id),
         _ => tell(&over, 4, 0),

@@ -125,6 +125,12 @@ pub fn rest(ms: u32) {
     }
 }
 
+/// Sleep through everything, events of hooks too: each of them ends any wait
+/// that knows of messages, whatever it is told to wait for.
+pub fn nap(ms: u32) {
+    std::thread::sleep(std::time::Duration::from_millis(ms as u64));
+}
+
 /// Counted in milliseconds since Windows started; the largest is "now, and on".
 static STIRRED: AtomicU64 = AtomicU64::new(0);
 
@@ -322,8 +328,12 @@ pub fn fullscreen_app(monitors: &[Rect]) -> bool {
 /// The window in use fills its monitor without a frame, like a game does.
 /// Quick enough to ask between two keys.
 pub fn game_in_front() -> bool {
+    is_game(unsafe { GetForegroundWindow() })
+}
+
+/// Whether a window has its monitor for itself.
+pub fn is_game(fg: HWND) -> bool {
     unsafe {
-        let fg = GetForegroundWindow();
         let mut r = RECT::default();
         if fg.is_invalid() || IsZoomed(fg).as_bool() || GetWindowRect(fg, &mut r).is_err() {
             return false;
@@ -402,6 +412,15 @@ pub fn monitor_at(x: i32, y: i32) -> RECT {
     let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
     unsafe {
         let _ = GetMonitorInfoW(MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST), &mut info);
+    }
+    info.rcMonitor
+}
+
+/// The monitor a window is on.
+pub fn monitor_at_window(h: HWND) -> RECT {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    unsafe {
+        let _ = GetMonitorInfoW(MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST), &mut info);
     }
     info.rcMonitor
 }

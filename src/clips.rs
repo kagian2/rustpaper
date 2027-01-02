@@ -271,6 +271,10 @@ pub fn make_plain() -> bool {
     !text.is_empty()
 }
 
+pub fn put_files(files: Vec<String>) -> Result<()> {
+    write(&What::Files(files))
+}
+
 pub fn put_picture(p: &RgbaImage) -> Result<()> {
     let mut png = std::io::Cursor::new(Vec::new());
     p.write_to(&mut png, ImageFormat::Png)?;

@@ -24,6 +24,7 @@ use windows::Win32::{
 };
 use windows_core::{BOOL, Interface, w};
 use crate::{
+    breaks::{self, Fire},
     config::{Appear, Curve, Flow},
     glass::{Dwm, Picture, unseen},
     paint::{Canvas, rect},
@@ -227,6 +228,11 @@ pub fn prepare() {
     }
 }
 
+/// Whether this point is at the bottom of its monitor.
+fn low((_, y): (i32, i32), m: RECT) -> bool {
+    y > m.bottom - (m.bottom - m.top) / 5
+}
+
 /// Animate a window in the background, `speed` percent as fast as usual.
 /// False when nothing can.
 pub fn play(window: isize, what: Move, speed: u32, motion: Flow) -> bool {
@@ -235,6 +241,11 @@ pub fn play(window: isize, what: Move, speed: u32, motion: Flow) -> bool {
     if matches!(what, Move::Glide(_)) && moving(window) {
         return true;
     }
+    // It pours down; towards a bar at another edge a window shrinks.
+    let motion = match what {
+        Move::Pour(_, to) | Move::Rise(to) if !low(to, crate::platform::monitor_at(to.0, to.1)) => Flow::Smooth,
+        _ => motion,
+    };
     MOVING.lock().unwrap().push(window);
     let job = Job { window, what, speed: speed.clamp(30, 300) as f32 / 100.0, motion };
     let sent = JOBS.lock().unwrap().as_ref().is_some_and(|j| j.send(Order::Play(job)).is_ok());
@@ -309,7 +320,9 @@ fn run(jobs: Receiver<Order>) -> Result<()> {
     let mut ghosts: Vec<Leaving> = Vec::new();
     let mut sliding: Option<Sliding> = None;
     loop {
-        let next = match acts.iter().map(|a| a.end).chain(ghosts.iter().map(|s| s.end)).chain(sliding.iter().filter_map(|s| s.end)).min() {
+        // Flames are drawn here, as often as screens show them.
+        let burning = shop.burn(&mut ghosts).then(|| Instant::now() + Duration::from_millis(4));
+        let next = match acts.iter().map(|a| a.end).chain(ghosts.iter().map(|s| s.end)).chain(sliding.iter().filter_map(|s| s.end)).chain(burning).min() {
             Some(end) => jobs.recv_timeout(end.saturating_duration_since(Instant::now())),
             None => jobs.recv().map_err(|_| RecvTimeoutError::Disconnected),
         };
@@ -364,6 +377,7 @@ fn run(jobs: Receiver<Order>) -> Result<()> {
             },
             Ok(Order::Play(job)) => {
                 let window = job.window;
+                crate::wobble::leave(window);
                 let old = acts.iter().position(|a| a.window.0 as isize == window).map(|i| acts.swap_remove(i));
                 let (what, began) = (job.what, Instant::now());
                 match shop.start(job, old) {
@@ -387,6 +401,7 @@ fn run(jobs: Receiver<Order>) -> Result<()> {
                 let began = Instant::now();
                 let count = all.len();
                 let windows: Vec<isize> = all.iter().map(|s| s.window).collect();
+                windows.iter().for_each(|w| crate::wobble::leave(*w));
                 // What waits behind one of them would stay where it was.
                 if shop.behind.as_ref().is_some_and(|b| windows.contains(&(b.0.0 as isize))) {
                     shop.away();
@@ -452,7 +467,7 @@ fn run(jobs: Receiver<Order>) -> Result<()> {
 }
 
 /// Keeps a window invisible for as long as this lives.
-struct Hidden {
+pub struct Hidden {
     window: HWND,
     before: Before,
     /// Stay able to hide at once: a minimized window that comes back is busy,
@@ -512,11 +527,15 @@ unsafe fn solid(window: HWND) {
 }
 
 impl Hidden {
-    fn new(window: HWND) -> Result<Self> {
+    pub fn new(window: HWND) -> Result<Self> {
         unsafe {
             let ex = GetWindowLongPtrW(window, GWL_EXSTYLE);
             let ours = !GetPropW(window, READY).is_invalid();
-            let before = if !ours && ex as u32 & WS_EX_LAYERED.0 != 0 {
+            let hidden = GetPropW(window, HIDDEN);
+            let before = if !hidden.is_invalid() {
+                // By somebody who has not put it back yet.
+                Before::unpack(hidden.0 as isize)
+            } else if !ours && ex as u32 & WS_EX_LAYERED.0 != 0 {
                 let (mut key, mut alpha, mut flags) = Default::default();
                 // Fails for windows that draw their own transparency.
                 GetLayeredWindowAttributes(window, Some(&mut key), Some(&mut alpha), Some(&mut flags))?;
@@ -577,7 +596,7 @@ impl Drop for Hidden {
 
 /// Take back what keeps a minimized window ready, or hides it for no reason.
 pub fn forget(window: HWND) {
-    if moving(window.0 as isize) {
+    if moving(window.0 as isize) || crate::wobble::has(window) {
         return;
     }
     unsafe {
@@ -594,7 +613,7 @@ pub fn forget(window: HWND) {
 
 /// Whether nothing moves a window that is hidden.
 pub fn stray(window: HWND) -> bool {
-    !unsafe { GetPropW(window, HIDDEN) }.is_invalid() && !moving(window.0 as isize)
+    !unsafe { GetPropW(window, HIDDEN) }.is_invalid() && !moving(window.0 as isize) && !crate::wobble::has(window)
 }
 
 /// Bring back whatever an earlier RustPaper, or a crash, left invisible.
@@ -675,6 +694,8 @@ enum Matrix {
     Flat(IDCompositionMatrixTransform),
     /// Narrower at one end, so many of them make one smooth outline.
     Tapered(IDCompositionMatrixTransform3D),
+    /// A piece that may also turn.
+    Turned(IDCompositionMatrixTransform),
 }
 
 impl Matrix {
@@ -682,6 +703,7 @@ impl Matrix {
     fn elements(&self) -> &'static [(i32, i32)] {
         match self {
             Self::Flat(_) => &[(0, 0), (1, 1), (2, 0), (2, 1)],
+            Self::Turned(_) => &[(0, 0), (0, 1), (1, 0), (1, 1), (2, 0), (2, 1)],
             Self::Tapered(_) => &[(0, 0), (1, 0), (3, 0), (1, 1), (3, 1), (1, 3)],
         }
     }
@@ -689,7 +711,7 @@ impl Matrix {
     unsafe fn set(&self, (row, column): (i32, i32), to: f32) -> windows_core::Result<()> {
         unsafe {
             match self {
-                Self::Flat(m) => m.SetMatrixElement2(row, column, to),
+                Self::Flat(m) | Self::Turned(m) => m.SetMatrixElement2(row, column, to),
                 Self::Tapered(m) => m.SetMatrixElement2(row, column, to),
             }
         }
@@ -698,7 +720,7 @@ impl Matrix {
     unsafe fn animate(&self, (row, column): (i32, i32), with: &IDCompositionAnimation) -> windows_core::Result<()> {
         unsafe {
             match self {
-                Self::Flat(m) => m.SetMatrixElement(row, column, with),
+                Self::Flat(m) | Self::Turned(m) => m.SetMatrixElement(row, column, with),
                 Self::Tapered(m) => m.SetMatrixElement(row, column, with),
             }
         }
@@ -780,7 +802,9 @@ struct Sliding {
 /// The picture of a window that has closed.
 struct Leaving {
     stage: Stage,
-    _canvas: Canvas,
+    canvas: Canvas,
+    fire: Option<Fire>,
+    long: f32,
     end: Instant,
 }
 
@@ -788,11 +812,14 @@ struct Leaving {
 enum Behind {
     Live { _picture: Picture },
     /// A still one, on a visual of its own.
-    Still { canvas: Canvas, holder: IDCompositionVisual2, size: (f32, f32) },
+    Still { canvas: Canvas, base: IDCompositionVisual2, holder: IDCompositionVisual2, size: (i32, i32), px: Vec<u8>, round: f32 },
 }
 
 /// How much further a stage reaches than the window that closes on it.
 const BELOW: i32 = 48;
+/// The room around a picture that may fall apart, and below it.
+const MARGIN: i32 = 220;
+const DEEP: i32 = 420;
 
 /// What all animations share.
 struct Shop {
@@ -934,16 +961,19 @@ impl Shop {
         canvas.frame(|| canvas.fill(rect(0.0, 0.0, w as f32, h as f32), g.round, &picture))?;
         let stage = self.stage()?;
         let made = (|| unsafe {
-            let holder = self.dev.CreateVisual()?;
+            let (base, holder) = (self.dev.CreateVisual()?, self.dev.CreateVisual()?);
             holder.SetContent(canvas.swap())?;
-            stage.root.AddVisual(&holder, true, None)?;
+            base.SetOffsetX2(MARGIN as f32)?;
+            base.SetOffsetY2(MARGIN as f32)?;
+            base.AddVisual(&holder, true, None)?;
+            stage.root.AddVisual(&base, true, None)?;
             self.dev.Commit()?;
-            SetWindowPos(stage.over, Some(window), g.at.left, g.at.top, w, h + BELOW, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
-            Ok(holder)
+            SetWindowPos(stage.over, Some(window), g.at.left - MARGIN, g.at.top - MARGIN, w + 2 * MARGIN, h + MARGIN + DEEP, SWP_NOACTIVATE | SWP_SHOWWINDOW)?;
+            Ok((base, holder))
         })();
         match made {
-            Ok(holder) => {
-                self.behind = Some((window, stage, Behind::Still { canvas, holder, size: (w as f32, h as f32) }));
+            Ok((base, holder)) => {
+                self.behind = Some((window, stage, Behind::Still { canvas, base, holder, size: (w, h), px: g.px, round: g.round }));
                 Ok(())
             }
             Err(e) => {
@@ -957,8 +987,23 @@ impl Shop {
         if !self.behind.as_ref().is_some_and(|b| b.0.0 as isize == window && matches!(b.2, Behind::Still { .. })) {
             return Ok(None);
         }
-        let Some((_, stage, Behind::Still { canvas, holder, size: (w, h) })) = self.behind.take() else { return Ok(None) };
-        let long = length(speed) * 0.7;
+        let Some((_, stage, Behind::Still { canvas, base, holder, size, px, round })) = self.behind.take() else { return Ok(None) };
+        let (w, h) = (size.0 as f32, size.1 as f32);
+        let long = length(speed) * 0.7 * breaks::slower(how);
+        if breaks::burns(how) {
+            match Fire::new(&self.device, how, &px, (size.0 as u32, size.1 as u32), round) {
+                Ok(fire) => return Ok(Some(Leaving { stage, canvas, fire: Some(fire), long, end: Instant::now() + Duration::from_secs_f32(long) })),
+                Err(e) => log::debug!("no flames: {e:#}"),
+            }
+        }
+        let cuts = breaks::cuts(how, size);
+        if !cuts.is_empty() {
+            let made = unsafe { self.scatter(&canvas, &base, how, &cuts, size, long) };
+            unsafe { base.RemoveVisual(&holder)? };
+            unsafe { self.dev.Commit()? };
+            let end = Instant::now() + if made.is_ok() { Duration::from_secs_f32(long) } else { Duration::ZERO };
+            return made.map(|()| Some(Leaving { stage, canvas, fire: None, long, end }));
+        }
         let animated = unsafe {
             (|| -> Result<()> {
                 let m = self.dev.CreateMatrixTransform()?;
@@ -975,7 +1020,60 @@ impl Shop {
             })()
         };
         let end = Instant::now() + if animated.is_ok() { Duration::from_secs_f32(long) } else { Duration::ZERO };
-        animated.map(|()| Some(Leaving { stage, _canvas: canvas, end }))
+        animated.map(|()| Some(Leaving { stage, canvas, fire: None, long, end }))
+    }
+
+    /// The same picture many times, of each a part, and all go their ways.
+    unsafe fn scatter(&self, canvas: &Canvas, base: &IDCompositionVisual2, how: Appear, cuts: &[[i32; 4]], size: (i32, i32), long: f32) -> Result<()> {
+        unsafe {
+            for (i, cut) in cuts.iter().enumerate() {
+                let [l, t, r, b] = cut.map(|v| v as f32);
+                let (inner, holder) = (self.dev.CreateVisual()?, self.dev.CreateVisual()?);
+                inner.SetContent(canvas.swap())?;
+                inner.SetClip2(&rect(l, t, r - l, b - t))?;
+                inner.SetOffsetX2(-l)?;
+                inner.SetOffsetY2(-t)?;
+                holder.AddVisual(&inner, true, None)?;
+                base.AddVisual(&holder, false, None)?;
+                let matrix = self.matrix(&holder, how)?;
+                let way = |t: f32| piece(how, i, *cut, size, [0.0, 0.0], leave(t));
+                for (k, e) in matrix.elements().iter().enumerate() {
+                    matrix.animate(*e, &self.curve(long, |t| way(t).0[k])?)?;
+                }
+                holder.cast::<IDCompositionVisual3>()?.SetOpacity(&self.curve(long, |t| way(t).1)?)?;
+            }
+            Ok(())
+        }
+    }
+
+    /// What moves a part of a window that breaks.
+    unsafe fn matrix(&self, holder: &IDCompositionVisual2, how: Appear) -> Result<Matrix> {
+        unsafe {
+            holder.SetBorderMode(DCOMPOSITION_BORDER_MODE_SOFT)?;
+            if how == Appear::Fold {
+                let m = self.dev.CreateMatrixTransform3D()?;
+                holder.SetEffect(&m)?;
+                return Ok(Matrix::Tapered(m));
+            }
+            let m = self.dev.CreateMatrixTransform()?;
+            holder.SetTransform(&m)?;
+            Ok(Matrix::Turned(m))
+        }
+    }
+
+    /// Draw those that burn. True if there are any.
+    fn burn(&self, ghosts: &mut [Leaving]) -> bool {
+        let mut any = false;
+        for g in ghosts {
+            let Some(fire) = &mut g.fire else { continue };
+            let t = fire.began.get_or_insert_with(Instant::now).elapsed().as_secs_f32() / g.long;
+            any = true;
+            if let Err(e) = g.canvas.alone(|| fire.draw(g.canvas.swap(), t.min(1.0))) {
+                log::debug!("flames: {e:#}");
+                (g.fire, g.end) = (None, Instant::now());
+            }
+        }
+        any
     }
 
     /// Begin, taking over from `old`, which moved the same window.
@@ -1221,7 +1319,20 @@ impl Shop {
             let pours = motion == Flow::Genie && !matches!(what, Move::Glide(_) | Move::Open(_));
             // More strips are a finer curve, but each is work for the compositor.
             let count = if pours { (h / 36).clamp(12, 30) } else { 1 };
-            for i in 0..count {
+            let cuts = match what {
+                Move::Open(a) => breaks::cuts(a, (w, h)),
+                _ => Vec::new(),
+            };
+            for [l, t, r, b] in &cuts {
+                let Move::Open(a) = what else { break };
+                let p = self.dwm.picture(over, window, RECT { left: x + l, top: y + t, right: x + r, bottom: y + b }, (r - l, b - t), &self.dev).context("no picture")?;
+                let holder = self.dev.CreateVisual()?;
+                holder.AddVisual(&p.visual, true, None)?;
+                act.stage.root.AddVisual(&holder, false, None)?;
+                let matrix = self.matrix(&holder, a)?;
+                act.strips.push(Strip { _picture: p, holder, matrix, rows: (0.0, 0.0) });
+            }
+            for i in if cuts.is_empty() { 0..count } else { 0..0 } {
                 let (y0, y1) = (h * i / count, h * (i + 1) / count);
                 // They overlap a little, or lines show between them.
                 let more = if i + 1 < count { 2 } else { 0 };
@@ -1247,7 +1358,7 @@ impl Shop {
             let (w, h) = (w as f32, h as f32);
             let how = curve();
             let first = sunk_by.map_or(0.0, |s| resume(how, what, motion, s));
-            let whole = length(speed);
+            let whole = length(speed) * if let Move::Open(a) = what { if a == Appear::Burn { 1.0 } else { breaks::slower(a).min(1.7) } } else { 1.0 };
             let length = whole * (1.0 - first);
             let part = |t: f32| first + (1.0 - first) * t;
             // Scale and place of a strip at any time from 0 to 1.
@@ -1266,13 +1377,22 @@ impl Shop {
             };
             let fades = !pours && !matches!(what, Move::Glide(_));
             let seen = |t: f32| 1.0 - smooth((sunk(how, what, motion, part(t)) - 0.3) / 0.7);
-            for s in &act.strips {
-                let at = path(s.rows, 0.0);
+            let size = (w as i32, h as i32);
+            let path = |i: usize, rows: (f32, f32), t: f32| match (what, cuts.get(i)) {
+                (Move::Open(a), Some(c)) => piece(a, i, *c, size, [to[0], to[1]], sunk(how, what, motion, part(t))).0,
+                _ => path(rows, t),
+            };
+            let seen = |i: usize, t: f32| match (what, cuts.get(i)) {
+                (Move::Open(a), Some(c)) => piece(a, i, *c, size, [0.0; 2], sunk(how, what, motion, part(t))).1,
+                _ => seen(t),
+            };
+            for (i, s) in act.strips.iter().enumerate() {
+                let at = path(i, s.rows, 0.0);
                 for (k, e) in s.matrix.elements().iter().enumerate() {
                     s.matrix.set(*e, at[k])?;
                 }
                 if fades {
-                    s.holder.cast::<IDCompositionVisual3>()?.SetOpacity2(seen(0.0))?;
+                    s.holder.cast::<IDCompositionVisual3>()?.SetOpacity2(seen(i, 0.0))?;
                 }
             }
             self.dev.Commit()?;
@@ -1282,12 +1402,12 @@ impl Shop {
             if act.hidden.is_none() {
                 act.hidden = Hidden::new(window).ok();
             }
-            for s in &act.strips {
+            for (i, s) in act.strips.iter().enumerate() {
                 for (k, e) in s.matrix.elements().iter().enumerate() {
-                    s.matrix.animate(*e, &self.curve(length, |t| path(s.rows, t)[k])?)?;
+                    s.matrix.animate(*e, &self.curve(length, |t| path(i, s.rows, t)[k])?)?;
                 }
                 if fades {
-                    s.holder.cast::<IDCompositionVisual3>()?.SetOpacity(&self.curve(length, seen)?)?;
+                    s.holder.cast::<IDCompositionVisual3>()?.SetOpacity(&self.curve(length, |t| seen(i, t))?)?;
                 }
             }
             self.dev.Commit()?;
@@ -1415,12 +1535,29 @@ fn shrink(t: f32, from: [f32; 4], to: (f32, f32)) -> [f32; 4] {
     [x - w * scale / 2.0, bottom - h * scale, x + w * scale / 2.0, bottom]
 }
 
+/// A part of a window that breaks, in the order of its matrix, and how much of
+/// it one sees: 0 is in place, 1 is gone.
+fn piece(how: Appear, i: usize, cut: [i32; 4], size: (i32, i32), at: [f32; 2], t: f32) -> ([f32; 6], f32) {
+    let (w, h) = (size.0 as f32, size.1 as f32);
+    if how != Appear::Fold {
+        let (mut m, seen) = breaks::part(how, i, cut, (w, h), t);
+        (m[4], m[5]) = (m[4] + at[0], m[5] + at[1]);
+        return (m, seen);
+    }
+    let line = |n: usize, y: i32| {
+        let (l, r, down) = breaks::crease(y as f32 / h, n, (w, h), t);
+        (l + at[0], r + at[0], down + at[1])
+    };
+    (taper(w, (cut[3] - cut[1]) as f32, line(i, cut[1]), line(i + 1, cut[3])), breaks::fold_seen(t))
+}
+
 /// A window that opens or closes: 0 is in place, 1 is gone.
 fn apart(how: Appear, t: f32, [l, top, r, b]: [f32; 4]) -> [f32; 4] {
     let (small, down) = match how {
         Appear::Pop => (0.12, 0.0),
         Appear::Slide => (0.03, BELOW as f32 * 0.9),
-        Appear::Off | Appear::Fade => (0.0, 0.0),
+        Appear::Zoom => (-0.28, 0.0),
+        _ => (0.0, 0.0),
     };
     let (x, y) = ((r - l) * small / 2.0 * t, (b - top) * small / 2.0 * t);
     [l + x, top + y + down * t, r - x, b - y + down * t]
@@ -1439,6 +1576,7 @@ extern "system" fn proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_core::HSTRING;
 
     #[test]
     fn tapered_strips_meet_their_corners() {
@@ -1500,6 +1638,83 @@ mod tests {
             let [l, t, r, b] = apart(how, 1.0, at);
             assert!(l >= 100.0 && t >= 50.0 && r <= 900.0 && b <= 650.0 + BELOW as f32, "{how:?}");
         }
+    }
+
+    /// Every way to open and close on the second monitor, with a window of our
+    /// own, filmed into `RP_SHOTS`.
+    #[test]
+    #[ignore]
+    fn film_of_opening_and_closing() {
+        use crate::{geom::Rect, snip};
+        unsafe {
+            use windows::Win32::UI::HiDpi::*;
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            let dir = std::path::PathBuf::from(std::env::var("RP_SHOTS").unwrap());
+            let m = crate::platform::monitors().into_iter().find(|m| !m.primary).expect("a second monitor").rect;
+            let (x, y, w, h) = (m.l + 1200, m.t + 300, 640, 400);
+            let look = Rect::new(x - 160, y - 160, x + w + 160, y + h + 240);
+            let (lw, lh) = (look.w() as u32, look.h() as u32);
+            // A calm background, and a window with something to see.
+            let ex = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
+            let back = CreateWindowExW(ex | WS_EX_TOPMOST, w!("STATIC"), None, WS_POPUP | WS_VISIBLE | WINDOW_STYLE(5), look.l, look.t, lw as i32, lh as i32, None, None, None, None).unwrap();
+            prepare();
+            for how in [Appear::Pop, Appear::Zoom, Appear::Fold, Appear::Shatter, Appear::Burn, Appear::Glitch] {
+                let text = HSTRING::from("The quick brown fox jumps over the lazy dog. ".repeat(60));
+                let win = CreateWindowExW(ex | WS_EX_TOPMOST, w!("STATIC"), &text, WS_OVERLAPPEDWINDOW | WS_VISIBLE, x, y, w, h, None, None, None, None).unwrap();
+                let pump = || {
+                    let mut msg = MSG::default();
+                    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                        DispatchMessageW(&msg);
+                    }
+                };
+                let film = |took: &mut Vec<(u128, Vec<u8>)>, long: u64, began: Instant| {
+                    while began.elapsed() < Duration::from_millis(long) {
+                        pump();
+                        let at = began.elapsed().as_millis();
+                        took.push((at, snip::copy(look).unwrap()));
+                        std::thread::sleep(Duration::from_millis(8));
+                    }
+                };
+                for _ in 0..20 {
+                    pump();
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                let (mut open, mut close) = (Vec::new(), Vec::new());
+                let began = Instant::now();
+                assert!(play(win.0 as isize, Move::Open(how), 50, Flow::Smooth));
+                film(&mut open, 1300, began);
+                let px = snip::copy(Rect::new(x, y, x + w, y + h)).unwrap();
+                ghost(Ghost { window: win.0 as isize, at: RECT { left: x, top: y, right: x + w, bottom: y + h }, px, round: 8.0 });
+                std::thread::sleep(Duration::from_millis(250));
+                let _ = DestroyWindow(win);
+                let began = Instant::now();
+                vanish(win.0 as isize, how, 50);
+                film(&mut close, 1100, began);
+                let long = (LENGTH / 0.5 * 1000.0 * breaks::slower(how)) as u128;
+                let mut sheet = image::RgbaImage::new(6 * lw / 2, 2 * lh / 2);
+                for (row, (film, long)) in [(open, long.min((LENGTH * 3400.0) as u128)), (close, long * 7 / 10)].into_iter().enumerate() {
+                    for n in 0..6u32 {
+                        let want = long * n as u128 / 5 + 20;
+                        let Some((_, px)) = film.iter().min_by_key(|f| f.0.abs_diff(want)) else { continue };
+                        for v in 0..lh / 2 {
+                            for u in 0..lw / 2 {
+                                let i = ((v * 2 * lw + u * 2) * 4) as usize;
+                                sheet.put_pixel(n * lw / 2 + u, row as u32 * lh / 2 + v, image::Rgba([px[i + 2], px[i + 1], px[i], 255]));
+                            }
+                        }
+                    }
+                    println!("{how:?}: {} pictures", film.len());
+                }
+                sheet.save(dir.join(format!("film_{how:?}.png"))).unwrap();
+            }
+            let _ = DestroyWindow(back);
+        }
+    }
+
+    #[test]
+    fn only_bars_at_the_bottom_are_poured_into() {
+        let m = RECT { left: 1920, top: 0, right: 4480, bottom: 1440 };
+        assert!(low((3000, 1420), m) && !low((3000, 20), m) && !low((1940, 700), m));
     }
 
     #[test]

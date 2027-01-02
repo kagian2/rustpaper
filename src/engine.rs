@@ -602,6 +602,7 @@ impl Engine {
         });
         audio::listen(audio::WALLPAPER, audible);
         widgets::look(self.desktop, &self.monitors, &covers, self.locked || self.display_off, fullscreen && policy.pause_on_fullscreen);
+        crate::fall::look(self.desktop, &self.monitors, &covers, self.locked || self.display_off, fullscreen && policy.pause_on_fullscreen);
         plugins::look(self.desktop, &self.monitors, &covers, self.locked || self.display_off, fullscreen && policy.pause_on_fullscreen);
         picker::configure(None, Some(self.screens.iter().any(|s| !hidden(s.decision))));
     }
@@ -808,7 +809,9 @@ impl Engine {
                     self.notice = format!("There is no profile named {name}");
                     return;
                 };
-                let new = profiles::put(&self.config, &look);
+                let mut new = profiles::put(&self.config, &look);
+                let main = self.monitors.iter().find(|m| m.primary).map(|m| m.id.clone());
+                crate::gallery::here(&mut new, main.as_deref());
                 let refit = new.wallpaper.fit != self.config.wallpaper.fit;
                 self.config = new;
                 self.save();
@@ -1063,9 +1066,11 @@ impl Engine {
         picker::configure(Some(self.config.motion.hold), None);
         island::configure(&self.config.island);
         island::set_pace(self.config.windows.speed);
+        crate::fall::configure(&self.config.falling);
         widgets::configure(&self.config.widgets, self.config.island.hours24);
         dock::configure(&self.config.taskbar, &self.config.dock, self.config.island.hours24);
-        strip::configure(self.config.taskbar.music);
+        crate::weather::place(&self.config.general.place);
+        strip::configure(self.config.taskbar.music && !dock::shows_song(&self.config.dock));
         switcher::configure(&self.config.switcher);
         clips::configure(&self.config.clipboard);
         snip::configure(&self.config.snip);
@@ -1077,11 +1082,13 @@ impl Engine {
         start::configure(&self.config.start, self.config.island.hours24);
         rules::configure(&self.config.rules);
         genie::configure(self.config.windows.curve);
+        crate::wobble::configure(self.config.windows.wobble);
         scratch::configure(&self.config.scratch, self.config.windows.speed);
         tile::configure(&self.config.tiling, self.config.windows.speed);
         spaces::configure(&self.config.spaces, self.config.windows.speed);
         notes::configure(&self.config.notes);
         menu::configure(&self.config.menu);
+        crate::again::set_key(&self.config.keys.again);
         handy::configure(&self.config.handy);
         overview::configure(self.config.overview.on);
         quick::configure(self.config.dock.quick);
@@ -1353,6 +1360,16 @@ impl Engine {
             Cmd::Next => self.step(false, None),
             Cmd::Step { back, at } => self.step(back, at),
             Cmd::Profile { name, how } => self.profile(&name, how),
+            Cmd::SendLook => {
+                let main = self.monitors.iter().find(|m| m.primary).map(|m| m.id.clone());
+                crate::clips::put_text(&crate::gallery::mine(&self.config, main.as_deref()));
+                crate::load::spawn(|| {
+                    const PAGE: &str = "https://github.com/kagian2/rustpaper/issues/new?title=Look:%20&body=Name%3A%20%0AMade%20by%3A%20%0A%0APaste%20the%20look%20here%20(it%20is%20already%20copied)%3A%0A%0A";
+                    if let Err(e) = crate::apps::open(PAGE, "") {
+                        cmd::send(Cmd::Notice(format!("{e:#}")));
+                    }
+                });
+            }
             Cmd::Pack { name, to } => {
                 let look = name.as_ref().and_then(|n| profiles::find(&self.config, n)).unwrap_or_else(|| profiles::take(&self.config));
                 let shown = self.monitors.iter().find(|m| m.primary).map(|m| self.config.source_for(&m.id).to_string()).unwrap_or_default();
@@ -1636,13 +1653,14 @@ impl Engine {
                 "plugins": plugins::list(),
                 "plugin_actions": plugins::actions(),
                 "dock_fits": dock::fits(),
+                "tray": crate::tray::programs(),
                 "taken": ui::taken_keys(),
                 "apps": apps::installed(),
                 "translucent": apps::translucent_runs(),
                 "lights": lights::status(),
                 "update": update::status(),
                 "profiles": self.config.profiles.keys().collect::<Vec<_>>(),
-                "profiles_ready": profiles::ready_names(&self.config),
+                "gallery": crate::gallery::all(),
                 "sun": times::today(&self.config.general.place),
                 "ruled": self.rules.app(),
                 "color": self.color.as_ref().and_then(|c| c.1).map(|[r, g, b]| format!("#{r:02x}{g:02x}{b:02x}")),

@@ -197,7 +197,8 @@ fn register(hwnd: HWND, k: &All) {
 fn list((k, sounds): &All) -> Vec<(usize, String, &str)> {
     let ours = [("next", &k.next), ("previous", &k.previous), ("pause", &k.pause), ("mute", &k.mute), ("favorite", &k.favorite), ("pick", &k.pick),
         ("top", &k.top), ("scratch", &k.scratch), ("mic", &k.mic), ("quick", &k.quick), ("wheel", &k.wheel), ("board", &k.board), ("replay", &k.replay),
-        ("color", &k.color), ("mini", &k.mini), ("plain", &k.plain), ("awake", &k.awake), ("curtain", &k.curtain), ("fix", &k.fix), ("again", &k.again)];
+        ("color", &k.color), ("mini", &k.mini), ("plain", &k.plain), ("awake", &k.awake), ("curtain", &k.curtain), ("fix", &k.fix), ("again", &k.again),
+        ("find", &k.find), ("phone", &k.phone)];
     let ours = ours.into_iter().enumerate().map(|(i, (name, text))| (i, name.to_string(), text.as_str()));
     ours.chain(sounds.iter().take(200).enumerate().map(|(i, (name, text))| (SOUNDS + i, format!("sound:{name}"), text.as_str()))).collect()
 }
@@ -311,6 +312,7 @@ unsafe extern "system" fn window_moved(
 ) {
     if event == EVENT_SYSTEM_FOREGROUND {
         tap::fronted(window);
+        crate::focus::came(window);
     }
     platform::stirred(match event {
         EVENT_SYSTEM_MOVESIZESTART => Stir::Held,
@@ -407,6 +409,7 @@ extern "system" fn control_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     None if words == ["mini"] => crate::mini::toggle(),
                     None if words == ["fix"] => crate::fix::typing(),
                     None if words == ["reopen"] => crate::again::back(),
+                    None if matches!(words[..], ["find" | "phone" | "sort" | "convert" | "rename"]) => crate::deeds::run(&format!("do:{}", words[0])),
                     None if words == ["awake"] => crate::handy::stay_awake(),
                     None if words == ["explorer"] => crate::deeds::run("do:explorer"),
                     None if words == ["scratch"] => crate::scratch::toggle(),
@@ -789,6 +792,10 @@ fn from_page(message: &str) -> Result<()> {
             pick_file(w!("Pictures"), w!("*.png;*.ico;*.webp;*.jpg;*.jpeg;*.bmp;*.gif"), |look| cmd::send(Cmd::Folder { path, look }));
             return Ok(());
         }
+        "deed" => {
+            crate::deeds::run(&text("id")?);
+            return Ok(());
+        }
         "awake" => {
             crate::handy::stay_awake();
             Cmd::Report
@@ -819,6 +826,11 @@ fn from_page(message: &str) -> Result<()> {
             setup_file(Some(text("name").ok()));
             return Ok(());
         }
+        "looks" => {
+            crate::gallery::refresh();
+            return Ok(());
+        }
+        "look-send" => Cmd::SendLook,
         "setup-import" => {
             setup_file(None);
             return Ok(());
@@ -849,6 +861,10 @@ fn from_page(message: &str) -> Result<()> {
             });
             return Ok(());
         }
+        "phone-files" => {
+            pick_many(|files| crate::phone::send(files));
+            return Ok(());
+        }
         "browse" => {
             const ALL: PCWSTR = w!("*.mp4;*.m4v;*.mov;*.mkv;*.webm;*.wmv;*.avi;*.gif;*.png;*.jpg;*.jpeg;*.bmp;*.webp;*.html;*.htm;*.glsl;*.frag;project.json;LivelyInfo.json");
             pick_file(w!("Wallpapers"), ALL, |path| cmd::send(Cmd::Add(path)));
@@ -866,6 +882,31 @@ fn pick_file(kind: PCWSTR, ends: PCWSTR, then: impl FnOnce(String) + Send + 'sta
 
 fn pick_folder(then: impl FnOnce(String) + Send + 'static) {
     pick_with(|d| unsafe { d.SetOptions(d.GetOptions()? | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM) }, then);
+}
+
+fn pick_many(then: impl FnOnce(Vec<std::path::PathBuf>) + Send + 'static) {
+    let owner = SETTINGS.with_borrow(|s| s.as_ref().map_or(0, |s| s.hwnd.0 as isize));
+    crate::load::spawn(move || unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let picked = (|| -> windows_core::Result<Vec<std::path::PathBuf>> {
+            let d: IFileOpenDialog = CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+            d.SetOptions(d.GetOptions()? | FOS_ALLOWMULTISELECT | FOS_FORCEFILESYSTEM)?;
+            d.Show(Some(HWND(owner as _)))?;
+            let all = d.GetResults()?;
+            (0..all.GetCount()?)
+                .map(|i| {
+                    let name = all.GetItemAt(i)?.GetDisplayName(SIGDN_FILESYSPATH)?;
+                    let path = name.to_string().unwrap_or_default();
+                    CoTaskMemFree(Some(name.0 as _));
+                    Ok(path.into())
+                })
+                .collect()
+        })();
+        // An error here is almost always just Cancel.
+        if let Ok(files) = picked {
+            then(files);
+        }
+    });
 }
 
 /// The file dialog gets its own thread; it must not run inside a page event.

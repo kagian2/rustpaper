@@ -71,6 +71,8 @@ pub enum Cmd {
     /// Wallpapers that have a new place: old and new.
     Moved(Vec<(String, String)>),
     Notice(String),
+    /// Copy how it looks now, and open the page to send it.
+    SendLook,
     /// Look for a new version now.
     Update,
     /// Quit and start again.
@@ -142,6 +144,11 @@ RustPaper: live wallpapers that stay off your GPU
   rustpaper color|mini|awake            copy a color, a small live view of the
                                         window in use, keep the PC awake
   rustpaper explorer                    restart Explorer
+  rustpaper find                        find any file by its name
+  rustpaper convert|rename|phone|shelf  for the files chosen in a folder: make
+                                        another kind, new names, to the phone,
+                                        into the island
+  rustpaper sort                        put downloads into folders by kind
   rustpaper top                         keep the window in use above others
   rustpaper snip                        take a screenshot
   rustpaper board                       open the soundboard
